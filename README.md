@@ -71,7 +71,7 @@ only when `~/.stayturgid/bin/rish -c 'id -u'` returns UID 2000. See
 
 Before selecting new work, read [docs/STATUS.md](docs/STATUS.md) for current
 state, then check the highest-priority open
-[GitHub issue](https://github.com/djbclark/stayturgid/issues) or
+[GitHub issue](https://github.com/frdminc/stayturgid/issues) or
 [docs/options.md](docs/options.md) entry unless the operator names a
 different item. Current reliability work takes precedence over optional
 Galaxy publishing, LLM, FIRERPA MCP/WebRTC/MITM, and command-runner

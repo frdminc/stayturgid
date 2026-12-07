@@ -89,7 +89,7 @@ watches the tags `agent-r<versionCode>` and compares them with
 `BuildConfig.VERSION_CODE`.
 
 **Secrets (names only).** Three secrets of the environment `agent-release` of
-`djbclark/stayturgid`: `STAYTURGID_AGENT_KEYSTORE_B64`,
+`frdminc/stayturgid`: `STAYTURGID_AGENT_KEYSTORE_B64`,
 `STAYTURGID_AGENT_KEYSTORE_PASSWORD` and `STAYTURGID_AGENT_KEY_PASSWORD`. The key
 alias (`agent`) is not secret, so it is a plain value (a secret is masked
 everywhere its word appears in a log). They were set from the local, gitignored
@@ -112,7 +112,7 @@ on the command line.
 - A dispatch from any other branch cannot read the environment's secrets, and the
   `check`, `sign`, `verify` and `release` jobs are skipped there. A branch dispatch has its
   own concurrency group, so it cannot replace a pending master release.
-- **Tag ruleset** on `djbclark/stayturgid`, `agent-r tags: no update or delete`, target
+- **Tag ruleset** on `frdminc/stayturgid`, `agent-r tags: no update or delete`, target
   `refs/tags/agent-r*`: nobody can move or delete those tags, no bypass (an admin disables the
   ruleset to change one on purpose). `agent-release.yml` never deletes a tag: pruning and
   repairing delete the release only, and `release` refuses an existing tag that points at

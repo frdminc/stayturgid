@@ -12,5 +12,5 @@ license:
 tags:
   - android
   - adb
-repository: https://github.com/djbclark/stayturgid
+repository: https://github.com/frdminc/stayturgid
 dependencies: {}

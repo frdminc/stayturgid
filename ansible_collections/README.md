@@ -26,7 +26,7 @@ From Git (consumer site, single collection):
 
 ```bash
 ansible-galaxy collection install \
-  git+https://github.com/djbclark/stayturgid.git,ansible_collections/stayturgid/termux
+  git+https://github.com/frdminc/stayturgid.git,ansible_collections/stayturgid/termux
 ```
 
 ## Documentation

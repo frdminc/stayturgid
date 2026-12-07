@@ -10,6 +10,6 @@ license:
 tags:
   - android
   - play
-repository: https://github.com/djbclark/stayturgid
+repository: https://github.com/frdminc/stayturgid
 dependencies:
   stayturgid.android_common: ">=1.6.0"

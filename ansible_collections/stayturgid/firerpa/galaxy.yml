@@ -8,5 +8,5 @@ authors:
 description: Ansible collection for FIRERPA/lamda deployment on Android devices
 license:
   - MIT
-repository: https://github.com/djbclark/stayturgid
+repository: https://github.com/frdminc/stayturgid
 tags: [firerpa, lamda, android, failsafe]

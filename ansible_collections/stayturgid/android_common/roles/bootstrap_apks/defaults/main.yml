@@ -78,7 +78,7 @@ stayturgid_bootstrap_apks:
   # Rolling: .github/workflows/agent-release.yml signs and publishes agent-r<versionCode> (one
   # asset, app-release.apk) on every push to master that touches device/native-agent.
   - id: org.stayturgid.agent
-    gh_repo: djbclark/stayturgid
+    gh_repo: frdminc/stayturgid
     gh_latest: true
     gh_tag_prefix: agent-r
     gh_pattern: app-release.apk

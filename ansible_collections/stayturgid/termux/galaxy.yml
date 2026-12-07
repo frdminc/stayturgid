@@ -10,7 +10,7 @@ license:
 tags:
   - android
   - termux
-repository: https://github.com/djbclark/stayturgid
+repository: https://github.com/frdminc/stayturgid
 dependencies:
   ansible.posix: ">=1.5.0"
   stayturgid.android_common: ">=1.6.0"
