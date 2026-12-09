@@ -195,12 +195,13 @@ jobs:
           python3 scripts/ci/agent_release.py verify --apk "$RUNNER_TEMP/signed/app-release.apk" --code "$BUILD_CODE" | tee -a "$GITHUB_OUTPUT"
 
   release:
-    # The only job with a write token, and it has no key and no environment secret. It publishes the file
-    # `verify` approved (same SHA-256) and parses nothing.
+    # The only job with a write token. It publishes the file `verify` approved (same SHA-256).
+    # Keep the publisher credential in a separate master-only environment from the signing keys.
     needs: [build, verify]
     runs-on: ubuntu-latest
+    environment: agent-release-publish
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout the script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -212,9 +213,16 @@ jobs:
         with:
           name: agent-signed
           path: ${{ runner.temp }}/signed
+      - name: Mint the release App token
+        id: release-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.STAYTURGID_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.STAYTURGID_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
       - name: Publish agent-r${{ needs.build.outputs.code }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
           BUILD_CODE: ${{ needs.build.outputs.code }}
           APPROVED_SHA256: ${{ needs.verify.outputs.sha256 }}
         run: |
