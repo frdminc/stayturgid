@@ -10,9 +10,12 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import time
+import urllib.error
 import urllib.request
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
@@ -82,20 +85,119 @@ def versions_differ(current: str, latest: str) -> bool:
     return a + (0,) * (length - len(a)) != b + (0,) * (length - len(b))
 
 
-def fetch_github_latest_release(repo: str) -> Optional[str]:
-    """Fetches the latest stable release tag from GitHub."""
+DEFAULT_CACHE_PATH = os.path.expanduser("~/.local/state/stayturgid/update-monitor-etag.json")
+MIN_BACKOFF_SECS = 60
+BASE_BACKOFF_SECS = 900
+MAX_BACKOFF_SECS = 6 * 3600
+
+
+def _cache_path(override: Optional[str] = None) -> Path:
+    return Path(override or os.environ.get("UPDATE_MONITOR_CACHE_PATH") or DEFAULT_CACHE_PATH)
+
+
+def _load_cache(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cache(path: Path, data: Dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".update-monitor-etag-", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        logging.warning(f"Failed to persist update-monitor ETag cache: {e}")
+
+
+def _compute_backoff_until(headers: Any, failures: int, now: float) -> float:
+    retry_after = headers.get("Retry-After") if headers else None
+    if retry_after and str(retry_after).strip().isdigit():
+        delay = max(MIN_BACKOFF_SECS, min(MAX_BACKOFF_SECS, int(str(retry_after).strip())))
+        return now + delay
+    reset = headers.get("X-RateLimit-Reset") if headers else None
+    if reset and str(reset).strip().isdigit():
+        reset_ts = int(str(reset).strip())
+        if reset_ts > now:
+            delay = max(MIN_BACKOFF_SECS, min(MAX_BACKOFF_SECS, int(reset_ts - now) + 5))
+            return now + delay
+    delay = min(MAX_BACKOFF_SECS, BASE_BACKOFF_SECS * (2 ** max(0, failures - 1)))
+    return now + delay
+
+
+def fetch_github_latest_release(repo: str, cache_path: Optional[str] = None) -> Optional[str]:
+    """Fetches the latest stable release tag from GitHub using ETag/If-None-Match + 403/429 backoff."""
+    cpath = _cache_path(cache_path)
+    cache = _load_cache(cpath)
+    raw_entry = cache.get(repo)
+    entry: Dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+    now = time.time()
+
+    backoff_until = float(entry.get("backoff_until") or 0)
+    if backoff_until > now:
+        logging.warning(
+            f"Skipping GitHub release check for {repo}: 403/429 backoff active for {int(backoff_until - now)}s"
+        )
+        cached_tag = entry.get("tag")
+        return str(cached_tag) if cached_tag else None
+
     url = f"https://api.github.com/repos/{repo}/releases/latest"
-    headers = {"User-Agent": "stayturgid-update-monitor"}
+    headers = {"User-Agent": "stayturgid-update-monitor", "Accept": "application/vnd.github+json"}
     # Best-effort auth to lift the 60/hr unauthenticated shared-IP rate limit.
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if entry.get("etag"):
+        headers["If-None-Match"] = str(entry["etag"])
+
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as response:  # nosec B310  # fixed https GitHub API URL
             data = json.loads(response.read().decode("utf-8"))
-            tag = data.get("tag_name", "")
-            return tag.lstrip("v")
+            tag = data.get("tag_name", "").lstrip("v")
+            etag = response.headers.get("ETag") if response.headers else None
+            if tag:
+                cache[repo] = {
+                    "etag": etag or entry.get("etag"),
+                    "tag": tag,
+                    "backoff_until": 0,
+                    "failures": 0,
+                }
+                _save_cache(cpath, cache)
+            return tag
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            cached_tag = entry.get("tag")
+            if entry.get("failures") or entry.get("backoff_until"):
+                cache[repo] = {**entry, "backoff_until": 0, "failures": 0}
+                _save_cache(cpath, cache)
+            return str(cached_tag) if cached_tag else None
+        if e.code in (403, 429):
+            failures = int(entry.get("failures") or 0) + 1
+            until = _compute_backoff_until(e.headers, failures, now)
+            cache[repo] = {
+                "etag": entry.get("etag"),
+                "tag": entry.get("tag"),
+                "backoff_until": until,
+                "failures": failures,
+            }
+            _save_cache(cpath, cache)
+            logging.error(f"GitHub HTTP {e.code} for {repo} latest release; backing off {int(until - now)}s")
+            cached_tag = entry.get("tag")
+            return str(cached_tag) if cached_tag else None
+        logging.error(f"Failed to fetch {repo} latest release: HTTP {e.code}")
+        return None
     except Exception as e:
         logging.error(f"Failed to fetch {repo} latest release: {e}")
         return None

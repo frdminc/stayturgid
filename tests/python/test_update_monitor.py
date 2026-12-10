@@ -79,3 +79,70 @@ def test_installed_version_comes_from_the_binary_not_a_pin(tmp_path):
 def test_absent_or_unparseable_binary_reports_nothing(tmp_path):
     assert um.get_installed_version(str(tmp_path / "missing"), r"([0-9.]+)") is None
     assert um.get_installed_version(_fake_binary(tmp_path, "usage: app"), r"version ([0-9]+(?:\.[0-9]+)+)") is None
+
+
+def test_fetch_github_latest_release_etag_and_304(tmp_path, monkeypatch):
+    import email.message
+    import io
+    import json
+    import urllib.error
+
+    cache_file = tmp_path / "etag-cache.json"
+    seen_headers = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes, headers: dict):
+            self._body = body
+            self.headers = headers
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=10):
+        calls["n"] += 1
+        seen_headers.append(dict(req.header_items()))
+        if calls["n"] == 1:
+            return _FakeResp(json.dumps({"tag_name": "v1.2.3"}).encode(), {"ETag": '"abc123"'})
+        hdrs = email.message.Message()
+        raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", hdrs, io.BytesIO(b""))
+
+    monkeypatch.setattr(um.urllib.request, "urlopen", fake_urlopen)
+
+    assert um.fetch_github_latest_release("org/repo", cache_path=str(cache_file)) == "1.2.3"
+    assert "If-none-match" not in seen_headers[0]
+    assert um.fetch_github_latest_release("org/repo", cache_path=str(cache_file)) == "1.2.3"
+    assert seen_headers[1].get("If-none-match") == '"abc123"'
+
+
+def test_fetch_github_latest_release_403_circuit_breaker(tmp_path, monkeypatch):
+    import email.message
+    import io
+    import json
+    import urllib.error
+
+    cache_file = tmp_path / "etag-cache.json"
+    cache_file.write_text(json.dumps({"org/repo": {"etag": '"e1"', "tag": "2.0.0", "backoff_until": 0, "failures": 0}}))
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=10):
+        calls["n"] += 1
+        hdrs = email.message.Message()
+        hdrs["Retry-After"] = "120"
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", hdrs, io.BytesIO(b""))
+
+    monkeypatch.setattr(um.urllib.request, "urlopen", fake_urlopen)
+
+    # First call hits 403, records backoff, returns cached tag
+    assert um.fetch_github_latest_release("org/repo", cache_path=str(cache_file)) == "2.0.0"
+    assert calls["n"] == 1
+    # Second call skips network while backoff is active, still returns cached tag
+    assert um.fetch_github_latest_release("org/repo", cache_path=str(cache_file)) == "2.0.0"
+    assert calls["n"] == 1
