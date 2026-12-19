@@ -105,6 +105,19 @@ stayturgid_mac_uv_tools:
 # Secrets never in git: TELEGRAM_BOT_TOKEN and API keys live under ~/.hermes/.
 stayturgid_hermes_enabled: true
 stayturgid_hermes_gateway_enabled: true
+# A site that selects a Hermes host can manage Hermes only on that host.
+# The control-node plays target localhost, so compare the gathered hostname.
+_stayturgid_hermes_enabled: >-
+  {{
+    (stayturgid_hermes_enabled | bool)
+    and (
+      site_hermes_host is undefined
+      or (
+        (ansible_facts.get('hostname', '') | lower) != ''
+        and (ansible_facts.get('hostname', '') | lower) == (site_hermes_host | trim | lower)
+      )
+    )
+  }}
 stayturgid_hermes_home: "{{ lookup('env', 'HOME') }}/.hermes"
 # 2026-10-18 (djbclark): default moved to xAI grok-4.7 (live model.provider: xai-oauth); `hermes config set model`
 # writes only model.default. big-pickle got HTTP 400 from the v0.22.2 skill curator.

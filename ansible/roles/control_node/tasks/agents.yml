@@ -467,7 +467,7 @@
         + (
           [stayturgid_hermes_gateway_label]
           if (
-            stayturgid_hermes_enabled | default(true) | bool
+            _stayturgid_hermes_enabled | bool
             and stayturgid_hermes_gateway_enabled | default(true) | bool
             and (
               (hermes_gateway_plist is defined and hermes_gateway_plist.changed)
