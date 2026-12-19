@@ -15,12 +15,52 @@ and assert the task shapes rather than running ansible.
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLES_DIR = ROOT / "ansible" / "roles"
+
+# Role shell scripts target the macOS control node and call Homebrew GNU tools
+# by their g* names. On Linux those tools ship under the bare names, so shim
+# only missing g* names into a scratch dir rather than broadening the roles.
+_GNU_TOOL_FALLBACKS = {
+    "gfind": "find",
+    "gsort": "sort",
+    "gxargs": "xargs",
+    "gawk": "awk",
+}
+
+
+@pytest.fixture(scope="module")
+def gnu_shim_dir(tmp_path_factory: pytest.TempPathFactory) -> Path | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    base_path = os.environ.get("PATH") or os.defpath
+    search_path = os.pathsep.join(["/opt/homebrew/bin", base_path])
+    shim_dir = tmp_path_factory.mktemp("gnu-bin")
+    created = False
+    for gnu_name, bare_name in _GNU_TOOL_FALLBACKS.items():
+        if shutil.which(gnu_name, path=search_path) is not None:
+            continue
+        bare_path = shutil.which(bare_name, path=base_path)
+        if bare_path is None:
+            raise FileNotFoundError(f"neither {gnu_name!r} nor {bare_name!r} found on PATH")
+        (shim_dir / gnu_name).symlink_to(os.path.abspath(bare_path))
+        created = True
+    return shim_dir if created else None
+
+
+def _env_with_gnu_shims(extra_env: dict[str, str], shim_dir: Path | None) -> dict[str, str]:
+    env = {**os.environ, **extra_env}
+    if shim_dir is not None:
+        env["PATH"] = os.pathsep.join([str(shim_dir), env.get("PATH") or os.defpath])
+    return env
+
 
 SHARED_ROLE = "serverapp_launchd"
 
@@ -193,7 +233,7 @@ def test_every_serverapp_role_delegates_or_is_a_known_inline_copy() -> None:
         assert app in DELEGATING_ROLES, f"serverapp_{app} delegates but is missing from DELEGATING_ROLES"
 
 
-def test_landing_code_hash_flips_only_on_a_tracked_code_edit(tmp_path: Path) -> None:
+def test_landing_code_hash_flips_only_on_a_tracked_code_edit(tmp_path: Path, gnu_shim_dir: Path | None) -> None:
     """#224: a code-only change under control/landing/ must be detected.
 
     Runs the role's hash script verbatim against a scratch git checkout: a
@@ -240,12 +280,14 @@ def test_landing_code_hash_flips_only_on_a_tracked_code_edit(tmp_path: Path) -> 
     subprocess.run([*git, "add", "."], check=True)
     subprocess.run([*git, "commit", "-q", "-m", "v1"], check=True)
     state = tmp_path / "landing-code.sha256"
-    env = {
-        **os.environ,
-        "REPO_ROOT": str(repo),
-        "CODE_PATHS": "control/landing control/lib/ansible_context.py control/lib/fleet_targets.py control/lib/site_discovery.py",
-        "STATE_FILE": str(state),
-    }
+    env = _env_with_gnu_shims(
+        {
+            "REPO_ROOT": str(repo),
+            "CODE_PATHS": "control/landing control/lib/ansible_context.py control/lib/fleet_targets.py control/lib/site_discovery.py",
+            "STATE_FILE": str(state),
+        },
+        gnu_shim_dir,
+    )
 
     def probe() -> tuple[str, str]:
         out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
@@ -279,7 +321,7 @@ def test_landing_code_hash_flips_only_on_a_tracked_code_edit(tmp_path: Path) -> 
     assert "control/lib/ansible_context.py" in out.stderr
 
 
-def test_landing_code_hash_works_outside_a_git_checkout(tmp_path: Path) -> None:
+def test_landing_code_hash_works_outside_a_git_checkout(tmp_path: Path, gnu_shim_dir: Path | None) -> None:
     import subprocess
 
     task = _find(_load_tasks("serverapp_landing"), "Hash landing code the agents execute")
@@ -294,13 +336,15 @@ def test_landing_code_hash_works_outside_a_git_checkout(tmp_path: Path) -> None:
     for name in ("ansible_context.py", "fleet_targets.py", "site_discovery.py"):
         (tmp_path / "control" / "lib").mkdir(exist_ok=True)
         (tmp_path / "control" / "lib" / name).write_text("v1\n")
-    env = {
-        **os.environ,
-        "REPO_ROOT": str(tmp_path),
-        "CODE_PATHS": "control/landing control/lib/ansible_context.py control/lib/fleet_targets.py control/lib/site_discovery.py",
-        "STATE_FILE": str(tmp_path / "state"),
-        "GIT_CEILING_DIRECTORIES": str(tmp_path.parent),
-    }
+    env = _env_with_gnu_shims(
+        {
+            "REPO_ROOT": str(tmp_path),
+            "CODE_PATHS": "control/landing control/lib/ansible_context.py control/lib/fleet_targets.py control/lib/site_discovery.py",
+            "STATE_FILE": str(tmp_path / "state"),
+            "GIT_CEILING_DIRECTORIES": str(tmp_path.parent),
+        },
+        gnu_shim_dir,
+    )
     out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True)
     digest, verdict = out.stdout.split()
     assert verdict == "changed" and len(digest) == 64
