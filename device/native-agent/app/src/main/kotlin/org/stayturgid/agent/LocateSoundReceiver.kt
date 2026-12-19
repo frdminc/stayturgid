@@ -25,11 +25,12 @@ import android.util.Log
  * ```
  *
  * `secs` > 0 plays (or keeps playing) until that many seconds after the last renewal, so a dead
- * Termux can't leave it on; `secs` 0 stops at once. While [QuietMode] lasts it refuses to play
- * unless `--ez force true` (an explicit ring). The agent plays it rather than termux-media-player
- * because only an app can pin the output to the built-in speaker (never a connected Bluetooth
- * device) and vibrate alongside. Exported like [PeerStartReceiver]: the worst a stranger can do is
- * ring the phone for [MAX_LEASE_SEC].
+ * Termux can't leave it on; `secs` 0 stops at once. [HostService] also stops active playback and
+ * vibration on `Intent.ACTION_SCREEN_ON` (including `force=true` rings, matching Termux's `ring`).
+ * While [QuietMode] lasts it refuses to play unless `--ez force true` (an explicit ring). The agent
+ * plays it rather than termux-media-player because only an app can pin the output to the built-in
+ * speaker (never a connected Bluetooth device) and vibrate alongside. Exported like
+ * [PeerStartReceiver]: the worst a stranger can do is ring the phone for [MAX_LEASE_SEC].
  *
  * [ACTION_TORCH_OFF] (2026-10-17) is the end of every flashlight alarm: [Torch.off].
  */
@@ -58,6 +59,41 @@ class LocateSoundReceiver : BroadcastReceiver() {
     }
 }
 
+/**
+ * Tracks one active locate-sound session (lease timer, player, vibrator, volume restore) so
+ * screen-on stopping and teardown run in plain JVM unit tests with no Android types.
+ */
+class LocateSoundSession(
+    private val cancelLease: () -> Unit,
+    private val stopPlayer: () -> Unit,
+    private val cancelVibrator: () -> Unit,
+    private val restoreVolume: () -> Unit,
+) {
+    private var playing = false
+
+    fun markPlaying() {
+        playing = true
+    }
+
+    fun isPlaying(): Boolean = playing
+
+    /** Tears down lease, player, vibration, and volume unconditionally. */
+    fun stop() {
+        playing = false
+        cancelLease()
+        stopPlayer()
+        cancelVibrator()
+        restoreVolume()
+    }
+
+    /** Stops an active session when the screen turns on; returns true if one was stopped. */
+    fun stopOnScreenOn(): Boolean {
+        if (!playing) return false
+        stop()
+        return true
+    }
+}
+
 /** The player: alarm usage at full alarm volume, on the built-in speaker, vibrating throughout. */
 object LocateSound {
     private const val TAG = "StayTurgidLocate"
@@ -75,6 +111,25 @@ object LocateSound {
     private var player: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private var restore: (() -> Unit)? = null
+    private val session =
+        LocateSoundSession(
+            cancelLease = { handler.removeCallbacks(stopRunnable) },
+            stopPlayer = {
+                player?.run {
+                    stop()
+                    release()
+                }
+                player = null
+            },
+            cancelVibrator = {
+                vibrator?.cancel()
+                vibrator = null
+            },
+            restoreVolume = {
+                restore?.invoke()
+                restore = null
+            },
+        )
 
     fun play(context: Context, secs: Int, force: Boolean = false) {
         if (!force && QuietMode.isQuiet(context)) {
@@ -110,21 +165,20 @@ object LocateSound {
         mp.isLooping = true
         mp.start()
         player = mp
+        session.markPlaying()
         vibrator = vibrator(context).also { vibrate(it) }
         Log.i(TAG, "playing for ${secs}s (speaker=${speaker != null})")
     }
 
     fun stop() {
-        handler.removeCallbacks(stopRunnable)
-        player?.run {
-            stop()
-            release()
-        }
-        player = null
-        vibrator?.cancel()
-        vibrator = null
-        restore?.invoke()
-        restore = null
+        session.stop()
+    }
+
+    /** Stops active playback and vibration on `Intent.ACTION_SCREEN_ON`, including forced rings. */
+    fun stopOnScreenOn(): Boolean {
+        val stopped = session.stopOnScreenOn()
+        if (stopped) Log.i(TAG, "screen on: stopped locate sound")
+        return stopped
     }
 
     private fun vibrator(context: Context): Vibrator =
