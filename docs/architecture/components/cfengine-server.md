@@ -93,8 +93,8 @@ that does not depend on ADB or SSH.
 cfruncommand … --bundlesequence stayturgid_heal`, `R: … stayturgid heal on
 termux`, exit 0). The refusal was **three wrong `cf-serverd.cf` grants**, each
    revealed as the previous one was fixed — not a protocol or `roles` problem
-   (both were red herrings; the `protocol_version` pin and Mac 3.27.1 pin are
-   kept only as hygiene):
+   (both were red herrings; the `protocol_version` pin and historical Mac
+   3.27.1 pin were kept only as hygiene — the Mac pin was removed 2026-10-24):
    - the cfruncommand grant used `resource_type => "literal"`, so the _path_ ACL
      stayed empty → `EXEC denied due to ACL for file: <cfruncommand>`. Fix:
      `resource_type => "path"`.
@@ -121,6 +121,11 @@ EXEC denied bundle activation`. Fix: `resource_type => "bundle"`. No
    flag. No fork is attempted. `nohup ... &` + PID file monitoring in boot loop
    provides the supervisor.
 
-3. **cfengine package on Termux**: Currently in main repo (3.27.1). Added to
-   Ansible `stayturgid_termux_packages` for fleet-wide deployment on next
-   `just deploy`.
+3. **cfengine package on Termux**: Available in Termux's main repo; as of
+   2026-12-19, `termux/termux-packages` `packages/cfengine/build.sh` tracks
+   `1:3.29.0` (`TERMUX_PKG_REVISION=3`; bumped from `3.28.0` on 2026-11-17,
+   previously `3.27.1` when this doc was written). Added to Ansible
+   `stayturgid_termux_packages`. Per `#351`, read-only SSH on 2026-12-01
+   observed `CFEngine Core 3.29.0` on `p7a` and `t2e`; `s24`, `hd8`, and the
+   Mac control node remain pending live readback (see
+   [cfengine-update-investigation.md](../../operations/cfengine-update-investigation.md)).
