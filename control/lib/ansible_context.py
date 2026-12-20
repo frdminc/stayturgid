@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import configparser
+import io
+import math
 import os
+import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, TextIO
+
+MAX_CONFIG_BYTES = 1 * 1024 * 1024
+DEFAULT_LIST_HOSTS_TIMEOUT_SECONDS = 60.0
+MAX_SUBPROCESS_TIMEOUT_SECONDS = 86400.0
+_GIT_TIMEOUT_SECONDS = 15
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 if __package__:
     from .site_discovery import (
@@ -68,19 +82,101 @@ class AnsibleContext:
         return self.inventories or (self.inventory,)
 
 
-def _expand_path(value: str, *, base: Path) -> Path:
-    path = Path(value).expanduser()
+def _has_control_chars(value: str) -> bool:
+    return _CONTROL_CHAR_RE.search(value) is not None
+
+
+def _reject_control_chars(value: str, *, label: str) -> None:
+    if _has_control_chars(value):
+        raise AnsibleConfigError(f"{label} contains NUL or control characters")
+
+
+def _sanitize_detail(text: str) -> str:
+    return _CONTROL_CHAR_RE.sub(" ", text).strip()
+
+
+def _safe_resolve(path: Path, *, label: str) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise AnsibleConfigError(
+            f"Cannot resolve {label} {_sanitize_detail(str(path))}: {_sanitize_detail(str(exc))}"
+        ) from exc
+
+
+def _strict_home_dir(env: Mapping[str, str]) -> Path:
+    home = env.get("HOME")
+    if home is None or not isinstance(home, str) or not home or not home.strip():
+        raise AnsibleConfigError("HOME must be set to expand '~' paths")
+    if _has_control_chars(home):
+        raise AnsibleConfigError("HOME contains NUL or control characters")
+    if home != home.strip():
+        raise AnsibleConfigError("HOME must not have leading or trailing whitespace to expand '~' paths")
+    home_path = Path(home)
+    if not home_path.is_absolute():
+        raise AnsibleConfigError("HOME must be an absolute path to expand '~' paths")
+    return home_path
+
+
+def _expand_path(value: str, *, base: Path, environ: Mapping[str, str] | None = None) -> Path:
+    if not isinstance(value, str):
+        raise AnsibleConfigError(f"Ansible path must be a string, got {type(value).__name__}")
+    _reject_control_chars(value, label="Ansible path")
+    if not value:
+        raise AnsibleConfigError("Ansible path must not be empty")
+    if value.startswith("~"):
+        env = os.environ if environ is None else environ
+        home = _strict_home_dir(env)
+        try:
+            path = expand_user_path(value, {"HOME": str(home)}, label="Ansible path")
+        except (SiteDiscoveryError, ValueError) as exc:
+            raise AnsibleConfigError(_sanitize_detail(str(exc))) from exc
+    else:
+        path = Path(value)
     return path if path.is_absolute() else base / path
 
 
 def _config_value(config: Path, name: str) -> str:
+    config_str = str(config)
+    if "\x00" in config_str:
+        raise AnsibleConfigError("Ansible config path contains a NUL byte")
+    safe_config = _sanitize_detail(config_str)
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(config, flags)
+    except OSError as exc:
+        raise AnsibleConfigError(f"Cannot read Ansible config {safe_config}: {_sanitize_detail(str(exc))}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AnsibleConfigError(f"Ansible config must be a regular file: {safe_config}")
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise AnsibleConfigError(f"Ansible config exceeds {MAX_CONFIG_BYTES} bytes: {safe_config}")
+        stream = os.fdopen(fd, "rb")
+    except AnsibleConfigError:
+        os.close(fd)
+        raise
+    except (OSError, ValueError) as exc:
+        os.close(fd)
+        raise AnsibleConfigError(f"Cannot read Ansible config {safe_config}: {_sanitize_detail(str(exc))}") from exc
+    except BaseException:
+        os.close(fd)
+        raise
+
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        with config.open(encoding="utf-8") as stream:
-            parser.read_file(stream)
-    except (OSError, configparser.Error) as exc:
-        raise AnsibleConfigError(f"Cannot read Ansible config {config}: {exc}") from exc
-    return parser.get("defaults", name, fallback="").strip()
+        with stream:
+            data = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(data) > MAX_CONFIG_BYTES:
+            raise AnsibleConfigError(f"Ansible config exceeds {MAX_CONFIG_BYTES} bytes: {safe_config}")
+        text = data.decode("utf-8")
+        parser.read_file(io.StringIO(text))
+        return parser.get("defaults", name, fallback="").strip()
+    except AnsibleConfigError:
+        raise
+    except (OSError, UnicodeError, configparser.Error, ValueError) as exc:
+        raise AnsibleConfigError(f"Cannot read Ansible config {safe_config}: {_sanitize_detail(str(exc))}") from exc
 
 
 def resolve_ansible_context(
@@ -99,8 +195,12 @@ def resolve_ansible_context(
     """
 
     env = os.environ if environ is None else environ
-    explicit = env.get("ANSIBLE_CONFIG", "").strip()
-    site_dir_value = env.get("STAYTURGID_SITE_DIR", "").strip()
+    raw_explicit = env.get("ANSIBLE_CONFIG", "")
+    raw_site_dir_value = env.get("STAYTURGID_SITE_DIR", "")
+    _reject_control_chars(raw_explicit, label="ANSIBLE_CONFIG")
+    _reject_control_chars(raw_site_dir_value, label="STAYTURGID_SITE_DIR")
+    explicit = raw_explicit.strip()
+    site_dir_value = raw_site_dir_value.strip()
     slug: str | None = None
     private_dir: Path | None = None
     raw_site_dir: Path
@@ -111,7 +211,7 @@ def resolve_ansible_context(
             raise AnsibleConfigError(str(exc)) from exc
         raw_config = raw_config if raw_config.is_absolute() else (Path.cwd() / raw_config)
         raw_site_dir = raw_config.parent
-        config = raw_config.resolve()
+        config = _safe_resolve(raw_config, label="ANSIBLE_CONFIG")
         source = "ANSIBLE_CONFIG"
         site_dir = config.parent
         slug = extract_tendcf_public_slug(site_dir.name)
@@ -120,8 +220,8 @@ def resolve_ansible_context(
             raw_site_dir = expand_user_path(site_dir_value, env, label="STAYTURGID_SITE_DIR")
         except SiteDiscoveryError as exc:
             raise AnsibleConfigError(str(exc)) from exc
-        site_dir = raw_site_dir.resolve()
-        config = (site_dir / "ansible.cfg").resolve()
+        site_dir = _safe_resolve(raw_site_dir, label="STAYTURGID_SITE_DIR")
+        config = _safe_resolve(site_dir / "ansible.cfg", label="STAYTURGID_SITE_DIR ansible.cfg")
         source = "STAYTURGID_SITE_DIR"
         slug = extract_tendcf_public_slug(site_dir.name)
     else:
@@ -131,7 +231,7 @@ def resolve_ansible_context(
             raise AnsibleConfigError(str(exc)) from exc
         raw_site_dir = selection.path
         site_dir = selection.path
-        config = (site_dir / "ansible.cfg").resolve()
+        config = _safe_resolve(site_dir / "ansible.cfg", label=f"{selection.source} ansible.cfg")
         source = selection.source
         slug = selection.slug
         private_dir = selection.private_dir
@@ -143,7 +243,13 @@ def resolve_ansible_context(
     except SiteDiscoveryError as exc:
         raise AnsibleConfigError(str(exc)) from exc
 
-    if not config.is_file():
+    try:
+        config_is_file = config.is_file()
+    except OSError as exc:
+        raise AnsibleConfigError(
+            f"Cannot inspect Ansible config {_sanitize_detail(str(config))}: {_sanitize_detail(str(exc))}"
+        ) from exc
+    if not config_is_file:
         if source == "ANSIBLE_CONFIG":
             raise AnsibleConfigError(f"ANSIBLE_CONFIG points to a missing file: {config}")
         raise AnsibleConfigError(
@@ -158,22 +264,30 @@ def resolve_ansible_context(
             raise AnsibleConfigError(str(exc)) from exc
 
     inventory_value = _config_value(config, "inventory")
+    _reject_control_chars(inventory_value, label="inventory")
     if not inventory_value:
         raise AnsibleConfigError(f"Selected Ansible config has no [defaults] inventory: {config}")
     inventory_values = [item.strip() for item in inventory_value.split(",") if item.strip()]
     if not inventory_values:
         raise AnsibleConfigError(f"Selected Ansible config has no [defaults] inventory: {config}")
-    inventories = tuple(_expand_path(item, base=config.parent).resolve() for item in inventory_values)
+    inventories = tuple(
+        _safe_resolve(_expand_path(item, base=config.parent, environ=env), label="inventory")
+        for item in inventory_values
+    )
     # Compatibility for callers that need the site-owned host inventory rather
     # than the full precedence stack: Ansible applies later sources last.
     inventory = inventories[-1]
 
     collections_value = _config_value(config, "collections_path")
-    if collections_value:
-        first_collection_path = collections_value.split(os.pathsep, 1)[0]
-        collections_path = _expand_path(first_collection_path, base=config.parent).resolve()
+    _reject_control_chars(collections_value, label="collections_path")
+    first_collection_path = collections_value.split(os.pathsep, 1)[0].strip() if collections_value else ""
+    if first_collection_path:
+        collections_path = _safe_resolve(
+            _expand_path(first_collection_path, base=config.parent, environ=env),
+            label="collections_path",
+        )
     else:
-        collections_path = (repo_root / ".ansible" / "collections").resolve()
+        collections_path = _safe_resolve(repo_root / ".ansible" / "collections", label="collections_path")
 
     context = AnsibleContext(
         config=config,
@@ -249,7 +363,12 @@ def resolved_env(
     return env
 
 
-def require_limit_hosts(context: AnsibleContext, limit: str) -> list[str]:
+def require_limit_hosts(
+    context: AnsibleContext,
+    limit: str,
+    *,
+    timeout: float = DEFAULT_LIST_HOSTS_TIMEOUT_SECONDS,
+) -> list[str]:
     """Return the hosts the resolved inventory matches for *limit*; never zero.
 
     A limit that matches no hosts means the wrong configuration was selected
@@ -257,21 +376,60 @@ def require_limit_hosts(context: AnsibleContext, limit: str) -> list[str]:
     deploy/verify as green without touching any device.
     """
 
+    if not isinstance(limit, str):
+        raise AnsibleConfigError(f"Host limit must be a string, got {type(limit).__name__}")
+    _reject_control_chars(limit, label="Host limit")
+    if limit.lstrip().startswith("-"):
+        raise AnsibleConfigError(
+            f"Host limit must not start with '-' (CLI option injection rejected): {_sanitize_detail(limit)}"
+        )
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or not (0.0 < float(timeout) <= MAX_SUBPROCESS_TIMEOUT_SECONDS)
+    ):
+        raise AnsibleConfigError(
+            f"Invalid timeout {timeout!r}: must be finite and in (0, {MAX_SUBPROCESS_TIMEOUT_SECONDS}]"
+        )
+    for path in context.inventory_paths:
+        if "\x00" in str(path):
+            raise AnsibleConfigError("Selected inventory path contains a NUL byte")
+
     require_inventory(context)
-    result = subprocess.run(
-        ["ansible", "--list-hosts", *context.inventory_args(), limit or "all"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
+    try:
+        result = subprocess.run(
+            ["ansible", "--list-hosts", *context.inventory_args(), limit or "all"],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(timeout),
+            check=False,
+        )
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        stderr_detail = ""
+        if isinstance(exc, subprocess.TimeoutExpired) and exc.stderr:
+            raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
+            stderr_detail = _sanitize_detail(raw_err)
+        detail = _sanitize_detail(str(exc))
+        if stderr_detail:
+            detail = f"{detail} ({stderr_detail})"
+        raise AnsibleConfigError(
+            f"ansible --list-hosts failed for limit '{limit}' using {context.source} config {context.config}: {detail}"
+        ) from exc
+
+    if type(result.returncode) is not int or result.returncode != 0:
+        raw_stderr = result.stderr if isinstance(result.stderr, str) else ""
+        err_detail = _sanitize_detail(raw_stderr)
+        if type(result.returncode) is not int and not err_detail:
+            err_detail = f"invalid return code {result.returncode!r}"
         raise AnsibleConfigError(
             f"ansible --list-hosts failed for limit '{limit}' using {context.source} "
-            f"config {context.config}:\n{result.stderr.strip()}"
+            f"config {context.config}:\n{err_detail}"
         )
-    hosts = [
-        line.strip() for line in result.stdout.splitlines() if line.strip() and not line.lstrip().startswith("hosts (")
-    ]
+    stdout = result.stdout if isinstance(result.stdout, str) else ""
+    hosts = [line.strip() for line in stdout.splitlines() if line.strip() and not line.lstrip().startswith("hosts (")]
     if not hosts:
         raise AnsibleConfigError(
             f"Limit '{limit}' matches zero hosts in the inventory selected by "
@@ -328,6 +486,11 @@ def require_fresh_checkout(repo_root: Path, environ: Mapping[str, str] | None = 
     chokepoint as genuine live-applies.
     """
 
+    repo_root_str = str(repo_root)
+    if "\x00" in repo_root_str:
+        raise AnsibleConfigError("Repository root path contains a NUL byte")
+    safe_repo_root = _sanitize_detail(repo_root_str)
+
     env = os.environ if environ is None else environ
     if env.get("STAYTURGID_SKIP_FRESHNESS_CHECK", "").strip() == "1":
         return
@@ -336,44 +499,78 @@ def require_fresh_checkout(repo_root: Path, environ: Mapping[str, str] | None = 
 
     def _git(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["git", "-C", str(repo_root), *args],
+            ["git", "-C", repo_root_str, *args],
             capture_output=True,
-            text=True,
-            timeout=15,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
         )
+
+    def _warn_git_failure(action: str, detail: str) -> None:
+        print(
+            f"WARNING: could not {action} for {safe_repo_root} ({detail or 'unknown error'}) "
+            "— proceeding without the check.",
+            file=sys.stderr,
+        )
+
+    def _proc_err_detail(proc: subprocess.CompletedProcess[str]) -> str:
+        raw_err = proc.stderr if isinstance(proc.stderr, str) else ""
+        sanitized = _sanitize_detail(raw_err)
+        if sanitized:
+            return sanitized
+        if type(proc.returncode) is not int:
+            return f"invalid return code {proc.returncode!r}"
+        return "unknown error"
 
     if not (repo_root / ".git").exists():
         return  # Not a git checkout (e.g. an extracted tarball) — nothing to check.
 
-    fetch = _git("fetch", "origin", "master", "--quiet")
-    if fetch.returncode != 0:
-        print(
-            f"WARNING: could not fetch origin/master to check {repo_root} for staleness "
-            f"({fetch.stderr.strip() or 'unknown error'}) — proceeding without the check.",
-            file=sys.stderr,
-        )
+    try:
+        fetch = _git("fetch", "origin", "master", "--quiet")
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        _warn_git_failure("fetch origin/master to check staleness", _sanitize_detail(str(exc)))
+        return
+    if type(fetch.returncode) is not int or fetch.returncode != 0:
+        _warn_git_failure("fetch origin/master to check staleness", _proc_err_detail(fetch))
         return
 
-    behind = _git("rev-list", "--count", "HEAD..origin/master")
-    if behind.returncode == 0 and behind.stdout.strip().isdigit() and int(behind.stdout.strip()) > 0:
-        n = behind.stdout.strip()
-        raise AnsibleConfigError(
-            f"{repo_root} is {n} commit(s) behind origin/master. Live-apply recipes read their "
-            "source of truth from this checkout — a stale one silently re-applies old config "
-            "instead of what you think you're deploying (this exact failure mode already caused "
-            "a real incident, see require_fresh_checkout()'s docstring). Sync first:\n"
-            f"  cd {repo_root} && git fetch origin master && git reset --hard origin/master\n"
-            "Set STAYTURGID_SKIP_FRESHNESS_CHECK=1 to bypass intentionally."
-        )
+    try:
+        behind = _git("rev-list", "--count", "HEAD..origin/master")
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        _warn_git_failure("check staleness via git rev-list", _sanitize_detail(str(exc)))
+    else:
+        if type(behind.returncode) is not int or behind.returncode != 0:
+            _warn_git_failure("check staleness via git rev-list", _proc_err_detail(behind))
+        else:
+            behind_out = behind.stdout.strip() if isinstance(behind.stdout, str) else ""
+            if behind_out.isascii() and behind_out.isdigit() and int(behind_out) > 0:
+                raise AnsibleConfigError(
+                    f"{repo_root} is {behind_out} commit(s) behind origin/master. Live-apply recipes read their "
+                    "source of truth from this checkout — a stale one silently re-applies old config "
+                    "instead of what you think you're deploying (this exact failure mode already caused "
+                    "a real incident, see require_fresh_checkout()'s docstring). Sync first:\n"
+                    f"  cd {repo_root} && git fetch origin master && git reset --hard origin/master\n"
+                    "Set STAYTURGID_SKIP_FRESHNESS_CHECK=1 to bypass intentionally."
+                )
 
-    status = _git("status", "--porcelain")
-    if status.returncode == 0 and status.stdout.strip():
-        raise AnsibleConfigError(
-            f"{repo_root} has uncommitted changes. This checkout should normally be a pure "
-            "mirror of origin/master — live-apply recipes will read your local edits as if "
-            "they were the real deployed source, which is almost never what you want here. "
-            "Commit/push from a task workspace instead (see AGENTS.md), or stash if this is "
-            "a mistake:\n"
-            f"  cd {repo_root} && git stash\n"
-            "Set STAYTURGID_SKIP_FRESHNESS_CHECK=1 to bypass intentionally."
-        )
+    try:
+        status = _git("status", "--porcelain")
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        _warn_git_failure("check uncommitted changes via git status", _sanitize_detail(str(exc)))
+    else:
+        if type(status.returncode) is not int or status.returncode != 0:
+            _warn_git_failure("check uncommitted changes via git status", _proc_err_detail(status))
+        else:
+            status_out = status.stdout if isinstance(status.stdout, str) else ""
+            if status_out.strip():
+                raise AnsibleConfigError(
+                    f"{repo_root} has uncommitted changes. This checkout should normally be a pure "
+                    "mirror of origin/master — live-apply recipes will read your local edits as if "
+                    "they were the real deployed source, which is almost never what you want here. "
+                    "Commit/push from a task workspace instead (see AGENTS.md), or stash if this is "
+                    "a mistake:\n"
+                    f"  cd {repo_root} && git stash\n"
+                    "Set STAYTURGID_SKIP_FRESHNESS_CHECK=1 to bypass intentionally."
+                )
