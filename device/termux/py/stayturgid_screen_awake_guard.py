@@ -58,6 +58,12 @@ _MAX_STAY_ON_MASK = 2_147_483_647
 _MAX_SANITIZE_PASSES = 6
 _MAX_PEM_LABEL_LEN = 256
 _MAX_SCHEME_LEN = 32
+_MAX_HOST_LEN = 255
+_MAX_UNQUOTE_ROUNDS = 4
+_MAX_NESTED_DEPTH = 4
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 1024
+_MAX_JSON_INT_DIGITS = 4300
 _READ_CHUNK_BYTES = 65536
 _TMP_CREATE_ATTEMPTS = 16
 _KILL_WAIT_SEC = 0.2
@@ -67,6 +73,8 @@ _ASCII_DIGITS_RE = re.compile(r"\A[0-9]{1,20}\Z")
 _SAFE_ACTION_PATH_RE = re.compile(r"\A/[A-Za-z0-9_./-]+\Z")
 _PEM_LABEL_RE = re.compile(r"\A[A-Za-z0-9 _-]{1,%d}\Z" % _MAX_PEM_LABEL_LEN)
 _SCHEME_CHAR_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9+.-]{0,%d}\Z" % (_MAX_SCHEME_LEN - 1))
+_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _AUTH_HEADER_RE = re.compile(
     r"""(?<![A-Za-z0-9_-])((?:proxy-)?authorization)(["']?[ \t]*[:=][ \t]*)(["']?)""",
     re.IGNORECASE,
@@ -86,8 +94,11 @@ _DEFAULT_REASON = "screen is held awake"
 _ANSI_PRESENT_RE = re.compile(r"[\x1b\x80-\x9f]")
 _C1_PRESENT_RE = re.compile(r"[\x80-\x9f]")
 _CTRL_STRIP_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
-_QF_START_RE = re.compile(r"[?#]")
+_QF_START_RE = re.compile(r"[?#;]")
 _QUERY_STOP_RE = re.compile(r"""[ \t\r\n"'>)\]#?]""")
+_URL_END_RE = re.compile(r"""[ \t\r\n"'>)?#,;]""")
+_PCT_TRIGGER_RE = re.compile(r"%(?:25){0,3}(?:23|3[fFbBdDaA])")
+_NON_WS_TOKEN_RE = re.compile(r"""[^ \t\r\n"'>)(<]+""")
 _LINE_WS_RE = re.compile(r"[\r\n\t]+")
 _SENSITIVE_HINT_RE = re.compile(
     r"token|secret|pass|pwd|auth|key|sig|session|sid|jwt|code|cookie|cred|saml|%",
@@ -110,6 +121,7 @@ _SENSITIVE_PARAM_EXACT = frozenset(
         "credential",
         "csrf_token",
         "id_token",
+        "jsessionid",
         "jwt",
         "key",
         "oauth_token",
@@ -117,6 +129,7 @@ _SENSITIVE_PARAM_EXACT = frozenset(
         "pass",
         "passwd",
         "password",
+        "phpsessid",
         "private_key",
         "pwd",
         "refresh_token",
@@ -161,6 +174,8 @@ _SENSITIVE_PARAM_SUFFIXES = (
     "-security-token",
     "_credential",
     "-credential",
+    "_sessionid",
+    "-sessionid",
 )
 
 _QUICK_TIMEOUTS = (
@@ -723,16 +738,116 @@ def _redact_auth_headers(text: str) -> str:
     )
 
 
+def _unquote_bounded(text: str, max_rounds: int = _MAX_UNQUOTE_ROUNDS) -> str:
+    cur = text
+    for _ in range(max_rounds):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _is_sensitive_param(key: str) -> bool:
-    norm = key.lower()
-    if "%" in norm:
-        norm = unquote(norm).lower()
+    norm = _unquote_bounded(key).strip().lower() if "%" in key else key.strip().lower()
     if norm in _SENSITIVE_PARAM_EXACT:
         return True
     return norm.endswith(_SENSITIVE_PARAM_SUFFIXES)
 
 
-def _redact_param_segment(segment: str) -> str:
+def _is_valid_port(port: str) -> bool:
+    if not port or len(port) > 5 or not port.isascii() or not port.isdigit():
+        return False
+    val = int(port, 10)
+    return 1 <= val <= 65535
+
+
+def _has_invalid_port(before_slash: str) -> bool:
+    if not before_slash:
+        return False
+    if before_slash.startswith("["):
+        close_b = before_slash.find("]")
+        if close_b < 0:
+            return True
+        rest = before_slash[close_b + 1 :]
+        if not rest:
+            return False
+        return not (rest.startswith(":") and _is_valid_port(rest[1:]))
+    if ":" not in before_slash:
+        return False
+    if before_slash.count(":") > 1:
+        return True
+    _host, port = before_slash.split(":", 1)
+    return not _is_valid_port(port)
+
+
+def _is_host_after_at(host_part: str) -> bool:
+    if not host_part or len(host_part) > _MAX_HOST_LEN:
+        return False
+    if host_part.startswith("["):
+        close_b = host_part.find("]")
+        if close_b <= 1:
+            return False
+        rest = host_part[close_b + 1 :]
+        return not rest or (rest.startswith(":") and _is_valid_port(rest[1:]))
+    host = host_part
+    if ":" in host_part:
+        if host_part.count(":") > 1:
+            return False
+        host, port = host_part.split(":", 1)
+        if not _is_valid_port(port):
+            return False
+        if not host:
+            return False
+    low = host.lower()
+    if low == "localhost":
+        return True
+    if "." not in host:
+        return False
+    labels = host.split(".")
+    return len(labels) >= 2 and all(_HOST_LABEL_RE.fullmatch(label) is not None for label in labels)
+
+
+def _find_slash_userinfo_at(cand: str, first_slash: int) -> int:
+    has_invalid = _has_invalid_port(cand[:first_slash])
+    seg_start = first_slash
+    cand_len = len(cand)
+    matched_at = -1
+    first_at = -1
+    while seg_start <= cand_len:
+        seg_end = cand.find("/", seg_start)
+        if seg_end < 0:
+            seg_end = cand_len
+        seg = cand[seg_start:seg_end]
+        if "@" in seg:
+            if first_at < 0:
+                first_at = seg_start + seg.find("@")
+            last_ai = seg.rfind("@")
+            if _is_host_after_at(seg[last_ai + 1 :]):
+                matched_at = seg_start + last_ai
+        if seg_end == cand_len:
+            break
+        seg_start = seg_end + 1
+    if matched_at >= 0:
+        return matched_at
+    if has_invalid and first_at >= 0:
+        return first_at
+    return -1
+
+
+def _redact_kv(k: str, v: str, depth: int) -> str | None:
+    if k and _is_sensitive_param(k):
+        return None if v == _REDACTED else k + "=" + _REDACTED
+    if depth < _MAX_NESTED_DEPTH and "%" in v and _PCT_TRIGGER_RE.search(v) is not None:
+        red_v = _redact_percent_encoded_token(v, depth)
+        if red_v != v:
+            return k + "=" + red_v
+    return None
+
+
+def _redact_param_segment(segment: str, *, _depth: int = 0) -> str:
     if "=" not in segment:
         return segment
     has_semi = ";" in segment
@@ -749,8 +864,9 @@ def _redact_param_segment(segment: str) -> str:
             for sub in subparts:
                 if "=" in sub:
                     k, v = sub.split("=", 1)
-                    if k and _is_sensitive_param(k) and v != _REDACTED:
-                        new_sub.append(k + "=" + _REDACTED)
+                    replacement = _redact_kv(k, v, _depth)
+                    if replacement is not None:
+                        new_sub.append(replacement)
                         changed = True
                     else:
                         new_sub.append(sub)
@@ -759,8 +875,9 @@ def _redact_param_segment(segment: str) -> str:
             rebuilt.append(";".join(new_sub))
         else:
             k, v = part.split("=", 1)
-            if k and _is_sensitive_param(k) and v != _REDACTED:
-                rebuilt.append(k + "=" + _REDACTED)
+            replacement = _redact_kv(k, v, _depth)
+            if replacement is not None:
+                rebuilt.append(replacement)
                 changed = True
             else:
                 rebuilt.append(part)
@@ -780,9 +897,7 @@ def _redact_url_userinfo(text: str) -> str:
             break
         scheme_start = idx
         limit = max(pos, idx - _MAX_SCHEME_LEN)
-        while scheme_start > limit and text[scheme_start - 1] in (
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
-        ):
+        while scheme_start > limit and text[scheme_start - 1] in _SCHEME_CHARS:
             scheme_start -= 1
         scheme = text[scheme_start:idx]
         if not _SCHEME_CHAR_RE.fullmatch(scheme):
@@ -790,23 +905,46 @@ def _redact_url_userinfo(text: str) -> str:
             pos = idx + 3
             continue
         auth_start = idx + 3
-        j = auth_start
-        while j < n and text[j] not in ("/", "?", "#", " ", "\t", "\r", "\n", '"', "'", ">", ")"):
-            j += 1
-        authority = text[auth_start:j]
-        at_idx = authority.rfind("@")
-        out.append(text[pos:auth_start])
-        if at_idx >= 0:
-            out.append(_REDACTED)
-            out.append(authority[at_idx:])
+        next_slash = text.find("/", auth_start)
+        nested_sep = text.find("://", next_slash + 1) if next_slash >= 0 else -1
+        bound = nested_sep if nested_sep >= 0 else n
+        end_m = _URL_END_RE.search(text, auth_start, bound)
+        if end_m is not None:
+            tok_end = end_m.start()
+        elif nested_sep >= 0:
+            tok_end = nested_sep
+            while tok_end > next_slash + 1 and text[tok_end - 1] in _SCHEME_CHARS:
+                tok_end -= 1
         else:
-            out.append(authority)
-        pos = j
+            tok_end = n
+        cand = text[auth_start:tok_end]
+        first_slash = cand.find("/")
+        out.append(text[pos:auth_start])
+        if "@" not in cand:
+            out.append(cand)
+            pos = tok_end
+            continue
+        before_slash = cand if first_slash < 0 else cand[:first_slash]
+        direct_at = before_slash.rfind("@")
+        if direct_at >= 0:
+            out.append(_REDACTED)
+            out.append(before_slash[direct_at:])
+            pos = auth_start + len(before_slash)
+            continue
+        slash_at = _find_slash_userinfo_at(cand, first_slash)
+        if slash_at >= 0:
+            out.append(_REDACTED)
+            out.append(cand[slash_at:])
+        else:
+            out.append(cand)
+        pos = tok_end
     return "".join(out)
 
 
-def _redact_query_and_fragment(text: str) -> str:
-    if ("?" not in text and "#" not in text) or "=" not in text or _SENSITIVE_HINT_RE.search(text) is None:
+def _redact_query_and_fragment(text: str, *, _depth: int = 0) -> str:
+    if ("?" not in text and "#" not in text and ";" not in text) or "=" not in text:
+        return text
+    if _SENSITIVE_HINT_RE.search(text) is None:
         return text
     out: list[str] = []
     pos = 0
@@ -840,7 +978,7 @@ def _redact_query_and_fragment(text: str) -> str:
             seg_end = sidx
             break
         orig_seg = text[seg_start:seg_end]
-        red_seg = _redact_param_segment(orig_seg)
+        red_seg = _redact_param_segment(orig_seg, _depth=_depth)
         if red_seg != orig_seg:
             if not changed:
                 changed = True
@@ -852,6 +990,57 @@ def _redact_query_and_fragment(text: str) -> str:
             out.append(text[pos:seg_end])
         pos = seg_end
     return "".join(out) if changed else text
+
+
+def _redact_nested_value(text: str, depth: int) -> str:
+    cur = _redact_auth_headers(text)
+    cur = _redact_url_userinfo(cur)
+    cur = _redact_query_and_fragment(cur, _depth=depth)
+    return cur
+
+
+def _redact_percent_encoded_token(tok: str, depth: int) -> str:
+    if depth >= _MAX_NESTED_DEPTH or "%" not in tok:
+        return tok
+    cur = tok
+    for _ in range(_MAX_UNQUOTE_ROUNDS):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+        low = cur.lower()
+        if "authorization" in low or _BEARER_WORD in low or "://" in cur or "?" in cur or "#" in cur or ";" in cur:
+            red = _redact_nested_value(cur, depth + 1)
+            if red != cur:
+                return red
+    return tok
+
+
+def _redact_percent_encoded(text: str, *, _depth: int = 0) -> str:
+    if _depth >= _MAX_NESTED_DEPTH or "%" not in text:
+        return text
+    if _PCT_TRIGGER_RE.search(text) is None:
+        return text
+    out: list[str] = []
+    pos = 0
+    changed = False
+    for m in _NON_WS_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if "%" not in tok or _PCT_TRIGGER_RE.search(tok) is None:
+            continue
+        red = _redact_percent_encoded_token(tok, _depth)
+        if red != tok:
+            if not changed:
+                changed = True
+            out.append(text[pos : m.start()])
+            out.append(red)
+            pos = m.end()
+    if not changed:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def sanitize_text(text: object, *, max_len: int | None = None) -> str:
@@ -866,6 +1055,7 @@ def sanitize_text(text: object, *, max_len: int | None = None) -> str:
         nxt = _redact_auth_headers(nxt)
         nxt = _redact_url_userinfo(nxt)
         nxt = _redact_query_and_fragment(nxt)
+        nxt = _redact_percent_encoded(nxt)
         if nxt == cur:
             break
         cur = nxt
@@ -1312,6 +1502,166 @@ def _dialog_choice(values: object) -> str:
     return stdout[:_MAX_DIALOG_BYTES]
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_JSON_ESC_CHARS = frozenset('"\\/bfnrt')
+_JSON_DELIM_CHARS = frozenset(" \t\r\n,}] :")
+
+
+def _reject_json_constant(_value: str) -> Any:
+    raise ValueError("non-standard JSON constant")
+
+
+def _strict_parse_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError("non-finite JSON float")
+    return parsed
+
+
+def _strict_parse_int(value: str) -> int:
+    digits = value[1:] if value.startswith("-") else value
+    if len(digits) > _MAX_JSON_INT_DIGITS:
+        raise ValueError("oversized JSON integer")
+    return int(value, 10)
+
+
+def _no_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key")
+        out[key] = val
+    return out
+
+
+def _scan_json_string(raw: str, start: int) -> int:
+    n = len(raw)
+    i = start + 1
+    while i < n:
+        ch = raw[i]
+        oc = ord(ch)
+        if oc < 0x20 or 0xD800 <= oc <= 0xDFFF:
+            return -1
+        if ch == '"':
+            return i + 1
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                return -1
+            esc = raw[i]
+            if esc == "u":
+                if i + 4 >= n:
+                    return -1
+                hx = raw[i + 1 : i + 5]
+                if not all(c in _HEX_CHARS for c in hx):
+                    return -1
+                unit = int(hx, 16)
+                if 0xD800 <= unit <= 0xDBFF:
+                    if i + 10 >= n or raw[i + 5] != "\\" or raw[i + 6] != "u":
+                        return -1
+                    low_hx = raw[i + 7 : i + 11]
+                    if not all(c in _HEX_CHARS for c in low_hx):
+                        return -1
+                    low_unit = int(low_hx, 16)
+                    if not (0xDC00 <= low_unit <= 0xDFFF):
+                        return -1
+                    i += 11
+                elif 0xDC00 <= unit <= 0xDFFF:
+                    return -1
+                else:
+                    i += 5
+            elif esc in _JSON_ESC_CHARS:
+                i += 1
+            else:
+                return -1
+        else:
+            i += 1
+    return -1
+
+
+def _precheck_json(raw: str) -> bool:
+    if len(raw) > _MAX_DIALOG_BYTES:
+        return False
+    n = len(raw)
+    depth = 0
+    nodes = 0
+    i = 0
+    while i < n:
+        ch = raw[i]
+        oc = ord(ch)
+        if 0xD800 <= oc <= 0xDFFF:
+            return False
+        if ch == '"':
+            nodes += 1
+            if nodes > _MAX_JSON_NODES:
+                return False
+            end = _scan_json_string(raw, i)
+            if end < 0:
+                return False
+            i = end
+        elif ch in ("{", "["):
+            depth += 1
+            nodes += 1
+            if depth > _MAX_JSON_DEPTH or nodes > _MAX_JSON_NODES:
+                return False
+            i += 1
+        elif ch in ("}", "]"):
+            depth -= 1
+            if depth < 0:
+                return False
+            i += 1
+        elif ch in (" ", "\t", "\r", "\n", ",", ":"):
+            i += 1
+        elif ch == "-" or ("0" <= ch <= "9"):
+            nodes += 1
+            if nodes > _MAX_JSON_NODES:
+                return False
+            j = i + 1 if ch == "-" else i
+            digits = 0
+            while j < n and "0" <= raw[j] <= "9":
+                digits += 1
+                j += 1
+            if j < n and raw[j] == ".":
+                j += 1
+                while j < n and "0" <= raw[j] <= "9":
+                    digits += 1
+                    j += 1
+            if j < n and raw[j] in ("e", "E"):
+                j += 1
+                if j < n and raw[j] in ("+", "-"):
+                    j += 1
+                while j < n and "0" <= raw[j] <= "9":
+                    digits += 1
+                    j += 1
+            if digits == 0 or digits > _MAX_JSON_INT_DIGITS:
+                return False
+            i = j
+        elif ch == "t" and raw.startswith("true", i):
+            nodes += 1
+            if nodes > _MAX_JSON_NODES:
+                return False
+            i += 4
+            if i < n and raw[i] not in _JSON_DELIM_CHARS:
+                return False
+        elif ch == "f" and raw.startswith("false", i):
+            nodes += 1
+            if nodes > _MAX_JSON_NODES:
+                return False
+            i += 5
+            if i < n and raw[i] not in _JSON_DELIM_CHARS:
+                return False
+        elif ch == "n" and raw.startswith("null", i):
+            nodes += 1
+            if nodes > _MAX_JSON_NODES:
+                return False
+            i += 4
+            if i < n and raw[i] not in _JSON_DELIM_CHARS:
+                return False
+        else:
+            return False
+    return depth == 0
+
+
 def _extract_dialog_text(out: object) -> str:
     if type(out) is not str or not out:
         return ""
@@ -1319,9 +1669,18 @@ def _extract_dialog_text(out: object) -> str:
     if not stripped:
         return ""
     if stripped.startswith("{"):
+        if not _precheck_json(stripped):
+            return ""
         try:
-            data = json.loads(stripped)
-        except ValueError:
+            data = json.loads(
+                stripped,
+                strict=True,
+                object_pairs_hook=_no_duplicate_pairs,
+                parse_constant=_reject_json_constant,
+                parse_float=_strict_parse_float,
+                parse_int=_strict_parse_int,
+            )
+        except (ValueError, RecursionError):
             return ""
         if type(data) is not dict:
             return ""

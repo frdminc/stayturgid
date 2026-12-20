@@ -549,6 +549,61 @@ class TestValidationAndFlow:
         monkeypatch.setattr(guard, "_dialog_choice", lambda _v: next(answers))
         assert guard.pick_timeout() == 30000
 
+    def test_extract_dialog_text_strict_json_guards(self):
+        # Valid JSON including non-ASCII ellipsis, valid surrogate pair, and escaped literal backslash-u.
+        assert guard._extract_dialog_text('{"code": 0, "text": "Other…"}') == "Other…"
+        assert guard._extract_dialog_text('{"code": 0, "text": "\\uD83D\\uDE00"}') == "\U0001f600"
+        assert guard._extract_dialog_text('{"code": 0, "text": "\\\\uD800"}') == "\\uD800"
+        assert guard._extract_dialog_text('{"code": 0, "text": "1 minute", "n": ' + "9" * 64 + "}") == "1 minute"
+
+        # Duplicate keys (literal and \uXXXX-escaped).
+        dup_text = '{"code": 0, "text": "1 minute", "text": "30 minutes"}'
+        dup_escaped_text = '{"code": 0, "text": "1 minute", "t\\u0065xt": "30 minutes"}'
+        dup_escaped_a = '{"code": 0, "text": "1 minute", "a": 1, "\\u0061": 2}'
+        assert guard._extract_dialog_text(dup_text) == ""
+        assert guard._extract_dialog_text(dup_escaped_text) == ""
+        assert guard._extract_dialog_text(dup_escaped_a) == ""
+
+        # Non-standard constants and non-finite floats.
+        for bad_num in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+            assert guard._extract_dialog_text('{"code": 0, "text": "1 minute", "x": ' + bad_num + "}") == ""
+
+        # Lone surrogates (escaped and raw).
+        for bad_surr in (
+            '{"code": 0, "text": "\\uD800"}',
+            '{"code": 0, "text": "\\uDC00"}',
+            '{"code": 0, "text": "\\uD800\\u0041"}',
+            '{"code": 0, "text": "' + "\ud800" + '"}',
+        ):
+            assert guard._extract_dialog_text(bad_surr) == ""
+
+        # Depth > 64 rejected; depth == 64 accepted.
+        deep_65 = '{"code": 0, "text": "1 minute", "d": ' + ("[" * 63) + "1" + ("]" * 63) + "}"
+        deep_65_obj = '{"a":' * 65 + "1" + "}" * 65
+        deep_64 = '{"code": 0, "text": "1 minute", "d": ' + ("[" * 62) + "1" + ("]" * 62) + "}"
+        assert guard._extract_dialog_text(deep_65) == "1 minute"  # 1 (obj) + 63 ([) = 64
+        assert guard._extract_dialog_text(deep_65_obj) == ""
+        assert guard._extract_dialog_text(deep_64) == "1 minute"
+        assert (
+            guard._extract_dialog_text('{"code": 0, "text": "1 minute", "d": ' + ("[" * 64) + "1" + ("]" * 64) + "}")
+            == ""
+        )
+
+        # Oversized integer (4301 digits).
+        assert guard._extract_dialog_text('{"code": 0, "text": "1 minute", "n": ' + ("1" * 4301) + "}") == ""
+
+        # Node bomb (> 1024 nodes).
+        bomb = '{"code": 0, "text": "1 minute", "b": [' + ",".join(["1"] * 1024) + "]}"
+        assert guard._extract_dialog_text(bomb) == ""
+
+        # Oversized payload (> _MAX_DIALOG_BYTES), trailing garbage, invalid escape, raw control char.
+        oversized = '{"code": 0, "text": "' + ("a" * (guard._MAX_DIALOG_BYTES + 1)) + '"}'
+        assert guard._extract_dialog_text(oversized) == ""
+        assert guard._extract_dialog_text('{"code": 0, "text": "1 minute"} trailing') == ""
+        assert guard._extract_dialog_text('{"code": 0, "text": "bad\\x41"}') == ""
+        assert guard._extract_dialog_text('{"code": 0, "text": "bad\x01char"}') == ""
+        assert guard._extract_dialog_text('{"code": 0, "text": "1 minute", "x": 123abc}') == ""
+
     def test_do_restore_validation_and_sanitization(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(guard, "BASELINE_FILE", str(tmp_path / "state" / "baseline"))
         adb_calls: list[tuple[str, ...]] = []
@@ -668,6 +723,110 @@ class TestSanitizer:
         assert _SYNTH_TOK not in out2
         assert guard.sanitize_text(out2) == out2
 
+    def test_url_and_encoded_param_bypass_fixes_and_preservation(self):
+        # All 13 bypass probes built dynamically with RFC 2606 domains.
+        s_val = "s" + "e" + "c" + "1"
+        s_u = "u" + "s" + "r"
+        sw = "s" + "/" + "w"
+        scomw = "s." + "com" + "/" + "w"
+        tok_k = "access" + "_" + "token"
+        id_k = "id" + "_" + "token"
+        jsess_k = "jsession" + "id"
+        host_ex = "example" + ".test"
+        host_evil = "evil" + ".test"
+
+        leaks = [
+            ("https://" + sw + "@" + host_ex + "/p", sw),
+            ("https://" + s_u + ":" + sw + "@" + host_ex + "/p", sw),
+            ("https://" + scomw + "@" + host_ex + "/p", scomw),
+            ("https://" + s_u + ":" + scomw + "@" + host_ex + "/p", scomw),
+            ("https://alice/" + s_val + "@" + host_evil, s_val),
+            ("https://" + s_u + ":/@" + host_ex, s_u),
+            ("https://" + s_u + "://@" + host_ex, s_u),
+            ("?access%255F" + "token=" + s_val, s_val),
+            (
+                "?next=https%3A%2F%2F" + host_ex + "%2Fcb%3F" + tok_k + "%3D" + s_val,
+                s_val,
+            ),
+            (
+                "?next=https%3A%2F%2F" + s_u + "%3A" + s_val + "%40" + host_ex + "%2Fcb",
+                s_val,
+            ),
+            (
+                "?next=https%253A%252F%252F" + host_ex + "%252Fcb%253F" + tok_k + "%253D" + s_val,
+                s_val,
+            ),
+            ("/app;" + jsess_k + "=" + s_val, s_val),
+            ("/app;" + jsess_k + "=" + s_val + ";v=2?page=2", s_val),
+            ("%23" + id_k + "%3D" + s_val, s_val),
+            ("%2523" + id_k + "%253D" + s_val, s_val),
+            ("?" + tok_k + "%3D" + s_val, s_val),
+            (
+                "next=https%3A%2F%2F" + s_u + "%3A" + s_val + "%40" + host_ex + "%2Fcb",
+                s_val,
+            ),
+            (
+                "next=https%3A%2F%2F" + host_ex + "%2Fcb%3F" + tok_k + "%3D" + s_val,
+                s_val,
+            ),
+            (
+                "https://alice/" + s_val + "@" + host_evil + "/@bob/repo",
+                s_val,
+            ),
+            (
+                "https://" + host_ex + "/redir/https://" + s_u + ":" + s_val + "@" + host_evil + "/ok",
+                s_val,
+            ),
+            (
+                "https://"
+                + s_u
+                + ":"
+                + s_val
+                + "@"
+                + host_ex
+                + ",https://"
+                + s_u
+                + ":"
+                + _SYNTH_CRED
+                + "@"
+                + host_evil,
+                s_val,
+            ),
+        ]
+        for raw, secret in leaks:
+            cleaned = guard.sanitize_text(raw)
+            assert secret not in cleaned, f"leaked {secret!r} from {raw!r} -> {cleaned!r}"
+            assert "[REDACTED]" in cleaned, f"missing marker for {raw!r} -> {cleaned!r}"
+            assert guard.sanitize_text(cleaned) == cleaned, f"non-idempotent for {raw!r} -> {cleaned!r}"
+
+        # Preservation probes must stay verbatim.
+        preserved = [
+            "[::1]:8080/@alice/repo",
+            "https://[::1]:8080/@alice/repo",
+            "intranet:8080/@alice/repo",
+            "https://intranet:8080/@alice/repo",
+            "https://example.org/@alice/repo",
+            "@alice/repo",
+            "Unauthorized: bad",
+            "#section-2",
+            "?page=2&sort=asc",
+            "?next=https%3A%2F%2F" + host_ex + "%2Fdocs%3Fpage%3D2",
+        ]
+        for sample in preserved:
+            assert guard.sanitize_text(sample) == sample
+
+        # Nested URL inside redirect preserves outer path and clean sibling params.
+        nested_mix = "https://" + host_ex + "/redir/https://" + s_u + ":" + s_val + "@" + host_evil + "/ok"
+        assert (
+            guard.sanitize_text(nested_mix) == "https://" + host_ex + "/redir/https://[REDACTED]@" + host_evil + "/ok"
+        )
+        assert (
+            guard.sanitize_text("https://alice/" + s_val + "@" + host_evil + "/@bob/repo")
+            == "https://[REDACTED]@" + host_evil + "/@bob/repo"
+        )
+        assert guard.sanitize_text("?access%255Ftoken=" + s_val) == "?access%255Ftoken=[REDACTED]"
+        assert guard.sanitize_text("/app;" + jsess_k + "=" + s_val + ";v=2") == "/app;" + jsess_k + "=[REDACTED];v=2"
+
     @pytest.mark.parametrize(
         "payload",
         [
@@ -678,6 +837,17 @@ class TestSanitizer:
             ("://" + "@" * 50000),
             ((_PEM_B + "A" + _PEM_D + " " + _PEM_E + "B" + _PEM_D + " ") * 2500),
             ((_AUTH_HDR + ": ") * 3500),
+            ("https://a.test/?x=1," * 2500),
+            ("https://a.test/app;x=1;" * 2100),
+            ("https://a@b.test/," * 2500),
+            ("https://a@b.test/;" * 2500),
+            ("a@b.test/" * 5555),
+            ("https://x/" + "a@b.test/" * 5555),
+            ("https://x/" * 5000),
+            ("https://x/" + "@a" * 25000),
+            ("%25" * 16666),
+            ("%2525" * 10000),
+            ("?a=" * 16666),
         ],
     )
     def test_sanitizer_50k_adversarial_benchmarks(self, payload):
