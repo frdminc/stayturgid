@@ -79,10 +79,15 @@ _JSON_NUM_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?
 _JSON_WORD_RE = re.compile(r"[A-Za-z]+")
 _URL_SCAN_RE = re.compile(r"[\s\"'<>(){}\[\],;@/\\?#]")
 _FRAG_STOP_RE = re.compile(r"[\s\"'<>#,]")
-_RUN_HASH_RE = re.compile(r"#+")
-_AUTH_HEADER_RE = re.compile(r"(?i)\b((?:proxy-)?authorization[ \t]*[:=][ \t]*)([^\s,;]+(?:[ \t]+[^\s,;]+)?)")
-_BEARER_RE = re.compile(r"(?i)\b(bearer[ \t]+)([^\s,;\"']+)")
-_BASIC_RE = re.compile(r"(?i)\b(basic[ \t]+)((?=[A-Za-z0-9+/=_-]*[0-9+/=])[A-Za-z0-9+/=_-]{4,}|[A-Za-z0-9+/=_-]{8,})")
+_BARE_QF_TRIGGER_RE = re.compile(r"(?i)(?:#+|\?+|(?:%(?:25){0,3}(?:23|3f))+|%(?:25){0,3}(?:3d|3a))")
+_BARE_TOK_STOPS = frozenset(" \t\r\n\"'<>#,;&?")
+_AUTH_PREFIX_RE = re.compile(r"(?i)\b((?:proxy-)?authorization[ \t]*[:=][ \t]*)")
+_AUTH_PARAM_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}[ \t]*=")
+_MULTI_PARAM_AUTH_SCHEMES = frozenset({"digest", "aws4-hmac-sha256", "oauth", "hawk", "scram-sha-256", "scram-sha-1"})
+_BEARER_RE = re.compile(r'(?i)\b(bearer[ \t]+)(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[^\s,;]+)')
+_BASIC_RE = re.compile(
+    r'(?i)\b(basic[ \t]+)(?:"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|(?=[A-Za-z0-9+/=_-]*[0-9+/=])[A-Za-z0-9+/=_-]{4,}|[A-Za-z0-9+/=_-]{8,})'
+)
 _SENSITIVE_PARAM_EXACT = frozenset(
     {
         "access_token",
@@ -360,10 +365,10 @@ def _is_valid_host(host: str) -> bool:
             return False
     if host.startswith(".") or host.endswith(".") or ".." in host:
         return False
-    if host.lower() == "localhost":
-        return True
     if "." not in host:
-        return False
+        if host.isascii() and host.isdigit():
+            return False
+        return _HOST_LABEL_RE.fullmatch(host) is not None
     labels = host.split(".")
     if all(lbl.isascii() and lbl.isdigit() for lbl in labels):
         if len(labels) != 4:
@@ -414,6 +419,28 @@ def _scrub_comma_value(value: str) -> str:
     return ",".join(parts) if changed else value
 
 
+def _scrub_unquoted_kv(unq: str, *, depth: int) -> str:
+    if "://" in unq or "#" in unq or "?" in unq:
+        return _redact_bare_fragment_secrets(_redact_urls(unq, depth + 1), depth + 1)
+    if " " not in unq and "\t" not in unq:
+        return _scrub_kv_segment(unq, depth=depth + 1)
+    out: list[str] = []
+    pos = 0
+    n = len(unq)
+    while pos < n:
+        start = pos
+        while pos < n and unq[pos] not in (" ", "\t"):
+            pos += 1
+        if pos > start:
+            out.append(_scrub_kv_segment(unq[start:pos], depth=depth + 1))
+        ws_start = pos
+        while pos < n and unq[pos] in (" ", "\t"):
+            pos += 1
+        if pos > ws_start:
+            out.append(unq[ws_start:pos])
+    return "".join(out)
+
+
 def _scrub_kv_segment(segment: str, *, depth: int) -> str:
     if not segment:
         return segment
@@ -441,21 +468,21 @@ def _scrub_kv_segment(segment: str, *, depth: int) -> str:
                     out_parts.append(k + "=[REDACTED]")
                 else:
                     unq = _multi_unquote(v)
-                    if "://" in unq or "#" in unq:
+                    if "://" in unq or "#" in unq or "?" in unq or ("%" in v and "=" in unq):
                         if depth >= _MAX_URL_SCRUB_DEPTH:
                             out_parts.append(k + "=[REDACTED]")
                         else:
-                            scrubbed = _redact_bare_fragment_secrets(_redact_urls(unq, depth + 1), depth + 1)
+                            scrubbed = _scrub_unquoted_kv(unq, depth=depth)
                             out_parts.append(k + "=" + (scrubbed if scrubbed != unq else _scrub_comma_value(v)))
                     else:
                         out_parts.append(k + "=" + _scrub_comma_value(v))
             else:
                 unq = _multi_unquote(item)
-                if "://" in unq or "#" in unq:
+                if "://" in unq or "#" in unq or "?" in unq or ("%" in item and "=" in unq):
                     if depth >= _MAX_URL_SCRUB_DEPTH:
                         out_parts.append("[REDACTED]")
                     else:
-                        scrubbed = _redact_bare_fragment_secrets(_redact_urls(unq, depth + 1), depth + 1)
+                        scrubbed = _scrub_unquoted_kv(unq, depth=depth)
                         out_parts.append(scrubbed if scrubbed != unq else item)
                 else:
                     out_parts.append(item)
@@ -466,8 +493,48 @@ def _scrub_kv_segment(segment: str, *, depth: int) -> str:
     return "".join(out_parts)
 
 
+def _find_last_nonslash_at(text: str, start: int, end: int) -> int:
+    pos = end
+    while pos > start:
+        idx = text.rfind("@", start, pos)
+        if idx == -1:
+            return -1
+        if idx > 0 and text[idx - 1] != "/":
+            return idx
+        pos = idx
+    return -1
+
+
+def _scrub_path_matrix_params(path: str, *, depth: int) -> str:
+    if ";" not in path:
+        return path
+    slash = path.find("/")
+    if slash == -1:
+        semi = path.find(";")
+        if semi == -1:
+            return path
+        params = path[semi + 1 :]
+        scrubbed = _scrub_kv_segment(params, depth=depth)
+        return path[: semi + 1] + scrubbed if scrubbed != params else path
+    prefix = path[: slash + 1]
+    tail = path[slash + 1 :]
+    if ";" not in tail:
+        return path
+    segments = tail.split("/")
+    changed = False
+    for idx, seg in enumerate(segments):
+        semi = seg.find(";")
+        if semi != -1:
+            params = seg[semi + 1 :]
+            scrubbed_params = _scrub_kv_segment(params, depth=depth)
+            if scrubbed_params != params:
+                segments[idx] = seg[: semi + 1] + scrubbed_params
+                changed = True
+    return prefix + "/".join(segments) if changed else path
+
+
 def _scrub_url_rest(rest: str, depth: int) -> str:
-    """Scrub userinfo, query, and fragment portions of a single URL body after '://'."""
+    """Scrub userinfo, path matrix params, query, and fragment portions of a single URL body after '://'."""
     if not rest:
         return rest
     n = len(rest)
@@ -492,14 +559,23 @@ def _scrub_url_rest(rest: str, depth: int) -> str:
 
     search_end = first_sep if first_sep != -1 else auth_limit
     at_idx = rest.rfind("@", 0, search_end)
-    # Only treat '@' after a slash/backslash as userinfo if the pre-slash segment
-    # is not a canonical host[:port] (or if separated by '\' or invalid host after earlier '@').
+    # Scan past '/' for non-slash '@' even when the pre-slash host is valid (e.g. s.com/w@host),
+    # while keeping legitimate '/@handle' paths intact when host[:port] is valid and no '\' occurs.
     if first_sep != -1:
+        has_bs_after = first_sep_ch == "\\" or rest.find("\\", first_sep, auth_limit) != -1
         if at_idx == -1:
-            if first_sep_ch == "\\" or not _is_valid_host_port(rest[:first_sep]):
+            if has_bs_after or not _is_valid_host_port(rest[:first_sep]):
                 at_idx = rest.rfind("@", 0, auth_limit)
-        elif first_sep_ch == "\\" or not _is_valid_host_port(rest[at_idx + 1 : first_sep]):
+            else:
+                later_at = _find_last_nonslash_at(rest, first_sep, auth_limit)
+                if later_at != -1:
+                    at_idx = later_at
+        elif has_bs_after or not _is_valid_host_port(rest[at_idx + 1 : first_sep]):
             later_at = rest.rfind("@", first_sep, auth_limit)
+            if later_at != -1:
+                at_idx = later_at
+        else:
+            later_at = _find_last_nonslash_at(rest, first_sep, auth_limit)
             if later_at != -1:
                 at_idx = later_at
 
@@ -507,6 +583,7 @@ def _scrub_url_rest(rest: str, depth: int) -> str:
         before_path = "[REDACTED]@" + rest[at_idx + 1 : auth_limit]
     else:
         before_path = rest[:auth_limit]
+    before_path = _scrub_path_matrix_params(before_path, depth=depth)
 
     if q_idx == -1 and h_idx == -1:
         return before_path
@@ -533,8 +610,26 @@ def _looks_like_scheme_prefix(text: str, start: int, sep_idx: int) -> bool:
     return all(ch in _SCHEME_CHARS for ch in text[idx:sep_idx])
 
 
+def _find_nested_scheme_start(text: str, body_start: int, sep_idx: int) -> int:
+    if sep_idx <= body_start:
+        return -1
+    limit = max(body_start, sep_idx - _MAX_SCHEME_LEN)
+    start = sep_idx
+    while start > limit and text[start - 1] in _SCHEME_CHARS:
+        start -= 1
+    if "_" in text[start:sep_idx]:
+        start = text.rfind("_", start, sep_idx) + 1
+    while start < sep_idx and not (text[start].isascii() and text[start].isalpha()):
+        start += 1
+    if start <= body_start or start >= sep_idx:
+        return -1
+    if not all(ch in _SCHEME_CHARS for ch in text[start:sep_idx]):
+        return -1
+    return start
+
+
 def _redact_urls(text: str, depth: int = 0) -> str:
-    """Scrub URL userinfo, sensitive query/fragment keys, and nested URLs in O(N)."""
+    """Scrub URL userinfo, matrix params, sensitive query/fragment keys, and nested URLs in O(N)."""
     if "://" not in text:
         return text
     n = len(text)
@@ -564,6 +659,7 @@ def _redact_urls(text: str, depth: int = 0) -> str:
         url_end = n
         seen_at = False
         seen_slash = False
+        first_slash_pos = -1
         seen_query = False
         seen_frag = False
         while scan_pos < n:
@@ -573,9 +669,32 @@ def _redact_urls(text: str, depth: int = 0) -> str:
             i = m.start()
             ch = m.group(0)
             if following_sep != -1 and i >= following_sep:
+                if seen_slash and not seen_query and not seen_frag:
+                    if not (following_sep + 3 < n and text[following_sep + 3] == "@"):
+                        if seen_at or (first_slash_pos != -1 and _is_valid_host_port(text[body_start:first_slash_pos])):
+                            nested_start = _find_nested_scheme_start(text, body_start, following_sep)
+                            if nested_start != -1:
+                                url_end = nested_start
+                                break
                 following_sep = text.find("://", i + 2)
             if ch == "," or ch == ";":
+                adjacent_scheme = (
+                    following_sep != -1
+                    and i + 1 < following_sep
+                    and following_sep - (i + 1) <= _MAX_SCHEME_LEN
+                    and not (following_sep + 3 < n and text[following_sep + 3] == "@")
+                    and _looks_like_scheme_prefix(text, i + 1, following_sep)
+                )
                 if not seen_query and not seen_frag:
+                    if adjacent_scheme:
+                        url_end = i
+                        break
+                    if ch == ";" and (
+                        seen_slash or not (next_at != -1 and (following_sep == -1 or next_at < following_sep))
+                    ):
+                        # Keep matrix parameters (e.g. /app;jsessionid=...) inside the URL for scrubbing.
+                        scan_pos = i + 1
+                        continue
                     if seen_at or seen_slash:
                         url_end = i
                         break
@@ -584,15 +703,16 @@ def _redact_urls(text: str, depth: int = 0) -> str:
                     if not auth_has_at:
                         url_end = i
                         break
-                elif following_sep != -1 and i + 1 < following_sep and following_sep - (i + 1) <= _MAX_SCHEME_LEN:
-                    if _looks_like_scheme_prefix(text, i + 1, following_sep):
-                        url_end = i
-                        break
+                elif adjacent_scheme:
+                    url_end = i
+                    break
             elif ch == "@":
                 seen_at = True
                 if next_at <= i:
                     next_at = text.find("@", i + 1)
             elif ch == "/" or ch == "\\":
+                if not seen_slash:
+                    first_slash_pos = i
                 seen_slash = True
             elif ch == "?":
                 seen_query = True
@@ -624,31 +744,38 @@ def _redact_urls(text: str, depth: int = 0) -> str:
 
 
 def _redact_bare_fragment_secrets(text: str, depth: int = 0) -> str:
-    """Scrub bare '#id_token=...' (and similar fragment secrets) without '://' in O(N)."""
-    if "#" not in text:
+    """Scrub bare '#...'/'?...' and percent-encoded secret KVs without '://' in O(N)."""
+    if "#" not in text and "?" not in text and "%" not in text:
         return text
     n = len(text)
     out: list[str] = []
     pos = 0
     while pos < n:
-        h = text.find("#", pos)
-        if h == -1:
+        m = _BARE_QF_TRIGGER_RE.search(text, pos)
+        if m is None:
             out.append(text[pos:])
             break
-        if h + 1 < n and text[h + 1] == "#":
-            m_run = _RUN_HASH_RE.match(text, h)
-            run_end = m_run.end() if m_run is not None else h + 1
-            if run_end >= n:
-                out.append(text[pos:])
-                break
-            out.append(text[pos : run_end - 1])
-            pos = run_end - 1
+        tok_low = m.group(0).lower()
+        m_start = m.start()
+        m_end = m.end()
+        if tok_low.endswith("3d") or tok_low.endswith("3a"):
+            token_start = m_start
+            while token_start > pos and text[token_start - 1] not in _BARE_TOK_STOPS:
+                token_start -= 1
+            m_stop = _FRAG_STOP_RE.search(text, m_end)
+            end = m_stop.start() if m_stop is not None else n
+            out.append(text[pos:token_start])
+            out.append(_scrub_kv_segment(text[token_start:end], depth=depth))
+            pos = end
             continue
-        out.append(text[pos : h + 1])
-        m_stop = _FRAG_STOP_RE.search(text, h + 1)
+        if m_end >= n:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m_end])
+        m_stop = _FRAG_STOP_RE.search(text, m_end)
         end = m_stop.start() if m_stop is not None else n
-        frag = text[h + 1 : end]
-        if "=" in frag or "://" in frag or "%" in frag:
+        frag = text[m_end:end]
+        if frag and ("=" in frag or "://" in frag or "%" in frag or "?" in frag):
             out.append(_scrub_kv_segment(frag, depth=depth))
         else:
             out.append(frag)
@@ -656,11 +783,126 @@ def _redact_bare_fragment_secrets(text: str, depth: int = 0) -> str:
     return "".join(out)
 
 
+def _consume_quoted(text: str, pos: int, n: int) -> int:
+    quote = text[pos]
+    i = pos + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\n" or ch == "\r":
+            break
+        if ch == "\\" and i + 1 < n and text[i + 1] not in ("\n", "\r"):
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return i
+
+
+def _looks_like_auth_param(text: str, pos: int, n: int) -> bool:
+    i = pos
+    while i < n and text[i] in (" ", "\t"):
+        i += 1
+    m = _AUTH_PARAM_NAME_RE.match(text, i)
+    if m is None:
+        return False
+    name = m.group(0).rstrip(" \t=").lower()
+    return name not in ("authorization", "proxy-authorization")
+
+
+def _consume_auth_token(text: str, pos: int, n: int, *, multi_param: bool = False) -> int:
+    if pos >= n:
+        return pos
+    if text[pos] in ('"', "'"):
+        return _consume_quoted(text, pos, n)
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t"):
+            if multi_param:
+                j = i
+                while j < n and text[j] in (" ", "\t"):
+                    j += 1
+                if j < n and text[j] == "=":
+                    i = j
+                    continue
+            break
+        if ch in ("\r", "\n", ","):
+            break
+        if ch == ";":
+            if not multi_param or _looks_like_auth_param(text, i + 1, n):
+                break
+        if multi_param and ch == "=":
+            j = i + 1
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            if j < n and text[j] in ('"', "'"):
+                return _consume_quoted(text, j, n)
+            i = j
+            continue
+        i += 1
+    return i
+
+
+def _consume_auth_value(text: str, start: int) -> int:
+    n = len(text)
+    tok1_end = _consume_auth_token(text, start, n, multi_param=False)
+    if tok1_end == start:
+        return start
+    tok1_low = text[start:tok1_end].lower()
+    ws_end = tok1_end
+    while ws_end < n and text[ws_end] in (" ", "\t"):
+        ws_end += 1
+    if ws_end == tok1_end or ws_end >= n or text[ws_end] in ("\r", "\n", ",", ";"):
+        return tok1_end
+    if tok1_low not in _MULTI_PARAM_AUTH_SCHEMES:
+        return _consume_auth_token(text, ws_end, n, multi_param=False)
+    cur = _consume_auth_token(text, ws_end, n, multi_param=True)
+    while cur < n:
+        after_ws = cur
+        while after_ws < n and text[after_ws] in (" ", "\t"):
+            after_ws += 1
+        if after_ws >= n or text[after_ws] in ("\r", "\n"):
+            break
+        if text[after_ws] in (",", ";"):
+            if _looks_like_auth_param(text, after_ws + 1, n):
+                nxt = after_ws + 1
+                while nxt < n and text[nxt] in (" ", "\t"):
+                    nxt += 1
+                cur = _consume_auth_token(text, nxt, n, multi_param=True)
+                continue
+            break
+        if _looks_like_auth_param(text, after_ws, n):
+            cur = _consume_auth_token(text, after_ws, n, multi_param=True)
+            continue
+        break
+    return cur
+
+
 def _redact_auth_headers(text: str) -> str:
-    """Redact Authorization / Proxy-Authorization (1- or 2-token) and standalone Bearer/Basic."""
-    text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
-    text = _BEARER_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
-    text = _BASIC_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    """Redact Authorization / Proxy-Authorization (quoted and multi-param) and standalone Bearer/Basic."""
+    if "authorization" in text.lower():
+        n = len(text)
+        out: list[str] = []
+        pos = 0
+        while pos < n:
+            m = _AUTH_PREFIX_RE.search(text, pos)
+            if m is None:
+                out.append(text[pos:])
+                break
+            val_start = m.end()
+            val_end = _consume_auth_value(text, val_start)
+            out.append(text[pos:val_start])
+            if val_end > val_start:
+                out.append("[REDACTED]")
+                pos = val_end
+            else:
+                pos = val_start
+        text = "".join(out)
+    if "bearer" in text.lower():
+        text = _BEARER_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    if "basic" in text.lower():
+        text = _BASIC_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
     return text
 
 
@@ -797,6 +1039,8 @@ def _open_macos_root_firmlink(dir_fd: int, part: str, dir_flags: int) -> int:
         pst = os.fstat(private_fd)
         if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != 0:
             raise HandsetsError("refusing untrusted private directory")
+        if (pst.st_mode & 0o022) != 0 and not (pst.st_mode & stat.S_ISVTX):
+            raise HandsetsError("refusing writable private directory")
         next_fd = os.open(part, dir_flags, dir_fd=private_fd)
     finally:
         os.close(private_fd)
@@ -804,6 +1048,8 @@ def _open_macos_root_firmlink(dir_fd: int, part: str, dir_flags: int) -> int:
         nst = os.fstat(next_fd)
         if not stat.S_ISDIR(nst.st_mode) or nst.st_uid != 0:
             raise HandsetsError("refusing untrusted private target directory")
+        if (nst.st_mode & 0o022) != 0 and not (nst.st_mode & stat.S_ISVTX):
+            raise HandsetsError("refusing writable private target directory")
     except Exception:
         os.close(next_fd)
         raise
@@ -822,7 +1068,7 @@ def _open_regular_nofollow(path: str, *, label: str) -> tuple[int, os.stat_resul
             try:
                 next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
             except OSError as e:
-                if idx == 0 and e.errno == errno.ELOOP and part in _MACOS_ROOT_SYMLINKS:
+                if sys.platform == "darwin" and idx == 0 and e.errno == errno.ELOOP and part in _MACOS_ROOT_SYMLINKS:
                     next_fd = _open_macos_root_firmlink(dir_fd, part, dir_flags)
                 elif e.errno == errno.ELOOP:
                     raise HandsetsError("refusing symlink in %s" % label) from e
@@ -1235,7 +1481,12 @@ def _frame(cmd: str) -> bytes:
     return struct.pack(">I", len(body)) + body
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    deadline: float | None = None,
+    max_wait: float | None = None,
+) -> bytes:
     if type(n) is not int or n < 0 or n > _MAX_FRAME_BYTES:
         raise HandsetsError("invalid frame read length")
     if n == 0:
@@ -1243,6 +1494,14 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     chunks: list[bytes] = []
     remaining = n
     while remaining > 0:
+        if deadline is not None:
+            time_left = deadline - time.monotonic()
+            if time_left <= 0:
+                raise HandsetsError("wire read timed out")
+            wait = time_left if max_wait is None else min(max_wait, time_left)
+            if wait <= 0:
+                raise HandsetsError("wire read timed out")
+            sock.settimeout(wait)
         chunk = sock.recv(min(65536, remaining))
         if not chunk:
             raise ConnectionError("eof")
@@ -1268,21 +1527,23 @@ def call(cmd: str, *, port: int = DEFAULT_PORT, timeout: float = 8.0) -> bytes:
         parts: list[bytes] = []
         total_bytes = 0
         deadline = time.monotonic() + valid_timeout
-        sock.settimeout(min(2.0, valid_timeout))
+        body_cap = min(2.0, valid_timeout)
+        read_cap = body_cap
+        sock.settimeout(read_cap)
         try:
             while True:
-                hdr = _recv_exact(sock, 4)
+                hdr = _recv_exact(sock, 4, deadline, max_wait=read_cap)
                 (n,) = struct.unpack(">I", hdr)
                 if n == 0:
                     break
                 if n > _MAX_FRAME_BYTES or total_bytes + n > _MAX_FRAME_BYTES:
                     raise HandsetsError("bad frame length %d" % n)
-                parts.append(_recv_exact(sock, n))
+                parts.append(_recv_exact(sock, n, deadline, max_wait=body_cap))
                 total_bytes += n
                 if time.monotonic() >= deadline:
                     break
                 # Single-frame replies (ping) omit EOS — stop after short idle.
-                sock.settimeout(min(0.2, valid_timeout))
+                read_cap = min(0.2, valid_timeout)
         except TimeoutError:
             pass
         body = b"".join(parts)

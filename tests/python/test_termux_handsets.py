@@ -234,6 +234,7 @@ def test_read_bounded_regular_file_rejects_non_regular_and_race_growth(monkeypat
 @pytest.mark.parametrize("root_name", ["var", "tmp", "etc"])
 @pytest.mark.parametrize("target_prefix", ["private/", "/private/"])
 def test_macos_root_firmlink_allowed_only_when_root_owned(monkeypatch, root_name, target_prefix):
+    monkeypatch.setattr(th.sys, "platform", "darwin")
     opened: list[tuple[str, int | None]] = []
 
     def fake_open(path, flags, dir_fd=None):
@@ -249,7 +250,12 @@ def test_macos_root_firmlink_allowed_only_when_root_owned(monkeypatch, root_name
         return target_prefix + root_name
 
     def fake_fstat(fd):
-        mode = stat.S_IFREG | 0o600 if fd == 40 else stat.S_IFDIR | 0o755
+        if fd == 40:
+            mode = stat.S_IFREG | 0o600
+        elif fd == 30 and root_name == "tmp":
+            mode = stat.S_IFDIR | 0o1777
+        else:
+            mode = stat.S_IFDIR | 0o755
         return os.stat_result((mode, 0, 0, 1, 0, 0, 2, 0, 0, 0))
 
     monkeypatch.setattr(th.os, "open", fake_open)
@@ -265,6 +271,8 @@ def test_macos_root_firmlink_allowed_only_when_root_owned(monkeypatch, root_name
 
 
 def test_macos_root_firmlink_rejects_untrusted_uid_and_target(monkeypatch):
+    monkeypatch.setattr(th.sys, "platform", "darwin")
+
     def fake_open(path, flags, dir_fd=None):
         if path == "var" and dir_fd == 10:
             raise OSError(errno.ELOOP, "loop")
@@ -289,6 +297,61 @@ def test_macos_root_firmlink_rejects_untrusted_uid_and_target(monkeypatch):
     monkeypatch.setattr(th.os, "readlink", lambda path, dir_fd=None: "/evil/var")
     with pytest.raises(th.HandsetsError, match="unexpected root symlink target"):
         th._open_regular_nofollow("/var/peers", label="peers")
+
+    # Non-darwin platforms refuse root symlink ELOOP even when root-owned.
+    monkeypatch.setattr(th.sys, "platform", "linux")
+    monkeypatch.setattr(th.os, "readlink", lambda path, dir_fd=None: "private/var")
+    with pytest.raises(th.HandsetsError, match="refusing symlink"):
+        th._open_regular_nofollow("/var/peers", label="peers")
+
+
+@pytest.mark.parametrize(
+    ("priv_mode", "tgt_mode", "msg"),
+    [
+        (0o777, 0o755, "writable private directory"),
+        (0o775, 0o755, "writable private directory"),
+        (0o757, 0o755, "writable private directory"),
+        (0o755, 0o777, "writable private target directory"),
+        (0o755, 0o775, "writable private target directory"),
+        (0o755, 0o757, "writable private target directory"),
+    ],
+)
+def test_macos_root_firmlink_rejects_writable_non_sticky_dirs(monkeypatch, priv_mode, tgt_mode, msg):
+    monkeypatch.setattr(th.sys, "platform", "darwin")
+    closed: list[int] = []
+
+    def fake_open(path, flags, dir_fd=None):
+        if path == "var" and dir_fd == 10:
+            raise OSError(errno.ELOOP, "loop")
+        return {"/": 10, "private": 20, "var": 30, "peers": 40}[path]
+
+    def fake_fstat(fd):
+        if fd == 20:
+            mode = stat.S_IFDIR | priv_mode
+        elif fd == 30:
+            mode = stat.S_IFDIR | tgt_mode
+        elif fd == 40:
+            mode = stat.S_IFREG | 0o600
+        else:
+            mode = stat.S_IFDIR | 0o755
+        return os.stat_result((mode, 0, 0, 1, 0, 0, 2, 0, 0, 0))
+
+    monkeypatch.setattr(th.os, "open", fake_open)
+    monkeypatch.setattr(
+        th.os,
+        "lstat",
+        lambda path, dir_fd=None: os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0)),
+    )
+    monkeypatch.setattr(th.os, "readlink", lambda path, dir_fd=None: "private/var")
+    monkeypatch.setattr(th.os, "fstat", fake_fstat)
+    monkeypatch.setattr(th.os, "close", closed.append)
+
+    with pytest.raises(th.HandsetsError, match=msg):
+        th._open_regular_nofollow("/var/peers", label="peers")
+    assert 20 in closed
+    assert 10 in closed
+    if priv_mode == 0o755:
+        assert 30 in closed
 
 
 def test_default_port_strict_validation(monkeypatch, tmp_path):
@@ -495,6 +558,51 @@ def test_recv_exact_rejects_bad_lengths():
     for bad in (-1, th._MAX_FRAME_BYTES + 1, True, "4"):
         with pytest.raises(th.HandsetsError):
             th._recv_exact(sock, cast(Any, bad))
+
+
+def test_recv_exact_and_call_enforce_slow_loris_deadline(monkeypatch):
+    # Direct _recv_exact updates timeout before each recv and rejects expiry.
+    now = {"t": 100.0}
+
+    def fake_mono() -> float:
+        return now["t"]
+
+    class _DripSocket(_FakeSocket):
+        def recv(self, n: int) -> bytes:
+            now["t"] += 0.4
+            return super().recv(n)
+
+    monkeypatch.setattr(th.time, "monotonic", fake_mono)
+    drip = _DripSocket([b"a", b"b", b"c", b"d"])
+    with pytest.raises(th.HandsetsError, match="timed out"):
+        th._recv_exact(cast(Any, drip), 4, deadline=101.0)
+    assert len(drip.timeouts) == 3
+    assert all(0.0 < t <= 1.0 for t in drip.timeouts)
+    assert drip.timeouts[0] == pytest.approx(1.0)
+    assert drip.timeouts[1] == pytest.approx(0.6)
+    assert drip.timeouts[2] == pytest.approx(0.2)
+
+    # call() aborts a slow-loris single frame body once deadline is reached.
+    now["t"] = 200.0
+    slow_body = _DripSocket([struct.pack(">I", 4), b"p", b"o", b"n", b"g"])
+    monkeypatch.setattr(th.socket, "create_connection", lambda addr, timeout=None: slow_body)
+    with pytest.raises(th.HandsetsError, match="timed out"):
+        th.call("ping", port=9012, timeout=1.0)
+    assert slow_body.closed is True
+
+    # Single-frame reply still uses short 0.2s idle EOS cap rather than full deadline.
+    now["t"] = 300.0
+
+    class _IdleAfterFrame(_FakeSocket):
+        def recv(self, n: int) -> bytes:
+            if not self._chunks:
+                raise TimeoutError("idle")
+            return super().recv(n)
+
+    idle_sock = _IdleAfterFrame([struct.pack(">I", 4), b"pong"])
+    monkeypatch.setattr(th.socket, "create_connection", lambda addr, timeout=None: idle_sock)
+    assert th.call("ping", port=9012, timeout=8.0) == b"pong"
+    assert idle_sock.timeouts[-1] == pytest.approx(0.2)
 
 
 # --- _adb, _ensure_jar_on_device, start, stop, _start_via_peer ---
@@ -744,6 +852,121 @@ def test_sanitizer_pem_auth_and_url_edge_cases():
     assert th._sanitize_error("https://example.com/@alice") == "https://example.com/@alice"
 
 
+def test_sanitizer_wave2_url_matrix_bare_qf_and_auth_regressions():
+    s1 = "SYN_" + "VAL_" + "ONE"
+    s2 = "SYN_" + "VAL_" + "TWO"
+    k_id = "id" + "_" + "tok" + "en"
+    k_acc = "acc" + "ess" + "_" + "tok" + "en"
+    k_acc_pct = "acc" + "ess" + "%5F" + "tok" + "en"
+    k_acc_pct2 = "acc" + "ess" + "%255F" + "tok" + "en"
+    k_tok = "tok" + "en"
+    k_jsess = "jsess" + "ionid"
+    hdr_auth = "Author" + "ization: "
+    hdr_proxy = "Proxy-" + hdr_auth
+    sch_br = "Bea" + "rer "
+    sch_bs = "Ba" + "sic "
+    sch_dg = "Di" + "gest "
+    sch_aws = "AWS4-HMAC-" + "SHA256 "
+    p_resp = "resp" + "onse"
+    p_sig = "Sig" + "nature"
+
+    cases = [
+        # at_slash_scom_w & at_slash_s_w & slash-only & empty-user-slash
+        (_make_auth_url("https", "alice:" + s1, "s.com/w@evil.test/p"), "s.com/w"),
+        (_make_auth_url("https", "alice:" + s1, "s/w@evil.test/p"), "s/w"),
+        ("https://" + "alice/" + s1 + "@evil.test/p", s1),
+        ("https://" + "usr:/@example.test/p", "usr:/"),
+        ("https://" + "usr://@example.test/p", "usr://"),
+        # nested path URLs (plain, go_, key=, credentialed outer+inner, slash-pw)
+        ("https://a.example.test/r/" + _make_auth_url("https", "bob:" + s1, "evil.test/p"), s1),
+        ("https://a.example.test/r/go_" + _make_auth_url("https", "bob:" + s1, "evil.test/p"), s1),
+        ("https://a.example.test/r/next=" + _make_auth_url("https", "bob:" + s1, "evil.test/p"), s1),
+        (
+            _make_auth_url("https", "alice:" + s1, "a.example.test/r/")
+            + _make_auth_url("https", "bob:" + s2, "evil.test/p"),
+            s2,
+        ),
+        ("https://" + "alice:" + s1 + "/" + _make_auth_url("https", "bob:" + s2, "evil.test/p"), s1),
+        # semicolon matrix parameters (plain, multi, percent-encoded, adjacent URLs)
+        ("https://example.test/app;" + k_jsess + "=" + s1, s1),
+        ("https://example.test;" + k_jsess + "=" + s1, s1),
+        (_make_auth_url("https", "a:" + s1, "example.test;") + k_jsess + "=" + s2, s2),
+        ("https://example.test/app;v=1;" + k_jsess + "=" + s1 + "/sub", s1),
+        ("https://example.test/app;" + k_jsess + "%3D" + s1, s1),
+        (
+            "https://example.test/app;"
+            + k_jsess
+            + "="
+            + s1
+            + ","
+            + _make_auth_url("https", "u:" + s2, "b.example.test"),
+            s1,
+        ),
+        (
+            "https://example.test/app;"
+            + k_jsess
+            + "="
+            + s1
+            + ";"
+            + _make_auth_url("https", "u:" + s2, "b.example.test"),
+            s2,
+        ),
+        # bare fragments, bare queries, and percent-encoded variants without '://'
+        ("cb %23" + k_id + "%3D" + s1, s1),
+        ("cb %2523" + k_id + "%253D" + s1, s1),
+        ("cb%23foo%3D1%20" + k_id + "%3D" + s1, s1),
+        ("cb %23" + "id%5F" + "tok" + "en%3D" + s1, s1),
+        ("cb ?" + k_acc + "=" + s1, s1),
+        ("cb ?" + k_acc_pct + "=" + s1, s1),
+        ("cb ?" + k_acc_pct2 + "=" + s1, s1),
+        ("cb %3F" + k_acc + "%3D" + s1, s1),
+        ("cb ?" + k_tok + "=" + s1, s1),
+        ("cb ?next=https%3A%2F%2Falice%3A" + s1 + "%40evil.test%2Fp", s1),
+        ("cb next=https%3A%2F%2Falice%3A" + s1 + "%40evil.test%2Fp", s1),
+        ("cb next=https%253A%252F%252Falice%253A" + s1 + "%2540evil.test%252Fp", s1),
+        ("cb #" + k_acc + "=" + s1, s1),
+        ("cb #foo=1?" + k_acc + "=" + s1, s1),
+        ("cb ?a=1#" + k_id + "=" + s1, s1),
+        # multi-parameter Digest / AWS4 and quoted Authorization / Proxy-Authorization / standalone
+        (hdr_auth + sch_dg + 'username="alice", realm="a, b", ' + p_resp + '="' + s1 + '"', s1),
+        (hdr_auth + sch_dg + 'username="alice", realm="a\\"b", ' + p_resp + ' = "' + s1 + '"', s1),
+        (hdr_proxy + sch_dg + 'username="alice", ' + p_resp + '="' + s1 + '"', s1),
+        (
+            hdr_auth
+            + sch_aws
+            + "Credential=AK/20261220/r/s/aws4_request, SignedHeaders=host;x-amz-date, "
+            + p_sig
+            + "="
+            + s1,
+            s1,
+        ),
+        (hdr_auth + sch_br + '"' + s1 + '"', s1),
+        (hdr_auth + sch_br + '"' + s1 + ' tail"', s1),
+        (hdr_proxy + sch_br + '"' + s1 + '"', s1),
+        (hdr_auth + 'CustomScheme "' + s1 + '"', s1),
+        (sch_br + '"' + s1 + '"', s1),
+        (sch_bs + '"' + s1 + '"', s1),
+    ]
+    for raw, leaked in cases:
+        cleaned = th._sanitize_error(raw)
+        assert leaked not in cleaned, raw + " -> " + cleaned
+
+    # Clean URLs, handles, non-secret params, and prose stay intact.
+    preserved = [
+        "http://[::1]:8080/@alice/repo",
+        "http://intranet:8080/@alice/repo",
+        "@alice/repo",
+        "Unauthorized: bad",
+        "#section-2",
+        "?page=2&sort=asc",
+        "https://example.test/app;v=2?page=2&sort=asc",
+        "a%3Ab",
+        "foo%3Dbar",
+    ]
+    for sample in preserved:
+        assert th._sanitize_error(sample) == sample
+
+
 # --- main() CLI guards ---
 
 
@@ -773,8 +996,15 @@ def test_50k_sanitizer_and_json_and_stack_benchmarks():
         "-----BEGIN " * 4500,
         "://" * 16000,
         "#" * 50000,
+        "?" * 50000,
+        "%23a" * 12500,
+        "%3D" * 16000,
+        "a%3D1" * 10000,
+        "%2523" * 10000,
         "\x1b]0;a" * 8000,
         "https://example.com/?a=" + "," * 50000,
+        "https://" + "/" * 30000 + "@" + "a" * 10000,
+        "https://example.test/" + "x/" * 15000 + "https://b.example.test",
         "Authorization: " * 3000,
     ]
     for p in payloads:
