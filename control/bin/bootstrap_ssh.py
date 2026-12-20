@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,6 +27,7 @@ sys.path.insert(0, str(REPO_ROOT / "control" / "lib"))
 import adb_cli as ac
 import termux_ssh_bootstrap as boot
 from ansible_context import AnsibleConfigError, resolve_ansible_context
+from secretspec_exec import BoundaryUnavailable
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -76,9 +78,18 @@ def main(argv: list[str] | None = None) -> int:
             # product's own ansible.cfg, whose inventory is only an .example file.
             context = resolve_ansible_context(REPO_ROOT)
             rc = boot.run_bootstrap_playbook(REPO_ROOT, list(args.hosts), context=context)
-        except AnsibleConfigError as exc:
+        except (AnsibleConfigError, BoundaryUnavailable, ValueError) as exc:
             print("ERROR: %s" % exc, file=sys.stderr)
             return 2
+        except subprocess.TimeoutExpired as exc:
+            print("ERROR: bootstrap playbook timed out: %s" % exc, file=sys.stderr)
+            return 124
+        except subprocess.CalledProcessError as exc:
+            print("ERROR: bootstrap playbook command failed: %s" % exc, file=sys.stderr)
+            return exc.returncode or 1
+        except OSError as exc:
+            print("ERROR: bootstrap playbook failed: %s" % exc, file=sys.stderr)
+            return 1
         if rc != 0:
             return rc
         for host in args.hosts:
@@ -92,8 +103,14 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print("FAIL: %s — bootstrap playbook ran but SSH to %s failed" % (host, alias), file=sys.stderr)
                     failed += 1
-            except boot.subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, boot.subprocess.TimeoutExpired):
                 print("FAIL: %s — bootstrap playbook ran but SSH to %s timed out" % (host, alias), file=sys.stderr)
+                failed += 1
+            except OSError as exc:
+                print(
+                    "FAIL: %s — bootstrap playbook ran but SSH to %s failed: %s" % (host, alias, exc),
+                    file=sys.stderr,
+                )
                 failed += 1
         return 1 if failed else 0
 
@@ -110,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_alias="" if args.no_tailscale_verify else ac.resolve_ssh(host) or host,
             )
             print("OK: %s — SSH bootstrapped (run deploy_fleet.py for full mesh sync)" % host)
-        except (RuntimeError, ValueError) as exc:
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             print("FAIL: %s — %s" % (host, exc), file=sys.stderr)
             failed += 1
     return 1 if failed else 0
