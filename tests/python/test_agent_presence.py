@@ -241,47 +241,188 @@ def test_env_file_rejects_symlink_fifo_oversize_and_bad_modes(monkeypatch: pytes
     assert out3 == {}
 
 
+def _stat_result(mode: int, uid: int = 0) -> os.stat_result:
+    return os.stat_result((mode, 1, 1, 1, uid, 0, 0, 0, 0, 0))
+
+
 def test_macos_idx0_eloop_guard(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     mod = _make_state_mod(monkeypatch, tmp_path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     real_open = os.open
+    real_stat = os.stat
+    real_fstat = os.fstat
     real_readlink = os.readlink
-    calls: list[tuple[str, int]] = []
+    real_close = os.close
+    open_log: list[tuple[str, bool]] = []
+    closed_fds: list[int] = []
+    fake_fds = {1010, 1020, 1030, 1099}
+
+    state: dict[str, Any] = {
+        "link_mode": stat.S_IFLNK | 0o777,
+        "link_uid": 0,
+        "readlink_target": "private/var",
+        "priv_mode": stat.S_IFDIR | 0o755,
+        "priv_uid": 0,
+        "target_mode": stat.S_IFDIR | 0o755,
+        "target_uid": 0,
+        "target_name": "var",
+    }
 
     def fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
-        if path == "var" and (flags & getattr(os, "O_NOFOLLOW", 0)):
-            calls.append((str(path), flags))
-            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
-        if path == "var":
-            calls.append((str(path), flags))
-            return real_open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        spath = str(path)
+        has_nf = bool(flags & nofollow)
+        if dir_fd is None and spath == "/":
+            open_log.append((spath, has_nf))
+            return 1010
+        if dir_fd in fake_fds:
+            open_log.append((spath, has_nf))
+            if spath == state["target_name"] and dir_fd == 1010:
+                raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+            if spath == "private" and dir_fd == 1010:
+                return 1020
+            if spath == state["target_name"] and dir_fd == 1020:
+                return 1030
+            if spath == "x" and dir_fd == 1030:
+                return 1099
+            raise OSError(errno.ENOENT, f"unexpected open({spath!r}, dir_fd={dir_fd!r})")
         if dir_fd is None:
             return real_open(path, flags, mode)
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    # Linux must NOT bypass O_NOFOLLOW at idx == 0.
-    monkeypatch.setattr(mod.sys, "platform", "linux")
-    monkeypatch.setattr(mod.os, "open", fake_open)
-    with pytest.raises(OSError) as ei:
-        mod._open_dir_component(0, "var", 0, os.O_RDONLY | os.O_NOFOLLOW, create=False, dir_mode=0o700)
-    assert ei.value.errno == errno.ELOOP
+    def fake_stat(path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
+        if dir_fd == 1010 and str(path) == state["target_name"] and not follow_symlinks:
+            return _stat_result(state["link_mode"], state["link_uid"])
+        if dir_fd is None:
+            return real_stat(path, follow_symlinks=follow_symlinks)
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    # macOS allows idx == 0 only for /var -> private/var.
+    def fake_fstat(fd: int) -> os.stat_result:
+        if fd == 1010:
+            return _stat_result(stat.S_IFDIR | 0o755, 0)
+        if fd == 1020:
+            return _stat_result(state["priv_mode"], state["priv_uid"])
+        if fd in (1030, 1099):
+            return _stat_result(state["target_mode"], state["target_uid"])
+        return real_fstat(fd)
+
+    def fake_readlink(path: Any, *, dir_fd: int | None = None) -> str:
+        if dir_fd == 1010 and str(path) == state["target_name"]:
+            return str(state["readlink_target"])
+        if dir_fd is None:
+            return real_readlink(path)
+        return real_readlink(path, dir_fd=dir_fd)
+
+    def fake_close(fd: int) -> None:
+        if fd in fake_fds:
+            closed_fds.append(fd)
+            return
+        real_close(fd)
+
+    monkeypatch.setattr(mod.os, "open", fake_open)
+    monkeypatch.setattr(mod.os, "stat", fake_stat)
+    monkeypatch.setattr(mod.os, "fstat", fake_fstat)
+    monkeypatch.setattr(mod.os, "readlink", fake_readlink)
+    monkeypatch.setattr(mod.os, "close", fake_close)
+
+    # Linux must NOT resolve root aliases at idx == 0.
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    with pytest.raises(OSError) as ei_linux:
+        mod._open_dir_component(1010, "var", 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700)
+    assert ei_linux.value.errno == errno.ELOOP
+
+    # macOS resolves /var -> private/var sequentially while keeping O_NOFOLLOW set.
     monkeypatch.setattr(mod.sys, "platform", "darwin")
-    monkeypatch.setattr(mod.os, "readlink", lambda p, dir_fd=None: "private/var" if p == "var" else real_readlink(p))
-    fd = mod._open_dir_component(0, "var", 0, os.O_RDONLY | os.O_NOFOLLOW, create=False, dir_mode=0o700)
-    os.close(fd)
-    assert len(calls) >= 2
+    open_log.clear()
+    closed_fds.clear()
+    fd = mod._open_dir_chain("/var/x", create=False, safe_env_from_idx=None)
+    assert fd == 1099
+    assert open_log == [("/", True), ("var", True), ("private", True), ("var", True), ("x", True)]
+    assert all(has_nf for _, has_nf in open_log)
+    assert 1020 in closed_fds
+
+    # Reproducer: 0o777 uid=1000 target directory must fail closed without clearing O_NOFOLLOW.
+    open_log.clear()
+    closed_fds.clear()
+    state["target_mode"] = stat.S_IFDIR | 0o777
+    state["target_uid"] = 1000
+    with pytest.raises(OSError) as ei_bad_target:
+        mod._open_dir_chain("/var/x", create=False, safe_env_from_idx=None)
+    assert ei_bad_target.value.errno == errno.EACCES
+    assert all(has_nf for _, has_nf in open_log)
+    assert 1020 in closed_fds and 1030 in closed_fds
 
     # idx > 0 must still fail closed on macOS.
-    with pytest.raises(OSError) as ei2:
-        mod._open_dir_component(0, "var", 1, os.O_RDONLY | os.O_NOFOLLOW, create=False, dir_mode=0o700)
-    assert ei2.value.errno == errno.ELOOP
+    state["target_mode"] = stat.S_IFDIR | 0o755
+    state["target_uid"] = 0
+    with pytest.raises(OSError) as ei_idx1:
+        mod._open_dir_component(1010, "var", 1, os.O_RDONLY | nofollow, create=False, dir_mode=0o700)
+    assert ei_idx1.value.errno == errno.ELOOP
 
-    # Unexpected readlink target must still fail closed on macOS.
-    monkeypatch.setattr(mod.os, "readlink", lambda p, dir_fd=None: "attacker/var")
-    with pytest.raises(OSError) as ei3:
-        mod._open_dir_component(0, "var", 0, os.O_RDONLY | os.O_NOFOLLOW, create=False, dir_mode=0o700)
-    assert ei3.value.errno == errno.ELOOP
+    # Reject non-symlink alias, non-root alias owner, and unexpected readlink target.
+    for key, val, exp_errno in (
+        ("link_mode", stat.S_IFDIR | 0o755, errno.ELOOP),
+        ("link_uid", 1000, errno.EACCES),
+        ("readlink_target", "attacker/var", errno.ELOOP),
+    ):
+        prev = state[key]
+        state[key] = val
+        with pytest.raises(OSError) as ei_link:
+            mod._open_dir_component(1010, "var", 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700)
+        assert ei_link.value.errno == exp_errno
+        state[key] = prev
+
+    # Reject unsafe private/ directory (non-dir, non-root, 0o775, 0o777, 0o1777).
+    for mode_val, uid_val, exp_errno in (
+        (stat.S_IFREG | 0o755, 0, errno.ENOTDIR),
+        (stat.S_IFDIR | 0o755, 1000, errno.EACCES),
+        (stat.S_IFDIR | 0o775, 0, errno.EACCES),
+        (stat.S_IFDIR | 0o777, 0, errno.EACCES),
+        (stat.S_IFDIR | 0o1777, 0, errno.EACCES),
+    ):
+        state["priv_mode"] = mode_val
+        state["priv_uid"] = uid_val
+        with pytest.raises(OSError) as ei_priv:
+            mod._open_dir_component(1010, "var", 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700)
+        assert ei_priv.value.errno == exp_errno
+    state["priv_mode"] = stat.S_IFDIR | 0o755
+    state["priv_uid"] = 0
+
+    # Reject unsafe private/var and private/etc (non-dir, non-root, 0o775, 0o777, 0o1777).
+    for alias in ("var", "etc"):
+        state["target_name"] = alias
+        state["readlink_target"] = f"private/{alias}"
+        for mode_val, uid_val, exp_errno in (
+            (stat.S_IFREG | 0o755, 0, errno.ENOTDIR),
+            (stat.S_IFDIR | 0o755, 1000, errno.EACCES),
+            (stat.S_IFDIR | 0o775, 0, errno.EACCES),
+            (stat.S_IFDIR | 0o777, 0, errno.EACCES),
+            (stat.S_IFDIR | 0o1777, 0, errno.EACCES),
+        ):
+            state["target_mode"] = mode_val
+            state["target_uid"] = uid_val
+            with pytest.raises(OSError) as ei_t:
+                mod._open_dir_component(1010, alias, 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700)
+            assert ei_t.value.errno == exp_errno
+        state["target_mode"] = stat.S_IFDIR | 0o755
+        state["target_uid"] = 0
+        assert mod._open_dir_component(1010, alias, 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700) == 1030
+
+    # private/tmp allows root-owned sticky 0o1777, rejects non-sticky 0o777/0o775 and non-root.
+    state["target_name"] = "tmp"
+    state["readlink_target"] = "/private/tmp"
+    for mode_val, uid_val in (
+        (stat.S_IFDIR | 0o777, 0),
+        (stat.S_IFDIR | 0o775, 0),
+        (stat.S_IFDIR | 0o1777, 1000),
+    ):
+        state["target_mode"] = mode_val
+        state["target_uid"] = uid_val
+        with pytest.raises(OSError) as ei_tmp:
+            mod._open_dir_component(1010, "tmp", 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700)
+        assert ei_tmp.value.errno == errno.EACCES
+    state["target_mode"] = stat.S_IFDIR | 0o1777
+    state["target_uid"] = 0
+    assert mod._open_dir_component(1010, "tmp", 0, os.O_RDONLY | nofollow, create=False, dir_mode=0o700) == 1030
 
 
 def test_atomic_write_lease_ordering_and_modes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -686,6 +827,40 @@ def test_invert_pulse_vibrate_dialog_and_adb_shell_guards(monkeypatch: pytest.Mo
     )
     assert mod.dialog_choice(["termux-dialog", "confirm"]) == "Yes"
 
+    # JSON cancel/error/non-int codes fail closed; -1, 0, and absent code are accepted.
+    for bad_code in (-2, 1, True, False, "-1", -1.0, None):
+        payload = json.dumps({"code": bad_code, "text": "Continue"})
+        monkeypatch.setattr(
+            mod,
+            "run",
+            lambda cmd, timeout=15, p=payload: SimpleNamespace(returncode=0, stdout=p, stderr=""),
+        )
+        assert mod.dialog_choice(["termux-dialog", "confirm"]) == ""
+    for good_obj in ({"code": -1, "text": "Continue"}, {"code": 0, "text": "Yes"}, {"text": "No"}):
+        payload = json.dumps(good_obj)
+        monkeypatch.setattr(
+            mod,
+            "run",
+            lambda cmd, timeout=15, p=payload: SimpleNamespace(returncode=0, stdout=p, stderr=""),
+        )
+        assert mod.dialog_choice(["termux-dialog", "confirm"]) == good_obj["text"]
+
+    # Non-JSON fallback decodes backslash escapes accurately and rejects malformed lines.
+    for raw_line, expected in (
+        ('  "text": "foo\\"No",', 'foo"No'),
+        ('  "text": "a\\\\b"', "a\\b"),
+        ('  "text": "unterminated', ""),
+        ('  "text": "foo" "No"', ""),
+        ('  "text": "bad\\xescape"', ""),
+        ('  "text_other": "Ignore"', ""),
+    ):
+        monkeypatch.setattr(
+            mod,
+            "run",
+            lambda cmd, timeout=15, rl=raw_line: SimpleNamespace(returncode=0, stdout=rl + "\n", stderr=""),
+        )
+        assert mod.dialog_choice(["termux-dialog", "confirm"]) == expected
+
 
 def test_sanitizer_ansi_controls_and_preservations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     mod = _make_state_mod(monkeypatch, tmp_path)
@@ -781,8 +956,117 @@ def test_sanitizer_secrets_pem_headers_urls_and_convergence(monkeypatch: pytest.
     assert mod._sanitize_text("pre " + pem_trunc) == "pre [REDACTED_PEM]"
 
 
+def test_sanitizer_nested_matrix_slash_and_pct_bypasses(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mod = _make_state_mod(monkeypatch, tmp_path)
+    sec1 = _tok("one")
+    sec2 = _tok("two")
+    usr = "usr"
+    alice = "alice"
+    proto = "https" + "://"
+
+    # All 16 bypass families plus encoded authority and nested path variants.
+    leak_cases: list[tuple[str, str, tuple[str, ...]]] = [
+        ("comma_clean_cred", proto + "example.test/ok," + proto + alice + ":" + sec1 + "@evil.test/x", (alice, sec1)),
+        ("semi_clean_cred", proto + "example.test/ok;" + proto + alice + ":" + sec1 + "@evil.test/x", (alice, sec1)),
+        ("nested_path_url", proto + "a.example.test/r/" + proto + alice + ":" + sec1 + "@evil.test/x", (alice, sec1)),
+        ("go_nested_url", proto + "a.example.test/go_" + proto + alice + ":" + sec1 + "@evil.test/x", (alice, sec1)),
+        ("go_nested_url_rel", "go_" + proto + alice + ":" + sec1 + "@evil.test/x", (alice, sec1)),
+        ("at_slash_s_w_colon", proto + alice + ":" + sec1 + "/@s/w", (alice, sec1)),
+        ("at_slash_s_w_slash", proto + alice + "/" + sec1 + "@s/w", (alice, sec1)),
+        ("at_slash_s_w_slash_at", proto + alice + "/" + sec1 + "/@s/w", (alice, sec1)),
+        ("at_slash_scom_w_colon", proto + alice + ":" + sec1 + "/@s.com/w", (alice, sec1)),
+        ("at_slash_scom_w_slash", proto + alice + "/" + sec1 + "@s.com/w", (alice, sec1)),
+        ("at_slash_scom_w_slash_at", proto + alice + "/" + sec1 + "/@s.com/w", (alice, sec1)),
+        ("slash_only_pw", proto + alice + "/" + sec1 + "@evil.test", (alice, sec1)),
+        ("empty_user_slash_pw", proto + usr + ":/@example.test", (usr,)),
+        ("dbl_slash_pw", proto + usr + "://@example.test", (usr,)),
+        ("dbl_slash_pw_val", proto + usr + "://" + sec1 + "@example.test", (usr, sec1)),
+        (
+            "nested_outer_query",
+            proto + "a.example.test/ok?next=" + proto + alice + ":" + sec1 + "@evil.test&access_token=" + sec2,
+            (alice, sec1, sec2),
+        ),
+        ("userinfo_semi", proto + usr + ";a:" + sec1 + "@evil.test/ok", (usr, sec1)),
+        ("userinfo_comma", proto + usr + ",a:" + sec1 + "@evil.test/ok", (usr, sec1)),
+        ("pct_userinfo", proto + alice + "%3A" + sec1 + "%40evil.test/x", (alice, sec1)),
+        (
+            "pct_nested_path",
+            proto + "example.test/r/https%3A%2F%2F" + alice + "%3A" + sec1 + "%40evil.test%2Fx",
+            (alice, sec1),
+        ),
+        (
+            "q_next_pct1_cred",
+            proto + "example.test/login?next=https%3A%2F%2F" + alice + "%3A" + sec1 + "%40evil.test%2Fcb",
+            (alice, sec1),
+        ),
+        (
+            "q_next_pct1_tok",
+            proto + "example.test/login?next=https%3A%2F%2Fexample.test%2Fcb%3Faccess_token%3D" + sec1,
+            (sec1,),
+        ),
+        (
+            "q_next_pct2_cred",
+            proto + "example.test/login?next=https%253A%252F%252F" + alice + "%253A" + sec1 + "%2540evil.test%252Fcb",
+            (alice, sec1),
+        ),
+        (
+            "q_next_pct2_tok",
+            proto + "example.test/login?next=https%253A%252F%252Fexample.test%252Fcb%253Faccess_token%253D" + sec1,
+            (sec1,),
+        ),
+        ("semi_matrix_jsess_bare", "/app;jsessionid=" + sec1, (sec1,)),
+        ("semi_matrix_jsess_url", proto + "example.test/app;jsessionid=" + sec1, (sec1,)),
+        ("semi_matrix_jsess_sub", proto + "example.test/app;jsessionid=" + sec1 + "/sub?page=2", (sec1,)),
+        ("semi_matrix_jsess_pct", proto + "example.test/app%3Bjsessionid%3D" + sec1, (sec1,)),
+        ("bare_frag_pct", "%23id_token%3D" + sec1, (sec1,)),
+        ("bare_frag_pct_extra", "%23id_token%3D" + sec1 + "%26state%3D1", (sec1,)),
+        ("bare_frag_pct2", "%2523id_token%253D" + sec1, (sec1,)),
+        ("bare_q_pct", "?access_token%3D" + sec1, (sec1,)),
+        ("bare_q_pct_enc", "%3Faccess_token%3D" + sec1, (sec1,)),
+        ("bare_q_next_enc_cred", "next=https%3A%2F%2F" + alice + "%3A" + sec1 + "%40evil.test%2Fcb", (alice, sec1)),
+        ("bare_q_next_enc_tok", "next=https%3A%2F%2Fexample.test%2Fcb%3Faccess_token%3D" + sec1, (sec1,)),
+        (
+            "bare_q_next_enc2_cred",
+            "next=https%253A%252F%252F" + alice + "%253A" + sec1 + "%2540evil.test",
+            (alice, sec1),
+        ),
+        (
+            "at_in_path_after_userinfo",
+            proto + alice + ":" + sec1 + "@evil.test/bob/" + sec2 + "@other.test",
+            (alice, sec1, sec2),
+        ),
+    ]
+    for name, vec, forbidden in leak_cases:
+        out = mod._sanitize_text(vec)
+        for token in forbidden:
+            assert token not in out, f"{name} leaked {token!r}: {out!r}"
+        assert "[REDACTED]" in out, f"{name} missing redaction marker: {out!r}"
+
+    # Preservation probes must pass through verbatim.
+    preserved = [
+        "[::1]:8080/@alice/repo",
+        "intranet:8080/@alice/repo",
+        proto + "[::1]:8080/@alice/repo",
+        proto + "intranet:8080/@alice/repo",
+        proto + "example.com/@alice/post",
+        proto + "example.com/r/@alice/post",
+        "@alice/repo",
+        "Unauthorized: bad",
+        "#section-2",
+        "?page=2&sort=asc",
+        proto + "example.com/docs?page=2&lang=en#install",
+        proto + "example.com/login?next=https%3A%2F%2Fexample.com%2Fdashboard",
+        proto + "example.com/search?q=hello%20world&page=2",
+        proto + "example.com/app;v=2/sub",
+    ]
+    for sample in preserved:
+        assert mod._sanitize_text(sample) == sample
+
+
 def test_sanitizer_50k_adversarial_benchmarks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     mod = _make_state_mod(monkeypatch, tmp_path)
+    sec = _tok("bench")
+    proto = "https" + "://"
     cases = [
         "\x1b[" + "1;" * 25000,
         "\x1b]0;" + "a" * 50000,
@@ -792,6 +1076,25 @@ def test_sanitizer_50k_adversarial_benchmarks(monkeypatch: pytest.MonkeyPatch, t
         "?" + "a=1&" * 12500,
         _hdr_auth() + ": " + " " * 50000,
         (_kw_bearer() + " " + "x" * 20 + " ") * 1800,
+        (proto + "example.test/ok,") * 2000,
+        (proto + "example.test/ok;") * 2000,
+        (proto + "example.test/a/" + proto) * 1600,
+        (proto + "a.test/s;a=1;b=2") * 2000,
+        "/app" + ";a=1" * 12500,
+        "?" + "k%3Dv%26" * 6000,
+        "%2523a%253D1%2526" * 3000,
+        "k=" + "%25" * 16000,
+        proto + "1://" * 12000,
+        "?a" * 25000,
+        "a=1;" * 12500,
+        proto + "a.test/" + "/@" * 20000,
+        proto + "a.test/r/" + "a" * 50000,
+        "next=" + "a%20" * 12000,
+        (proto + "example.test/ok?a=1&") * 1800,
+        proto + "example.test/ok/" + "x;y=1/" * 8000,
+        "a=1 " * 12000 + "%23id_token%3D" + sec,
+        "%253D" * 10000,
+        proto + "example.test/" + "%40" * 16000,
     ]
     for payload in cases:
         t0 = time.perf_counter()

@@ -57,9 +57,16 @@ _PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-")
 _BEARER_KW = "Bea" + "rer"
 _BASIC_KW = "Ba" + "sic"
 _SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+_HOST_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+_IPV6_CHARS = frozenset("0123456789abcdefABCDEF:.")
 _URL_STOP_RE = re.compile(r"[ \t\r\n\"'<>()[\]{}\\|]")
-_QF_STOP_RE = re.compile(r"[ \t\r\n\"'<>()[\]{}\\|#]")
+_URL_STOP_RUN_RE = re.compile(r"[ \t\r\n\"'<>()[\]{}\\|]+")
 _KV_SEP_RE = re.compile(r"([&;])")
+_QF_KV_SEP_RE = re.compile(r"([&;?#])")
+_ANY_KV_SEP_RE = re.compile(r"(?i)([&;?#]|%(?:25){0,2}(?:23|3f|3b|26))")
+_ANY_EQ_RE = re.compile(r"(?i)(=|%(?:25){0,2}3d)")
+_PCT_EQ_RE = re.compile(r"(?i)(%(?:25){0,2}3d)")
+_PCT_URL_HINT_RE = re.compile(r"(?i)%(?:25){0,2}(?:40|3a%(?:25){0,2}2f%(?:25){0,2}2f)")
 _SENSITIVE_PARAM_KEYS = frozenset(
     {
         "token",
@@ -93,6 +100,10 @@ _SENSITIVE_PARAM_KEYS = frozenset(
         "session",
         "sessionid",
         "session_id",
+        "jsessionid",
+        "phpsessid",
+        "aspsessionid",
+        "sessid",
         "sid",
         "sig",
         "signature",
@@ -126,6 +137,9 @@ _SENSITIVE_PARAM_SUFFIXES = (
     "_session",
     "_session_id",
     "_sessionid",
+    "_jsessionid",
+    "_phpsessid",
+    "_sessid",
     "_sid",
     "_auth",
 )
@@ -195,16 +209,47 @@ def _strip_matching_quotes(value: str) -> str:
     return stripped
 
 
+def _check_macos_alias_dir(st: os.stat_result, label: str, *, allow_sticky: bool) -> None:
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, f"{label} is not a directory")
+    if st.st_uid != 0:
+        raise OSError(errno.EACCES, f"untrusted {label} owner")
+    if (st.st_mode & 0o022) != 0 and (not allow_sticky or (st.st_mode & stat.S_ISVTX) == 0):
+        raise OSError(errno.EACCES, f"unsafe {label} permissions")
+
+
+def _open_macos_root_alias(cur_fd: int, part: str, dir_flags: int) -> int:
+    link_st = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+    if not stat.S_ISLNK(link_st.st_mode):
+        raise OSError(errno.ELOOP, "root alias is not a symbolic link")
+    if link_st.st_uid != 0:
+        raise OSError(errno.EACCES, "untrusted root alias owner")
+    target = os.readlink(part, dir_fd=cur_fd)
+    if target != f"private/{part}" and target != f"/private/{part}":
+        raise OSError(errno.ELOOP, "unexpected root alias target")
+    safe_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    priv_fd = os.open("private", safe_flags, dir_fd=cur_fd)
+    try:
+        priv_st = os.fstat(priv_fd)
+        _check_macos_alias_dir(priv_st, "private directory", allow_sticky=False)
+        target_fd = os.open(part, safe_flags, dir_fd=priv_fd)
+    finally:
+        os.close(priv_fd)
+    try:
+        target_st = os.fstat(target_fd)
+        _check_macos_alias_dir(target_st, "alias target directory", allow_sticky=(part == "tmp"))
+        return target_fd
+    except BaseException:
+        os.close(target_fd)
+        raise
+
+
 def _open_dir_component(cur_fd: int, part: str, idx: int, dir_flags: int, *, create: bool, dir_mode: int) -> int:
     try:
         return os.open(part, dir_flags, dir_fd=cur_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP and idx == 0 and sys.platform == "darwin" and part in _MACOS_ROOT_ALIASES:
-            target = os.readlink(part, dir_fd=cur_fd)
-            if target != f"private/{part}" and target != f"/private/{part}":
-                raise
-            no_nofollow = dir_flags & ~getattr(os, "O_NOFOLLOW", 0)
-            return os.open(part, no_nofollow, dir_fd=cur_fd)
+            return _open_macos_root_alias(cur_fd, part, dir_flags)
         if create and exc.errno == errno.ENOENT:
             created = False
             try:
@@ -583,54 +628,174 @@ def _redact_auth_headers(text: str) -> str:
     return text
 
 
+def _unquote_bounded(text: str, rounds: int = 3) -> str:
+    cur = text
+    if "%" not in cur:
+        return cur
+    for _ in range(rounds):
+        unquoted = urllib.parse.unquote(cur)
+        if unquoted == cur:
+            break
+        cur = unquoted
+        if "%" not in cur:
+            break
+    return cur
+
+
 def _is_sensitive_param_key(raw_key: str) -> bool:
-    key = raw_key
-    if "%" in key:
-        for _ in range(2):
-            unquoted = urllib.parse.unquote(key)
-            if unquoted == key:
-                break
-            key = unquoted
-            if "%" not in key:
-                break
+    key = _unquote_bounded(raw_key)
     norm = key.strip().lower().replace("-", "_")
     if norm in _SENSITIVE_PARAM_KEYS:
         return True
     return norm.endswith(_SENSITIVE_PARAM_SUFFIXES)
 
 
-def _redact_kv_pairs(segment: str) -> str:
-    if "=" not in segment:
+def _is_valid_port(port: str) -> bool:
+    return bool(port) and len(port) <= 5 and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
+def _is_valid_host_port(authority: str) -> bool:
+    if not authority:
+        return False
+    if authority.startswith("["):
+        rb = authority.find("]")
+        if rb <= 1:
+            return False
+        host = authority[1:rb]
+        if ":" not in host or not all(ch in _IPV6_CHARS for ch in host):
+            return False
+        rest = authority[rb + 1 :]
+        if not rest:
+            return True
+        return rest.startswith(":") and _is_valid_port(rest[1:])
+    colon = authority.find(":")
+    if colon <= 0 or authority.find(":", colon + 1) >= 0:
+        return False
+    host = authority[:colon]
+    port = authority[colon + 1 :]
+    if not all(ch in _HOST_CHARS for ch in host):
+        return False
+    return _is_valid_port(port)
+
+
+def _encoded_value_has_secret(val: str, depth: int) -> bool:
+    cur = _unquote_bounded(val)
+    if cur == val:
+        return False
+    red = _redact_pem_blocks(cur)
+    red = _redact_auth_headers(red)
+    red = _redact_urls(red, _depth=depth)
+    red = _redact_bare_query_and_fragment(red, _depth=depth)
+    return red != cur
+
+
+def _redact_kv_pairs(
+    segment: str,
+    *,
+    allow_first_bare: bool = True,
+    split_qf: bool = False,
+    _depth: int = 0,
+) -> str:
+    has_pct = "%" in segment
+    if "=" not in segment and (not has_pct or _PCT_EQ_RE.search(segment) is None):
         return segment
-    pieces = _KV_SEP_RE.split(segment)
+    if has_pct:
+        pieces = _ANY_KV_SEP_RE.split(segment)
+    elif split_qf:
+        pieces = _QF_KV_SEP_RE.split(segment)
+    else:
+        pieces = _KV_SEP_RE.split(segment)
     changed = False
     for i in range(0, len(pieces), 2):
         part = pieces[i]
-        eq = part.find("=")
-        if eq > 0:
+        if not part:
+            continue
+        if has_pct and "%" in part:
+            eq_m = _ANY_EQ_RE.search(part)
+            if eq_m is None or eq_m.start() <= 0:
+                continue
+            key = part[: eq_m.start()]
+            eq_tok = eq_m.group(0)
+            val = part[eq_m.end() :]
+        else:
+            eq = part.find("=")
+            if eq <= 0:
+                continue
             key = part[:eq]
+            eq_tok = "="
             val = part[eq + 1 :]
-            if val and val != _REDACTED and _is_sensitive_param_key(key):
-                pieces[i] = f"{key}={_REDACTED}"
-                changed = True
+        if not val or val == _REDACTED:
+            continue
+        if (allow_first_bare or i > 0) and _is_sensitive_param_key(key):
+            pieces[i] = f"{key}{eq_tok}{_REDACTED}"
+            changed = True
+        elif has_pct and "%" in val and _depth < 2 and _encoded_value_has_secret(val, _depth + 1):
+            pieces[i] = f"{key}{eq_tok}{_REDACTED}"
+            changed = True
     return "".join(pieces) if changed else segment
 
 
-def _redact_query_and_fragment_body(body: str) -> str:
-    qpos = body.find("?")
-    if qpos >= 0:
-        head = _redact_kv_pairs(body[:qpos])
-        tail = _redact_kv_pairs(body[qpos + 1 :])
-        return f"{head}?{tail}"
-    return _redact_kv_pairs(body)
+def _redact_query_and_fragment_body(body: str, *, _depth: int = 0) -> str:
+    return _redact_kv_pairs(body, allow_first_bare=True, split_qf=True, _depth=_depth)
 
 
-def _redact_urls(text: str) -> str:
+def _split_authority_and_path(before_qf: str) -> tuple[str, str]:
+    at_pos = before_qf.rfind("@")
+    slash_pos = before_qf.find("/")
+    if at_pos < 0:
+        if slash_pos >= 0:
+            return before_qf[:slash_pos], before_qf[slash_pos:]
+        return before_qf, ""
+    if slash_pos < 0:
+        return _REDACTED + "@" + before_qf[at_pos + 1 :], ""
+    if at_pos < slash_pos:
+        return _REDACTED + "@" + before_qf[at_pos + 1 : slash_pos], before_qf[slash_pos:]
+    before_slash = before_qf[:slash_pos]
+    between = before_qf[slash_pos + 1 : at_pos]
+    after_at = before_qf[at_pos + 1 :]
+    if "@" in before_slash:
+        if before_qf[at_pos - 1] == "/":
+            auth_at = before_slash.rfind("@")
+            return _REDACTED + "@" + before_slash[auth_at + 1 :], before_qf[slash_pos:]
+        after_slash = after_at.find("/")
+        if after_slash >= 0:
+            return _REDACTED + "@" + after_at[:after_slash], after_at[after_slash:]
+        return _REDACTED + "@" + after_at, ""
+    is_unsafe_before_slash = before_slash == "" or (":" in before_slash and not _is_valid_host_port(before_slash))
+    is_suspicious_slash_at = between != "" and (
+        before_qf[at_pos - 1] != "/" or ("." not in before_slash and ":" not in before_slash)
+    )
+    if is_unsafe_before_slash or is_suspicious_slash_at:
+        after_slash = after_at.find("/")
+        if after_slash >= 0:
+            return _REDACTED + "@" + after_at[:after_slash], after_at[after_slash:]
+        return _REDACTED + "@" + after_at, ""
+    return before_slash, before_qf[slash_pos:]
+
+
+def _redact_matrix_path(path_part: str, *, _depth: int = 0) -> str:
+    if ";" not in path_part:
+        return path_part
+    segs = path_part.split("/")
+    changed = False
+    for i, seg in enumerate(segs):
+        semi = seg.find(";")
+        if semi >= 0:
+            tail = seg[semi + 1 :]
+            red = _redact_kv_pairs(tail, allow_first_bare=True, _depth=_depth)
+            if red != tail:
+                segs[i] = seg[: semi + 1] + red
+                changed = True
+    return "/".join(segs) if changed else path_part
+
+
+def _redact_urls(text: str, *, _depth: int = 0) -> str:
     if "://" not in text:
         return text
     out: list[str] = []
     idx = 0
     n = len(text)
+    cached_stop_end = -1
     while idx < n:
         pos = text.find("://", idx)
         if pos < 0:
@@ -646,8 +811,25 @@ def _redact_urls(text: str) -> str:
             idx = pos + 3
             continue
         body_start = pos + 3
-        stop_m = _URL_STOP_RE.search(text, body_start)
-        end = stop_m.start() if stop_m is not None else n
+        if body_start >= cached_stop_end:
+            stop_m = _URL_STOP_RE.search(text, body_start)
+            cached_stop_end = stop_m.start() if stop_m is not None else n
+        end = cached_stop_end
+        search = body_start
+        while True:
+            next_pos = text.find("://", search, cached_stop_end)
+            if next_pos < 0:
+                break
+            n_start = next_pos
+            n_low = max(body_start, next_pos - 32)
+            while n_start > n_low and text[n_start - 1] in _SCHEME_CHARS:
+                n_start -= 1
+            while n_start < next_pos and not ("A" <= text[n_start] <= "Z" or "a" <= text[n_start] <= "z"):
+                n_start += 1
+            if n_start < next_pos and n_start > body_start:
+                end = n_start
+                break
+            search = next_pos + 3
         body = text[body_start:end]
         qpos = body.find("?")
         hpos = body.find("#")
@@ -657,26 +839,26 @@ def _redact_urls(text: str) -> str:
         if hpos >= 0:
             split_at = min(split_at, hpos)
         before_qf = body[:split_at]
-        slash_pos = before_qf.find("/")
-        if slash_pos >= 0:
-            authority = before_qf[:slash_pos]
-            path_part = before_qf[slash_pos:]
-        else:
-            authority = before_qf
-            path_part = ""
-        at_pos = authority.rfind("@")
-        if at_pos >= 0:
-            authority = _REDACTED + "@" + authority[at_pos + 1 :]
+        authority, path_part = _split_authority_and_path(before_qf)
+        if "%" in before_qf and _depth < 2 and _PCT_URL_HINT_RE.search(before_qf) is not None:
+            uq_before = _unquote_bounded(before_qf)
+            if uq_before != before_qf:
+                probe_url = "https://" + uq_before
+                red_probe = _redact_urls(probe_url, _depth=_depth + 1)
+                if red_probe != probe_url:
+                    authority = red_probe[8:]
+                    path_part = ""
+        path_part = _redact_matrix_path(path_part, _depth=_depth)
         if qpos >= 0 and (hpos < 0 or qpos < hpos):
             if hpos >= 0:
-                query = _redact_kv_pairs(body[qpos + 1 : hpos])
-                frag = _redact_query_and_fragment_body(body[hpos + 1 :])
+                query = _redact_kv_pairs(body[qpos + 1 : hpos], allow_first_bare=True, _depth=_depth)
+                frag = _redact_query_and_fragment_body(body[hpos + 1 :], _depth=_depth)
                 suffix = f"?{query}#{frag}"
             else:
-                query = _redact_kv_pairs(body[qpos + 1 :])
+                query = _redact_kv_pairs(body[qpos + 1 :], allow_first_bare=True, _depth=_depth)
                 suffix = f"?{query}"
         elif hpos >= 0:
-            frag = _redact_query_and_fragment_body(body[hpos + 1 :])
+            frag = _redact_query_and_fragment_body(body[hpos + 1 :], _depth=_depth)
             suffix = f"#{frag}"
         else:
             suffix = ""
@@ -688,34 +870,38 @@ def _redact_urls(text: str) -> str:
     return "".join(out)
 
 
-def _redact_bare_query_and_fragment(text: str) -> str:
-    if ("?" not in text and "#" not in text) or "=" not in text:
+def _redact_bare_query_and_fragment(text: str, *, _depth: int = 0) -> str:
+    has_pct = "%" in text
+    has_eq = "=" in text
+    if not has_eq and (not has_pct or _PCT_EQ_RE.search(text) is None):
+        return text
+    if not has_pct and "?" not in text and "#" not in text and ";" not in text and "&" not in text:
         return text
     out: list[str] = []
     idx = 0
     n = len(text)
+    changed = False
     while idx < n:
-        qpos = text.find("?", idx)
-        hpos = text.find("#", idx)
-        if qpos < 0 and hpos < 0:
-            out.append(text[idx:])
+        stop_m = _URL_STOP_RUN_RE.search(text, idx)
+        tok_end = stop_m.start() if stop_m is not None else n
+        if tok_end > idx:
+            tok = text[idx:tok_end]
+            tok_has_sep = "?" in tok or "#" in tok or ";" in tok or "&" in tok
+            if (tok_has_sep and ("=" in tok or (has_pct and "%" in tok))) or (has_pct and "%" in tok):
+                red = _redact_kv_pairs(tok, allow_first_bare=False, split_qf=True, _depth=_depth)
+                if red != tok:
+                    out.append(red)
+                    changed = True
+                else:
+                    out.append(tok)
+            else:
+                out.append(tok)
+        if stop_m is not None:
+            out.append(text[tok_end : stop_m.end()])
+            idx = stop_m.end()
+        else:
             break
-        if qpos >= 0 and (hpos < 0 or qpos < hpos):
-            pos = qpos
-        else:
-            pos = hpos
-        stop_m = _QF_STOP_RE.search(text, pos + 1)
-        end = stop_m.start() if stop_m is not None else n
-        segment = text[pos + 1 : end]
-        if "=" in segment:
-            redacted = _redact_query_and_fragment_body(segment)
-            out.append(text[idx : pos + 1])
-            out.append(redacted)
-            idx = end
-        else:
-            out.append(text[idx : pos + 1])
-            idx = pos + 1
-    return "".join(out)
+    return "".join(out) if changed else text
 
 
 def _sanitize_text(value: object, *, max_len: int | None = None, keep_newlines: bool = False) -> str:
@@ -1403,16 +1589,48 @@ def dialog_choice(args: object) -> str:
         except (ValueError, UnicodeEncodeError):
             return ""
         if type(parsed) is dict:
+            if "code" in parsed:
+                code = parsed["code"]
+                if type(code) is not int or code not in (-1, 0):
+                    return ""
             val = parsed.get("text")
             if type(val) is str:
                 return _sanitize_text(val, max_len=_MAX_LABEL_LEN)
         return ""
     for line in out.splitlines():
         if line.lstrip().startswith('"text"'):
-            parts = line.split('"')
-            if len(parts) > 3:
-                return _sanitize_text(parts[3], max_len=_MAX_LABEL_LEN)
+            parsed_text = _parse_dialog_fallback_text_line(line)
+            if parsed_text is None:
+                return ""
+            return _sanitize_text(parsed_text, max_len=_MAX_LABEL_LEN)
     return ""
+
+
+def _parse_dialog_fallback_text_line(line: str) -> str | None:
+    s = line.lstrip()
+    if not s.startswith('"text"'):
+        return None
+    pos = 6
+    n = len(s)
+    while pos < n and s[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or s[pos] != ":":
+        return None
+    pos += 1
+    while pos < n and s[pos] in (" ", "\t"):
+        pos += 1
+    if pos >= n or s[pos] != '"':
+        return None
+    try:
+        val, end_idx = json.JSONDecoder(strict=False).raw_decode(s, pos)
+    except ValueError:
+        return None
+    if type(val) is not str:
+        return None
+    rest = s[end_idx:].strip()
+    if rest not in ("", ","):
+        return None
+    return val
 
 
 def rm(path: object) -> bool:
