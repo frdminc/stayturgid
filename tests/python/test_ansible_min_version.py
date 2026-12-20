@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -21,9 +22,13 @@ REQUIREMENTS_TXT = REPO_ROOT / "tests" / "python" / "requirements.txt"
 META_ROOTS = (REPO_ROOT / "ansible", REPO_ROOT / "ansible_collections")
 MIN_ANSIBLE_VERSION = (2, 16)
 
-_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.\d+)*")
-_ANSIBLE_CORE_DEP_RE = re.compile(r"^ansible-core\s*([^;]+)$")
-_GTE_BOUND_RE = re.compile(r">=\s*(\d+\.\d+(?:\.\d+)*)")
+_INT_PART = r"(?:0|[1-9]\d*)"
+_VERSION_RE = re.compile(rf"({_INT_PART})\.({_INT_PART})(?:\.{_INT_PART})?")
+_INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
+_ANSIBLE_CORE_DEP_RE = re.compile(r"^ansible-core(?=\s|[<>=!~]|$)(.*)$")
+_SPEC_CLAUSE_RE = re.compile(r"^(===|==|~=|>=|<=|!=|>|<)\s*(\S+)$")
+_LOWER_BOUND_OPS = frozenset({">=", "==", "~=", ">"})
+_NON_LOWER_BOUND_OPS = frozenset({"<", "<=", "!="})
 
 
 def parse_min_ansible_version(value: object) -> tuple[int, int]:
@@ -59,20 +64,45 @@ def _extract_ansible_core_spec(entries: list[str], source: Path) -> tuple[str, t
         stripped = entry.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        dep_match = _ANSIBLE_CORE_DEP_RE.match(stripped)
+        without_comment = _INLINE_COMMENT_RE.sub("", stripped).strip()
+        if not without_comment:
+            continue
+        req_part = without_comment.split(";", 1)[0].strip()
+        dep_match = _ANSIBLE_CORE_DEP_RE.match(req_part)
         if dep_match:
             matches.append(dep_match.group(1).strip())
     assert len(matches) == 1, f"{source}: expected exactly one ansible-core entry, found {matches!r}"
     spec = matches[0]
-    bound_match = _GTE_BOUND_RE.search(spec)
-    assert bound_match, f"{source}: ansible-core entry missing '>=' lower bound: {spec!r}"
-    return spec, parse_min_ansible_version(bound_match.group(1))
+    assert spec, f"{source}: ansible-core entry missing version specifier"
+
+    lower_bounds: list[tuple[int, int]] = []
+    exact_bounds: list[tuple[int, int]] = []
+    for raw_clause in spec.split(","):
+        clause = raw_clause.strip()
+        assert clause, f"{source}: empty clause in ansible-core specifier: {spec!r}"
+        clause_match = _SPEC_CLAUSE_RE.match(clause)
+        assert clause_match, f"{source}: unsupported or malformed ansible-core clause: {clause!r}"
+        op, raw_version = clause_match.group(1), clause_match.group(2)
+        if op in _LOWER_BOUND_OPS:
+            parsed = parse_min_ansible_version(raw_version)
+            lower_bounds.append(parsed)
+            if op == "==":
+                exact_bounds.append(parsed)
+        elif op not in _NON_LOWER_BOUND_OPS:
+            raise AssertionError(f"{source}: unsupported ansible-core operator {op!r} in {spec!r}")
+
+    assert lower_bounds, f"{source}: ansible-core entry missing lower bound (>=, ==, ~=, or >): {spec!r}"
+    effective_min = max(lower_bounds)
+    for exact in exact_bounds:
+        assert exact >= effective_min, f"{source}: contradictory ansible-core specifier: {spec!r}"
+    return spec, effective_min
 
 
 def _iter_meta_main_files() -> list[Path]:
     files: list[Path] = []
     for root in META_ROOTS:
-        files.extend(root.rglob("meta/main.yml"))
+        for filename in ("meta/main.yml", "meta/main.yaml"):
+            files.extend(root.rglob(filename))
     return sorted(files)
 
 
@@ -101,16 +131,84 @@ def test_min_ansible_version_rejects_older_versions(raw: object) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    [None, "", "   ", "2", "abc", "2.16.x", "2.16rc1", True, False, -1, float("nan"), float("inf"), ["2.16"], {}],
+    [
+        None,
+        "",
+        "   ",
+        "2",
+        "02.16",
+        "2.06",
+        "2.16.01",
+        "2.16.0.1",
+        "abc",
+        "2.16.x",
+        "2.16rc1",
+        True,
+        False,
+        -1,
+        float("nan"),
+        float("inf"),
+        ["2.16"],
+        {},
+    ],
 )
 def test_parse_min_ansible_version_rejects_unparseable_or_missing(raw: object) -> None:
     with pytest.raises(ValueError):
         parse_min_ansible_version(raw)
 
 
+@pytest.mark.parametrize(
+    ("entry", "expected_spec", "expected_min"),
+    [
+        ("ansible-core>=2.16,<2.22  # pin reason", ">=2.16,<2.22", (2, 16)),
+        ('ansible-core>=2.16,<2.22; python_version >= "3.11"', ">=2.16,<2.22", (2, 16)),
+        ('ansible-core>=2.16,<2.22; python_version >= "3.11" # CI pin', ">=2.16,<2.22", (2, 16)),
+        ("ansible-core==2.16", "==2.16", (2, 16)),
+        ("ansible-core~=2.16", "~=2.16", (2, 16)),
+        ("ansible-core>2.16", ">2.16", (2, 16)),
+        ("ansible-core==2.14", "==2.14", (2, 14)),
+        ("ansible-core~=2.14", "~=2.14", (2, 14)),
+        ("ansible-core>=2.15,>=2.16", ">=2.15,>=2.16", (2, 16)),
+    ],
+)
+def test_extract_ansible_core_spec_handles_comments_markers_and_operators(
+    entry: str, expected_spec: str, expected_min: tuple[int, int]
+) -> None:
+    spec, parsed_min = _extract_ansible_core_spec([entry], Path("requirements.txt"))
+    assert spec == expected_spec
+    assert parsed_min == expected_min
+
+
+@pytest.mark.parametrize(
+    ("entry", "exc_type"),
+    [
+        ("ansible-core===2.16", AssertionError),
+        ("ansible-core>=2.16,==2.14", AssertionError),
+        ("ansible-core<2.22", AssertionError),
+        ("ansible-core", AssertionError),
+        ("ansible-core==02.16", ValueError),
+        ("ansible-core>=2.16.0.1", ValueError),
+        ("ansible-core-extra>=2.16", AssertionError),
+    ],
+)
+def test_extract_ansible_core_spec_rejects_invalid_or_unsupported(entry: str, exc_type: type[Exception]) -> None:
+    with pytest.raises(exc_type):
+        _extract_ansible_core_spec([entry], Path("requirements.txt"))
+
+
+def test_iter_meta_main_files_includes_yml_and_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ansible_meta = tmp_path / "ansible" / "roles" / "a" / "meta" / "main.yml"
+    collection_meta = tmp_path / "ansible_collections" / "ns" / "col" / "roles" / "b" / "meta" / "main.yaml"
+    for path in (ansible_meta, collection_meta):
+        path.parent.mkdir(parents=True)
+        path.write_text("galaxy_info:\n  min_ansible_version: '2.16'\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "META_ROOTS", (tmp_path / "ansible", tmp_path / "ansible_collections"))
+    assert _iter_meta_main_files() == sorted([ansible_meta, collection_meta])
+
+
 def test_role_meta_min_ansible_version_at_least_2_16() -> None:
     meta_files = _iter_meta_main_files()
-    assert meta_files, "no meta/main.yml files found under ansible/ or ansible_collections/"
+    assert meta_files, "no meta/main.yml or meta/main.yaml files found under ansible/ or ansible_collections/"
 
     checked: list[Path] = []
     failures: list[str] = []
@@ -134,7 +232,7 @@ def test_role_meta_min_ansible_version_at_least_2_16() -> None:
                 f"{rel}: min_ansible_version={raw_version!r} parses as {parsed}, expected >= {MIN_ANSIBLE_VERSION}"
             )
 
-    assert checked, "no meta/main.yml files declared galaxy_info.min_ansible_version"
+    assert checked, "no meta/main.yml or meta/main.yaml files declared galaxy_info.min_ansible_version"
     assert not failures, "Stale or invalid galaxy_info.min_ansible_version entries:\n" + "\n".join(failures)
 
 
