@@ -70,6 +70,7 @@ def _clean_field(
     *,
     default: str | None = None,
     allow_spaces: bool = False,
+    forbid_flag_tokens: bool = False,
 ) -> str:
     if value is None:
         if default is not None:
@@ -89,8 +90,10 @@ def _clean_field(
         raise ValueError(f"{host} has empty {field}")
     if not allow_spaces and any(ch.isspace() for ch in s):
         raise ValueError(f"{host} has whitespace in {field}")
-    if allow_spaces and any(_FLAG_TOKEN_RE.match(tok) for tok in s.split(" ")):
-        raise ValueError(f"{host} has flag-like token in {field}")
+    if forbid_flag_tokens:
+        tokens = s.split(" ") if allow_spaces else (s,)
+        if any(_FLAG_TOKEN_RE.match(tok) for tok in tokens):
+            raise ValueError(f"{host} has flag-like token in {field}")
     return s
 
 
@@ -112,8 +115,12 @@ def render_row(host: str, hostvars: Mapping[str, Any]) -> str:
         raise ValueError("%s has no device_usb_serial in the inventory; refusing a devices.conf row for it" % host)
     ip = _clean_field(hostvars.get("ansible_host"), "ansible_host", host, default="-")
     lan = _clean_field(hostvars.get("device_lan_ip"), "device_lan_ip", host, default="-")
-    label = _clean_field(hostvars.get("device_label"), "device_label", host, default=host, allow_spaces=True)
-    phone = _clean_field(hostvars.get("device_phone_number"), "device_phone_number", host, default="-")
+    label = _clean_field(
+        hostvars.get("device_label"), "device_label", host, default=host, allow_spaces=True, forbid_flag_tokens=True
+    )
+    phone = _clean_field(
+        hostvars.get("device_phone_number"), "device_phone_number", host, default="-", forbid_flag_tokens=True
+    )
     cols = [
         host,
         serial,

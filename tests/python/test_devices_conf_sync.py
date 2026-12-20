@@ -215,6 +215,32 @@ def test_render_row_device_label_allows_ascii_spaces_and_blocks_injection():
             )
 
 
+def test_render_row_device_phone_number_blocks_flag_tokens():
+    for phone in ("+15551234567", "-"):
+        row = dcs.render_row(
+            "tab",
+            {
+                "device_usb_serial": "TAB1",
+                "ansible_host": "100.0.0.2",
+                "device_label": "Galaxy Tab",
+                "device_phone_number": phone,
+            },
+        )
+        assert row == f"tab TAB1 100.0.0.2 - Galaxy Tab {phone}"
+
+    for bad_phone in ("usb_heal=false", "alert_on_offline=true", "custom_flag=1"):
+        with pytest.raises(ValueError, match="flag-like token"):
+            dcs.render_row(
+                "tab",
+                {
+                    "device_usb_serial": "TAB1",
+                    "ansible_host": "100.0.0.2",
+                    "device_label": "Galaxy Tab",
+                    "device_phone_number": bad_phone,
+                },
+            )
+
+
 def test_missing_rows_validates_inputs_and_deduplicates_preserving_order():
     for bad_hosts in ("m11", b"m11", bytearray(b"m11"), memoryview(b"m11"), 123, None):
         with pytest.raises(ValueError):
