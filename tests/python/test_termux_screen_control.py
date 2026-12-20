@@ -802,9 +802,235 @@ def test_sanitizer_urls_headers_pem_and_preserves_clean() -> None:
     assert len(str(err)) <= 512
 
 
+def test_sanitizer_url_boundary_and_slash_authority_regressions() -> None:
+    sch = "".join(["ht", "tps://"])
+    h_sch = "".join(["ht", "tp://"])
+    host = "example.test"
+    host2 = "example.org"
+    s1 = "".join(["EX", "ID1"])
+    s2 = "".join(["EX", "ID2"])
+    u1 = "".join(["al", "ice"])
+    u2 = "".join(["b", "ob"])
+
+    clean_preserved = [
+        "".join([h_sch, "[::1]:8080/@", u1, "/repo"]),
+        "".join([h_sch, "intranet:8080/@", u1, "/repo"]),
+        "".join(["[::1]:8080/@", u1, "/repo"]),
+        "".join(["intranet:8080/@", u1, "/repo"]),
+        "".join(["//[::1]:8080/@", u1, "/repo"]),
+        "".join(["//intranet:8080/@", u1, "/repo"]),
+        "".join(["@", u1, "/repo"]),
+        "Unauthorized: bad",
+    ]
+    for sample in clean_preserved:
+        assert sc._sanitize_text(sample, max_len=None) == sample
+
+    # Adjacent ';'/',' + <scheme>:// must split URLs rather than trigger matrix truncation.
+    cases = [
+        (
+            "".join([sch, u1, ":", s1, "@", host, "/p;", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, "[REDACTED]@", host, "/p;", sch, "[REDACTED]@", host2, "/q"]),
+            (s1, s2, u1, u2),
+        ),
+        (
+            "".join([sch, host, "/p;", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, "/p;", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "@", host, ";", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, "[REDACTED]@", host, ";", sch, "[REDACTED]@", host2, "/q"]),
+            (s1, s2, u1, u2),
+        ),
+        (
+            "".join([sch, host, ";", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, ";", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        (
+            "".join([sch, host, ":8443;", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, ":8443;", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        (
+            "".join([sch, host, ":8443;jsessionid=", s1, ";", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, ":8443;[REDACTED];", sch, "[REDACTED]@", host2, "/q"]),
+            (s1, s2, u2),
+        ),
+        (
+            "".join([sch, "[::1]:8080;", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, "[::1]:8080;", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "@", host, "/p,", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, "[REDACTED]@", host, "/p,", sch, "[REDACTED]@", host2, "/q"]),
+            (s1, s2, u1, u2),
+        ),
+        (
+            "".join([sch, host, ",", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, ",", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        # Semicolon/comma inside passwords stay redacted.
+        (
+            "".join([sch, u1, ":", s1, ";", s2, "@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, s2, u1),
+        ),
+        (
+            "".join([sch, u1, ":", s1, ",", s2, "@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, s2, u1),
+        ),
+        (
+            "".join([sch, u1, ":", s1, ";", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, "[REDACTED]@", host2, "/q"]),
+            (s1, s2, u1, u2),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "/w;", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, "[REDACTED]@", host2, "/q"]),
+            (s1, s2, u1, u2),
+        ),
+        # Percent-encoded ';' before nested scheme:// must not leak nested userinfo.
+        (
+            "".join([sch, host, "/p%3b", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, "/p%3b", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        (
+            "".join([sch, host, "/p%253b", sch, u2, ":", s2, "@", host2, "/q"]),
+            "".join([sch, host, "/p%253b", sch, "[REDACTED]@", host2, "/q"]),
+            (s2, u2),
+        ),
+        # Authority scanning past '/' for non-slash '@' (with or without earlier '@' / dot / ':').
+        (
+            "".join([sch, s1, "/w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1,),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "@s/w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "/w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, "s.example.net/w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            ("s.example.net",),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "@s.example.net/w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, u1, "s.example.net"),
+        ),
+        (
+            "".join([sch, u1, ":", s1, ".example.net/w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, u1, "/", s1, "@", host]),
+            "".join([sch, "[REDACTED]@", host]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, u1, "/", s1, "@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, u1),
+        ),
+        # usr:/@, usr://@, and invalid host:port /@ or //@ patterns.
+        (
+            "".join([sch, "usr:/@", host]),
+            "".join([sch, "[REDACTED]@", host]),
+            ("usr",),
+        ),
+        (
+            "".join([sch, "usr://@", host]),
+            "".join([sch, "[REDACTED]@", host]),
+            ("usr",),
+        ),
+        (
+            "".join([sch, "usr:", s1, "/@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            ("usr", s1),
+        ),
+        (
+            "".join([sch, "usr:", s1, "//@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            ("usr", s1),
+        ),
+        (
+            "".join([sch, "usr:8080//@", host]),
+            "".join([sch, "[REDACTED]@", host]),
+            ("usr",),
+        ),
+        # Backslash variants, trailing /@handle preservation, and nested URLs.
+        (
+            "".join([sch, u1, ":", s1, "\\w@", host, "/p"]),
+            "".join([sch, "[REDACTED]@", host, "/p"]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, "usr:\\@", host]),
+            "".join([sch, "[REDACTED]@", host]),
+            ("usr",),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "/w@", host, "/@", u2, "/repo"]),
+            "".join([sch, "[REDACTED]@", host, "/@", u2, "/repo"]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, u1, ":", s1, "@", host, "/@", u2, "/repo"]),
+            "".join([sch, "[REDACTED]@", host, "/@", u2, "/repo"]),
+            (s1, u1),
+        ),
+        (
+            "".join([sch, host, "/redir/", sch, u1, ":", s1, "/w@", host2, "/ok"]),
+            "".join([sch, host, "/redir/", sch, "[REDACTED]@", host2, "/ok"]),
+            (s1, u1),
+        ),
+        # Protocol-relative variants.
+        (
+            "".join(["//", u1, ":", s1, "/w@", host, "/p"]),
+            "".join(["//[REDACTED]@", host, "/p"]),
+            (s1, u1),
+        ),
+        (
+            "".join(["//usr:/@", host]),
+            "".join(["//[REDACTED]@", host]),
+            ("usr",),
+        ),
+        (
+            "".join(["//usr://@", host]),
+            "".join(["//[REDACTED]@", host]),
+            ("usr",),
+        ),
+        (
+            "".join(["//", u1, "/", s1, "@", host]),
+            "".join(["//[REDACTED]@", host]),
+            (s1, u1),
+        ),
+    ]
+    for raw, expected, secrets in cases:
+        cleaned = sc._sanitize_text(raw, max_len=None)
+        assert cleaned == expected, f"raw={raw!r} got={cleaned!r} expected={expected!r}"
+        for secret in secrets:
+            assert secret not in cleaned, f"leaked {secret!r} in {cleaned!r}"
+        assert sc._sanitize_text(cleaned, max_len=None) == cleaned
+
+
 def test_50k_adversarial_benchmarks() -> None:
     pem_prefix = "-----" + "BEG" + "IN "
     auth_prefix = _hdr_auth() + ": "
+    sch = "".join(["ht", "tps://"])
     parse_cases = [
         "mCurrentFocus=" + "a." * 25_000,
         "mCurrentFocus=" + "a.b/" * 12_500,
@@ -827,9 +1053,16 @@ def test_50k_adversarial_benchmarks() -> None:
         auth_prefix + "x" * 50_000,
         (_hdr_auth() + " ") * 3_500,
         "a" * 50_000,
+        ";a://" * 8_333,
+        (sch + "a;") * 5_000,
+        (sch + "a/p;") * 4_166,
+        sch + "a" + "/@a" * 16_666,
+        sch + "a/" + "@" * 50_000,
+        sch + "a:b" + "/a" * 25_000 + "@e",
+        sch + "a" + ";a" * 25_000,
     ]
     for payload in sanitize_cases:
         t0 = time.perf_counter()
         _ = sc._sanitize_text(payload, max_len=None)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.1, f"slow sanitize ({elapsed:.3f}s) for payload starting {payload[:24]!r}"
+        assert elapsed < 0.05, f"slow sanitize ({elapsed:.3f}s) for payload starting {payload[:24]!r}"

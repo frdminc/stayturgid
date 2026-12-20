@@ -89,6 +89,11 @@ _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _URL_STOP_CHARS = frozenset(" \t\r\n\"'<>")
 _URL_DELIM_CHARS = frozenset("/\\?#")
+_ASCII_DIGITS = frozenset("0123456789")
+_IPV6_HOST_CHARS = frozenset("0123456789abcdefABCDEF:.")
+_DOUBLE_SLASH_PREFIXES = ("//", "\\\\", "/\\", "\\/")
+_PCT_SCHEME_PREFIX_CODES = frozenset({"20", "23", "2c", "2f", "3b", "3d", "3f"})
+_BARE_DELIM_RE = re.compile(r"[#?;]|%(?:25)?(?:23|3[fb])")
 
 _INPUT_EVENTS = frozenset(
     {
@@ -496,8 +501,78 @@ def _redact_path_matrix(path: str) -> str:
     return "/".join(out)
 
 
-def _redact_url_body(body: str) -> str:
-    """Redact userinfo, matrix params, query strings, and fragments from a URL body."""
+def _is_scheme_at(text: str, start: int, end: int) -> bool:
+    """True when text[start:end] starts with a valid <scheme>:// (1..16 scheme chars)."""
+    if start >= end or text[start] not in _ASCII_ALPHA:
+        return False
+    limit = min(end, start + 16)
+    i = start + 1
+    while i < limit and text[i] in _SCHEME_CHARS:
+        i += 1
+    return i + 3 <= end and text[i : i + 3] == "://"
+
+
+def _find_next_scheme(text: str, start: int, end: int) -> tuple[int, int]:
+    """Return (scheme_start, sep_idx) for the next valid <scheme>:// in text[start:end], or (-1, -1)."""
+    pos = start
+    while pos < end:
+        sep = text.find("://", pos, end)
+        if sep == -1:
+            return -1, -1
+        scheme_start = sep
+        limit = max(start, sep - 16)
+        while scheme_start > limit and text[scheme_start - 1] in _SCHEME_CHARS:
+            scheme_start -= 1
+        pct_stripped = False
+        if scheme_start > 0 and text[scheme_start - 1] == "%":
+            if (
+                scheme_start + 4 < sep
+                and text[scheme_start : scheme_start + 2] == "25"
+                and text[scheme_start + 2 : scheme_start + 4].lower() in _PCT_SCHEME_PREFIX_CODES
+            ):
+                scheme_start += 4
+                pct_stripped = True
+            elif scheme_start + 2 < sep and text[scheme_start : scheme_start + 2].lower() in _PCT_SCHEME_PREFIX_CODES:
+                scheme_start += 2
+                pct_stripped = True
+        if (
+            scheme_start < sep
+            and text[scheme_start] in _ASCII_ALPHA
+            and (pct_stripped or scheme_start == 0 or text[scheme_start - 1] not in _SCHEME_CHARS)
+        ):
+            return scheme_start, sep
+        pos = sep + 3
+    return -1, -1
+
+
+def _is_host_port(auth_host: str) -> bool:
+    """True when auth_host looks like a bare host or host:port (valid port 1..65535)."""
+    if not auth_host or "@" in auth_host:
+        return False
+    if auth_host[0] == "[":
+        close = auth_host.find("]")
+        if close <= 1:
+            return False
+        if any(c not in _IPV6_HOST_CHARS for c in auth_host[1:close]):
+            return False
+        after = auth_host[close + 1 :]
+        if not after:
+            return True
+        if after[0] != ":":
+            return False
+        port = after[1:]
+        return 1 <= len(port) <= 5 and all(c in _ASCII_DIGITS for c in port) and 1 <= int(port) <= 65535
+    colon = auth_host.find(":")
+    if colon == -1:
+        return True
+    if colon == 0 or auth_host.find(":", colon + 1) != -1:
+        return False
+    port = auth_host[colon + 1 :]
+    return 1 <= len(port) <= 5 and all(c in _ASCII_DIGITS for c in port) and 1 <= int(port) <= 65535
+
+
+def _split_url_userinfo(body: str, path_limit: int) -> tuple[str, str, str]:
+    """Split URL body into (auth_prefix, host_part, rest), catching '@' past '/' and usr:/@."""
     split_idx = len(body)
     for d in _URL_DELIM_CHARS:
         idx = body.find(d)
@@ -505,41 +580,95 @@ def _redact_url_body(body: str) -> str:
             split_idx = idx
     auth = body[:split_idx]
     rest = body[split_idx:]
+    if "@" not in body:
+        return "", auth, rest
 
     at_idx = auth.rfind("@")
-    if at_idx != -1:
-        host_part = auth[at_idx + 1 :]
-        auth_prefix = "[REDACTED]@"
-    else:
-        host_part = auth
-        auth_prefix = ""
+    auth_host = auth[at_idx + 1 :] if at_idx != -1 else auth
 
-    host_lower = host_part.lower()
-    h_idx, h_tok = _find_encoded_delim(host_lower, (";", "%3b", "%253b", "%3f", "%253f", "%23", "%2523"))
-    if h_idx != -1 and h_idx + len(h_tok) < len(host_part):
-        marker = "#" if h_tok in ("%23", "%2523") else ("?" if h_tok in ("%3f", "%253f") else ";")
-        clean_host = host_part[:h_idx] + marker + "[REDACTED]"
-        return auth_prefix + clean_host
+    eff_at_idx = at_idx
+    if rest and path_limit > split_idx:
+        host_ok = _is_host_port(auth_host)
+        scan_end = path_limit
+        if host_ok:
+            nested_start, _nested_sep = _find_next_scheme(body, split_idx, path_limit)
+            if nested_start != -1:
+                scan_end = nested_start
+        if scan_end > split_idx and "@" in body[split_idx:scan_end]:
+            non_slash_at = -1
+            p = scan_end
+            while p > split_idx:
+                cand = body.rfind("@", split_idx, p)
+                if cand == -1:
+                    break
+                if body[cand - 1] not in ("/", "\\"):
+                    non_slash_at = cand
+                    break
+                p = cand
+            if non_slash_at != -1:
+                eff_at_idx = non_slash_at
+            elif not host_ok or (len(rest) >= 3 and rest[2] == "@" and rest.startswith(_DOUBLE_SLASH_PREFIXES)):
+                slash_at = body.rfind("@", split_idx, scan_end)
+                if slash_at != -1:
+                    eff_at_idx = slash_at
+
+    if eff_at_idx > at_idx:
+        after_at = body[eff_at_idx + 1 :]
+        new_split = len(after_at)
+        for d in _URL_DELIM_CHARS:
+            idx = after_at.find(d)
+            if idx != -1 and idx < new_split:
+                new_split = idx
+        return "[REDACTED]@", after_at[:new_split], after_at[new_split:]
+
+    if at_idx != -1:
+        return "[REDACTED]@", auth_host, rest
+    return "", auth, rest
+
+
+def _redact_url_body(body: str) -> str:
+    """Redact userinfo, matrix params, query strings, and fragments from a URL body."""
+    if not body:
+        return ""
+    if "?" not in body and "#" not in body and "%" not in body:
+        path_limit = len(body)
+    else:
+        qf_idx, _qf_tok = _find_encoded_delim(body.lower(), ("?", "#", "%3f", "%23", "%253f", "%2523"))
+        path_limit = len(body) if qf_idx == -1 else qf_idx
+    auth_prefix, host_part, rest = _split_url_userinfo(body, path_limit)
+
+    if ";" in host_part or "%" in host_part:
+        host_lower = host_part.lower()
+        h_idx, h_tok = _find_encoded_delim(host_lower, (";", "%3b", "%253b", "%3f", "%253f", "%23", "%2523"))
+        if h_idx != -1 and h_idx + len(h_tok) < len(host_part):
+            marker = "#" if h_tok in ("%23", "%2523") else ("?" if h_tok in ("%3f", "%253f") else ";")
+            clean_host = host_part[:h_idx] + marker + "[REDACTED]"
+            return auth_prefix + clean_host
 
     if not rest:
         return auth_prefix + host_part
 
-    rest_lower = rest.lower()
-    qf_idx, qf_tok = _find_encoded_delim(rest_lower, ("?", "#", "%3f", "%23", "%253f", "%2523"))
-    if qf_idx == -1:
-        clean_path = _redact_path_matrix(rest)
-        if "://" in clean_path:
-            clean_path = _redact_urls_iter(clean_path)
+    if "?" not in rest and "#" not in rest and "%" not in rest:
+        clean_path = _redact_urls_iter(rest) if "://" in rest else rest
+        clean_path = _redact_path_matrix(clean_path)
         return auth_prefix + host_part + clean_path
 
-    path_part = _redact_path_matrix(rest[:qf_idx])
+    rest_lower = rest.lower()
+    r_qf_idx, r_qf_tok = _find_encoded_delim(rest_lower, ("?", "#", "%3f", "%23", "%253f", "%2523"))
+    if r_qf_idx == -1:
+        clean_path = _redact_urls_iter(rest) if "://" in rest else rest
+        clean_path = _redact_path_matrix(clean_path)
+        return auth_prefix + host_part + clean_path
+
+    path_part = rest[:r_qf_idx]
     if "://" in path_part:
         path_part = _redact_urls_iter(path_part)
-    tail_after = rest[qf_idx + len(qf_tok) :]
-    marker = "#" if qf_tok in ("#", "%23", "%2523") else "?"
+    path_part = _redact_path_matrix(path_part)
+    tail_after = rest[r_qf_idx + len(r_qf_tok) :]
+    marker = "#" if r_qf_tok in ("#", "%23", "%2523") else "?"
     if tail_after:
         return auth_prefix + host_part + path_part + marker + "[REDACTED]"
-    return auth_prefix + host_part + path_part + rest[qf_idx:]
+    return auth_prefix + host_part + path_part + rest[r_qf_idx:]
 
 
 def _redact_urls_iter(path_text: str) -> str:
@@ -547,35 +676,20 @@ def _redact_urls_iter(path_text: str) -> str:
     n = len(path_text)
     out: list[str] = []
     pos = 0
-    while pos < n:
-        sep = path_text.find("://", pos)
-        if sep == -1:
-            out.append(path_text[pos:])
-            break
-        scheme_start = sep
-        limit = max(pos, sep - 16)
-        while scheme_start > limit and path_text[scheme_start - 1] in _SCHEME_CHARS:
-            scheme_start -= 1
-        valid_scheme = (
-            scheme_start < sep
-            and path_text[scheme_start] in _ASCII_ALPHA
-            and (scheme_start == 0 or path_text[scheme_start - 1] not in _SCHEME_CHARS)
-        )
-        if not valid_scheme:
-            out.append(path_text[pos : sep + 3])
-            pos = sep + 3
-            continue
-        auth_end = sep + 3
-        while (
-            auth_end < n and path_text[auth_end] not in _URL_STOP_CHARS and path_text[auth_end] not in _URL_DELIM_CHARS
-        ):
-            auth_end += 1
-        auth = path_text[sep + 3 : auth_end]
-        if "@" in auth:
-            auth = "[REDACTED]@" + auth[auth.rfind("@") + 1 :]
+    _cur_start, sep = _find_next_scheme(path_text, 0, n)
+    while sep != -1:
+        nxt_start, nxt_sep = _find_next_scheme(path_text, sep + 3, n)
+        body_end = n if nxt_start == -1 else nxt_start
+        seg_body = path_text[sep + 3 : body_end]
+        auth_prefix, host_part, rest = _split_url_userinfo(seg_body, len(seg_body))
         out.append(path_text[pos : sep + 3])
-        out.append(auth)
-        pos = auth_end
+        out.append(auth_prefix)
+        out.append(host_part)
+        out.append(rest)
+        pos = body_end
+        sep = nxt_sep
+    if pos < n:
+        out.append(path_text[pos:])
     return "".join(out)
 
 
@@ -604,29 +718,81 @@ def _redact_urls(text: str) -> str:
     out: list[str] = []
     pos = 0
     while pos < n:
-        sep = text.find("://", pos)
+        scheme_start, sep = _find_next_scheme(text, pos, n)
         if sep == -1:
             out.append(text[pos:])
             break
-        scheme_start = sep
-        limit = max(pos, sep - 16)
-        while scheme_start > limit and text[scheme_start - 1] in _SCHEME_CHARS:
-            scheme_start -= 1
-        valid_scheme = (
-            scheme_start < sep
-            and text[scheme_start] in _ASCII_ALPHA
-            and (scheme_start == 0 or text[scheme_start - 1] not in _SCHEME_CHARS)
-        )
-        if not valid_scheme:
+        if (
+            scheme_start >= 2
+            and text[scheme_start - 2 : scheme_start] == "//"
+            and (
+                scheme_start == 2
+                or text[scheme_start - 3] in _URL_STOP_CHARS
+                or text[scheme_start - 3] in ("(", "[", "{", "=")
+            )
+            and sep + 3 < n
+            and text[sep + 3] == "@"
+        ):
             out.append(text[pos : sep + 3])
             pos = sep + 3
             continue
         end = sep + 3
+        seen_sep = False
+        seen_at = False
+        in_bracket = False
+        in_port = False
+        port_len = 0
+        port_all_digits = True
         while end < n and text[end] not in _URL_STOP_CHARS:
+            ch = text[end]
+            if ch in (";", ",") and _is_scheme_at(text, end + 1, n):
+                bad_authority_port = not seen_at and in_port and (not port_all_digits or port_len == 0 or port_len > 5)
+                if not bad_authority_port:
+                    break
+            elif ch == "%":
+                after_pct = -1
+                if end + 2 < n and text[end : end + 3].lower() == "%3b":
+                    after_pct = end + 3
+                elif end + 4 < n and text[end : end + 5].lower() == "%253b":
+                    after_pct = end + 5
+                if after_pct != -1 and _is_scheme_at(text, after_pct, n):
+                    bad_authority_port = (
+                        not seen_at and in_port and (not port_all_digits or port_len == 0 or port_len > 5)
+                    )
+                    if not bad_authority_port:
+                        break
+            if not seen_sep:
+                if ch == "@":
+                    seen_at = True
+                    in_bracket = False
+                    in_port = False
+                    port_len = 0
+                    port_all_digits = True
+                elif ch in _URL_DELIM_CHARS:
+                    seen_sep = True
+                elif ch in (";", ","):
+                    if not in_port or (port_all_digits and 1 <= port_len <= 5):
+                        seen_sep = True
+                elif ch == "[":
+                    in_bracket = True
+                elif ch == "]":
+                    in_bracket = False
+                elif ch == ":" and not in_bracket:
+                    if not in_port:
+                        in_port = True
+                        port_len = 0
+                        port_all_digits = True
+                    else:
+                        port_all_digits = False
+                elif in_port:
+                    port_len += 1
+                    if ch not in _ASCII_DIGITS:
+                        port_all_digits = False
             end += 1
         end = _trim_url_end(text, sep + 3, end)
         out.append(text[pos : sep + 3])
-        out.append(_redact_url_body(text[sep + 3 : end]))
+        if end > sep + 3:
+            out.append(_redact_url_body(text[sep + 3 : end]))
         pos = end
     return "".join(out)
 
@@ -644,31 +810,15 @@ def _has_sensitive_kv(decoded: str, sep: str) -> bool:
 
 def _next_bare_delim(token: str, token_lower: str, start: int) -> tuple[int, str, int]:
     """Return (index, normalized_delim, raw_len) for next #/?/; or pct-encoded form."""
-    n = len(token)
-    p = start
-    while p < n:
-        ch = token[p]
-        if ch in ("#", "?", ";"):
-            return p, ch, 1
-        if ch == "%":
-            if p + 4 < n:
-                cand5 = token_lower[p : p + 5]
-                if cand5 == "%2523":
-                    return p, "#", 5
-                if cand5 == "%253f":
-                    return p, "?", 5
-                if cand5 == "%253b":
-                    return p, ";", 5
-            if p + 2 < n:
-                cand = token_lower[p : p + 3]
-                if cand == "%23":
-                    return p, "#", 3
-                if cand == "%3f":
-                    return p, "?", 3
-                if cand == "%3b":
-                    return p, ";", 3
-        p += 1
-    return -1, "", 0
+    match = _BARE_DELIM_RE.search(token_lower, start)
+    if match is None:
+        return -1, "", 0
+    raw = match.group(0)
+    raw_len = len(raw)
+    if raw_len == 1:
+        return match.start(), raw, 1
+    norm = "#" if raw.endswith("23") else ("?" if raw.endswith("3f") else ";")
+    return match.start(), norm, raw_len
 
 
 def _redact_bare_token(token: str, prev_ch: str) -> str:
@@ -683,33 +833,56 @@ def _redact_bare_token(token: str, prev_ch: str) -> str:
             if d_idx != -1 and d_idx < split_idx:
                 split_idx = d_idx
         auth = body[:split_idx]
-        if ("@" in auth or "." in auth) and ("@" in auth or "?" in body or "#" in body or ";" in body or "%" in body):
+        if "@" in body or ("." in auth and ("?" in body or "#" in body or ";" in body or "%" in body)):
             return "//" + _redact_url_body(body) + suffix
 
     if "#" not in token and "?" not in token and ";" not in token and "%" not in token:
         return token
+    if "=" not in token and "%" not in token:
+        if "#" not in token:
+            return token
+        parts = token.split("#")
+        has_q = "?" in token
+        has_s = ";" in token
+        hash_out = [parts[0]]
+        for idx, part in enumerate(parts[1:], 1):
+            if part and part[0] == "[" and part.startswith("[REDACTED]"):
+                hash_out.append("#")
+                hash_out.append(part)
+                continue
+            frag_end = len(part)
+            if has_q:
+                q_pos = part.find("?")
+                if q_pos != -1 and q_pos < frag_end:
+                    frag_end = q_pos
+            if has_s:
+                s_pos = part.find(";")
+                if s_pos != -1 and s_pos < frag_end:
+                    frag_end = s_pos
+            if frag_end >= 20 and (idx > 1 or parts[0]) and not part[:frag_end].isdigit():
+                hash_out.append("#[REDACTED]")
+                return "".join(hash_out)
+            hash_out.append("#")
+            hash_out.append(part)
+        return "".join(hash_out)
 
     lower = token.lower()
     n = len(token)
     out: list[str] = []
     pos = 0
-    while pos < n:
-        d_idx, tok, tok_len = _next_bare_delim(token, lower, pos)
-        if d_idx == -1:
-            out.append(token[pos:])
-            break
+    d_idx, tok, tok_len = _next_bare_delim(token, lower, 0)
+    while d_idx != -1:
         out.append(token[pos:d_idx])
         val_start = d_idx + tok_len
-        if token.startswith("[REDACTED]", val_start):
-            out.append(token[d_idx : val_start + len("[REDACTED]")])
+        if val_start < n and token[val_start] == "[" and token.startswith("[REDACTED]", val_start):
             pos = val_start + len("[REDACTED]")
+            out.append(token[d_idx:pos])
+            d_idx, tok, tok_len = _next_bare_delim(token, lower, pos)
             continue
 
         # Bound chunk to next disjoint delimiter so repeated delimiters stay strictly O(N).
-        chunk_end = n
-        nxt_idx, _nxt_tok, _nxt_len = _next_bare_delim(token, lower, val_start)
-        if nxt_idx != -1:
-            chunk_end = nxt_idx
+        nxt_idx, nxt_tok, nxt_len = _next_bare_delim(token, lower, val_start)
+        chunk_end = n if nxt_idx == -1 else nxt_idx
         if tok == ";":
             slash_idx = token.find("/", val_start, chunk_end)
             if slash_idx != -1:
@@ -718,33 +891,39 @@ def _redact_bare_token(token: str, prev_ch: str) -> str:
         frag = token[val_start:chunk_end]
         should_redact = False
         if frag:
-            decoded = _decode_pct_bounded(frag, passes=2)
+            decoded = _decode_pct_bounded(frag, passes=2) if "%" in frag else frag
             if tok == "#":
-                if _has_sensitive_kv(decoded, "&"):
+                if "=" in decoded and _has_sensitive_kv(decoded, "&"):
                     should_redact = True
                 elif (
-                    not frag.isdigit()
-                    and len(frag) >= 20
+                    len(frag) >= 20
                     and d_idx > 0
+                    and not frag.isdigit()
                     and token[d_idx - 1] not in (" ", "\t", "\n", "\r")
                 ):
                     should_redact = True
             elif tok == "?":
-                if _has_sensitive_kv(decoded, "&"):
+                if "=" in decoded and _has_sensitive_kv(decoded, "&"):
                     should_redact = True
             elif tok == ";":
-                if _has_sensitive_kv(decoded, ";"):
+                if "=" in decoded and _has_sensitive_kv(decoded, ";"):
                     should_redact = True
 
         if should_redact:
             out.append(tok + "[REDACTED]")
             if tok in ("#", "?"):
-                break
+                return "".join(out)
             pos = chunk_end
+            d_idx, tok, tok_len = (
+                (nxt_idx, nxt_tok, nxt_len) if chunk_end == nxt_idx else _next_bare_delim(token, lower, pos)
+            )
             continue
 
         out.append(token[d_idx:val_start])
         pos = val_start
+        d_idx, tok, tok_len = nxt_idx, nxt_tok, nxt_len
+    if pos < n:
+        out.append(token[pos:])
     return "".join(out)
 
 
