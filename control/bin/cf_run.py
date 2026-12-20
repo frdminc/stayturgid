@@ -55,6 +55,8 @@ def _validate_host(host: object) -> str:
         raise ValueError(f"invalid host alias {_clean_text(repr(host))}: contains whitespace")
     if host.startswith("-"):
         raise ValueError(f"invalid host alias {_clean_text(repr(host))}: must not start with '-'")
+    if "://" in host:
+        raise ValueError(f"invalid host alias (URI scheme not allowed): {_clean_text(host)!r}")
     return host
 
 
@@ -67,10 +69,8 @@ def _validate_timeout(timeout: object) -> float:
         )
     try:
         value = float(timeout)
-    except OverflowError as exc:
-        raise ValueError(
-            f"invalid timeout {_clean_text(repr(timeout))}: must be a finite number in (0, {_MAX_SSH_TIMEOUT:g}]"
-        ) from exc
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ValueError("timeout must be a positive finite number <= 3600 seconds") from exc
     if not math.isfinite(value) or value <= 0 or value > _MAX_SSH_TIMEOUT:
         raise ValueError(
             f"invalid timeout {_clean_text(repr(timeout))}: must be a finite number in (0, {_MAX_SSH_TIMEOUT:g}]"

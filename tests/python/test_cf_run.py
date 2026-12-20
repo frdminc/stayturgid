@@ -295,3 +295,88 @@ def test_control_char_helpers() -> None:
     cleaned = cf_run._clean_text("x\x00\x1b[31m\r\n\x7f\x80\x9fy")
     assert not cf_run._has_control_chars(cleaned)
     assert cleaned == r"x\x00\x1b[31m\x0d\x0a\x7f\x80\x9fy"
+
+
+@pytest.mark.parametrize("uri_host", ["ssh://user@host", "scp://host"])
+def test_cf_command_rejects_uri_destinations(uri_host: str) -> None:
+    with pytest.raises(ValueError, match="URI scheme not allowed"):
+        cf_run.cf_command(uri_host)
+
+
+@pytest.mark.parametrize("exc", [ValueError("cannot convert"), TypeError("bad float")])
+def test_validate_timeout_rejects_real_whose_float_raises(exc: Exception) -> None:
+    import numbers
+    from typing import NoReturn
+
+    class _BadReal(numbers.Real):
+        def __float__(self) -> float:
+            raise exc
+
+        def __abs__(self) -> NoReturn:
+            raise NotImplementedError
+
+        def __add__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __ceil__(self) -> NoReturn:
+            raise NotImplementedError
+
+        def __eq__(self, other: object) -> bool:
+            return False
+
+        def __floor__(self) -> NoReturn:
+            raise NotImplementedError
+
+        def __floordiv__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __le__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __lt__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __mod__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __mul__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __neg__(self) -> NoReturn:
+            raise NotImplementedError
+
+        def __pos__(self) -> NoReturn:
+            raise NotImplementedError
+
+        def __pow__(self, exponent: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __radd__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __rfloordiv__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __rmod__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __rmul__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __round__(self, ndigits: int | None = None) -> NoReturn:
+            raise NotImplementedError
+
+        def __rpow__(self, base: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __rtruediv__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __truediv__(self, other: object) -> NoReturn:
+            raise NotImplementedError
+
+        def __trunc__(self) -> NoReturn:
+            raise NotImplementedError
+
+    with pytest.raises(ValueError, match="timeout must be a positive finite number <= 3600 seconds"):
+        cf_run._validate_timeout(_BadReal())
