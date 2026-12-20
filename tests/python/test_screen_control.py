@@ -285,3 +285,332 @@ def test_session_locks_portrait_on_enter_and_does_not_restore_on_exit(monkeypatc
     session.__exit__(None, None, None)
     assert not hasattr(session, "_saved_rotation")
     assert [c for c in rotation_calls if c[0] == "restore"] == []
+
+
+@pytest.mark.parametrize(
+    "bad_action",
+    [
+        "on; id",
+        "on && id",
+        "$(id)",
+        "on\nid",
+        "on\x00",
+        "-v",
+        "ON",
+        "a" * 65,
+        "",
+        None,
+        123,
+    ],
+)
+def test_ssh_presence_rejects_unsafe_action(monkeypatch, bad_action):
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: "oneui-device")
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("ssh must not run")),
+    )
+    rc, out = sc.ssh_presence("oneui-device", bad_action, "lbl", "Auto")
+    assert rc == 127
+    assert out == "invalid presence action"
+
+
+def test_ssh_presence_quotes_action_and_hardens_subprocess_kwargs(monkeypatch):
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        captured["kw"] = kw
+        return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.delenv("STAYTURGID_PRESENCE_QUIET", raising=False)
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: "oneui-device")
+    monkeypatch.setattr(sc.subprocess, "run", fake_run)
+    rc, out = sc.ssh_presence("oneui-device", "on", "My Phone", "Auto Agent")
+    assert rc == 0
+    assert out == "ok"
+    assert "\"$P\" 'on' 'My Phone' 'Auto Agent'" in captured["cmd"][-1]
+    assert captured["kw"]["stdin"] is sc.subprocess.DEVNULL
+    assert captured["kw"]["encoding"] == "utf-8"
+    assert captured["kw"]["errors"] == "replace"
+
+
+@pytest.mark.parametrize(
+    "bad_host,expected_msg",
+    [
+        ("", "no ssh host"),
+        (None, "no ssh host"),
+        ("-oProxyCommand=id", "invalid ssh host"),
+        ("bad host", "invalid ssh host"),
+        ("host\x00id", "invalid ssh host"),
+        ("host\nid", "invalid ssh host"),
+        ("host\u202e", "invalid ssh host"),
+        (123, "invalid ssh host"),
+    ],
+)
+def test_ssh_presence_rejects_unsafe_host(monkeypatch, bad_host, expected_msg):
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: h)
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("ssh must not run")),
+    )
+    rc, out = sc.ssh_presence(bad_host, "on", "lbl", "Auto")
+    assert rc == 127
+    assert out == expected_msg
+
+
+def test_ssh_presence_rejects_poisoned_resolved_host(monkeypatch):
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda _h: "-oProxyCommand=id")
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("ssh must not run")),
+    )
+    rc, out = sc.ssh_presence("oneui-device", "on", "lbl", "Auto")
+    assert rc == 127
+    assert out == "invalid ssh host"
+
+
+@pytest.mark.parametrize("bad_text", ["a\x00b", "a\nb", "a\x1b[31m", "a\u202eb", "a\u2028b", 123])
+def test_ssh_presence_rejects_unsafe_label_and_agent(monkeypatch, bad_text):
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: "oneui-device")
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("ssh must not run")),
+    )
+    assert sc.ssh_presence("oneui-device", "on", bad_text, "Auto") == (127, "invalid presence label")
+    assert sc.ssh_presence("oneui-device", "on", "lbl", bad_text) == (127, "invalid presence agent")
+
+
+def test_ssh_presence_allows_none_and_empty_label_agent(monkeypatch):
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: "oneui-device")
+    monkeypatch.setattr(sc.subprocess, "run", fake_run)
+    rc, _out = sc.ssh_presence("oneui-device", "off", None, "")
+    assert rc == 0
+    assert "'off' '' ''" in captured["cmd"][-1]
+
+
+@pytest.mark.parametrize("bad_rc", [False, True, "0", None, 0.0])
+def test_ssh_presence_coerces_non_int_rc_and_sanitizes_output(monkeypatch, bad_rc):
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: "oneui-device")
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: type(
+            "R",
+            (),
+            {"returncode": bad_rc, "stdout": "err\x1b\u202e\n", "stderr": "more\u2028\x00!"},
+        )(),
+    )
+    rc, out = sc.ssh_presence("oneui-device", "on", "lbl", "Auto")
+    assert rc == 127
+    assert out == "errmore!"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError("no\x1bbin\n"),
+        ValueError("bad\u202eval"),
+        OverflowError("too big"),
+        __import__("subprocess").SubprocessError("sub\u2029err"),
+    ],
+)
+def test_ssh_presence_catches_subprocess_errors_and_sanitizes(monkeypatch, exc):
+    def boom(*_a, **_k):
+        raise exc
+
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda h: "oneui-device")
+    monkeypatch.setattr(sc.subprocess, "run", boom)
+    rc, out = sc.ssh_presence("oneui-device", "on", "lbl", "Auto")
+    assert rc == 127
+    assert "\x1b" not in out
+    assert "\u202e" not in out
+    assert "\u2029" not in out
+    assert "\n" not in out
+
+
+def test_run_validates_args_and_timeout_and_passes_hardened_kwargs(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("subprocess must not run")),
+    )
+    for bad_args in ([], (), "echo hi", ["echo", 1], ["echo", "a\x00b"]):
+        assert sc._run(bad_args) is None
+    for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), float("-inf"), 10**400, 86401, "10", None):
+        assert sc._run(["echo", "ok"], timeout=bad_timeout) is None
+
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        captured["kw"] = kw
+        return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.setattr(sc.subprocess, "run", fake_run)
+    res = sc._run(("echo", "ok"), timeout=5)
+    assert res is not None and res.returncode == 0
+    assert captured["cmd"] == ["echo", "ok"]
+    assert captured["kw"]["stdin"] is subprocess.DEVNULL
+    assert captured["kw"]["encoding"] == "utf-8"
+    assert captured["kw"]["errors"] == "replace"
+
+    for exc in (OSError("x"), ValueError("x"), OverflowError("x"), subprocess.SubprocessError("x")):
+
+        def boom(*_a, _exc=exc, **_k):
+            raise _exc
+
+        monkeypatch.setattr(sc.subprocess, "run", boom)
+        assert sc._run(["echo", "ok"], timeout=5) is None
+
+
+def test_mac_adb_shell_validation_and_strict_rc(monkeypatch):
+    monkeypatch.setattr(
+        sc,
+        "_run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("_run must not run")),
+    )
+    for bad_serial in ("", None, "-s", "ser ial", "ser\x00ial", "ser\nid", "ser\u202e"):
+        assert sc.mac_adb_shell(bad_serial, "echo", "hi") == (127, "")
+    assert sc.mac_adb_shell("serial-1", "echo", "a\x00b") == (127, "")
+    assert sc.mac_adb_shell("serial-1", "echo", 123) == (127, "")
+    for bad_timeout in (True, False, 10**400, 0, -5):
+        assert sc.mac_adb_shell("serial-1", "echo", "hi", timeout=bad_timeout) == (127, "")
+
+    for bad_rc in (False, True, "0", None, 0.0):
+        monkeypatch.setattr(
+            sc, "_run", lambda *a, _rc=bad_rc, **k: type("R", (), {"returncode": _rc, "stdout": "ok"})()
+        )
+        assert sc.mac_adb_shell("serial-1", "echo", "hi") == (1, "")
+
+    monkeypatch.setattr(sc, "_run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": b"bytes"})())
+    assert sc.mac_adb_shell("serial-1", "echo", "hi") == (0, "")
+
+
+@pytest.mark.parametrize(
+    "bad_comp",
+    [
+        "com.example/.Ime; id",
+        "com.example/.Ime && id",
+        "com.example/.Ime\nreboot",
+        "com.example/.Ime\x00",
+        "com.example/.Ime\u202e",
+        "com.example/.Ime extra",
+        "null",
+        "no-slash",
+        "-a/b",
+        123,
+    ],
+)
+def test_ime_and_restore_foreground_reject_unsafe_components(monkeypatch, bad_comp):
+    monkeypatch.setattr(
+        sc,
+        "mac_adb_shell",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("adb must not run")),
+    )
+    assert sc.set_default_ime("serial-1", bad_comp) is False
+    assert sc.restore_default_ime("serial-1", bad_comp) is False
+    assert (
+        sc.restore_foreground(
+            "serial-1",
+            bad_comp,
+            shell_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("shell_fn must not run")),
+        )
+        is False
+    )
+
+
+def test_restore_default_ime_allows_empty_or_none():
+    assert sc.restore_default_ime("serial-1", None) is True
+    assert sc.restore_default_ime("serial-1", "") is True
+
+
+def test_strict_rc_checks_across_adb_helpers(monkeypatch):
+    monkeypatch.setattr(sc, "mac_adb_shell", lambda *a, **k: (False, "1\n"))
+    assert sc.inversion_enabled("serial-1") is False
+    assert sc.set_inversion("serial-1", True) is False
+    assert sc.apply_portrait_lock("serial-1") is False
+    assert sc.get_default_ime("serial-1") is None
+    assert sc.get_foreground_component("serial-1") is None
+    assert sc.restore_foreground("serial-1", "com.discord/.MainActivity", shell_fn=lambda *a, **k: (False, "")) is False
+    assert sc.restore_foreground("serial-1", "", shell_fn=lambda *a, **k: (False, "")) is False
+
+    monkeypatch.setattr(sc, "mac_adb_shell", lambda *a, **k: (0, "com.example/.Ime; id\n"))
+    assert sc.get_default_ime("serial-1") is None
+
+
+def test_session_rejects_invalid_serial_before_adb_connect(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEVICE_SCREEN_CONTROL_DIR", str(tmp_path / "dsc"))
+    monkeypatch.setenv("DEVICE_SCREEN_CONTROL_PROJECT", "stayturgid")
+    monkeypatch.setattr(sc.dev, "device_row", lambda *a, **k: None)
+    monkeypatch.setattr(sc.dev, "resolve_adb", lambda *a, **k: "-Hbad;id")
+    monkeypatch.setattr(
+        sc,
+        "_run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("_run must not run")),
+    )
+    session = sc.ScreenControlSession("oneui-device")
+    with pytest.raises(sc.ScreenControlError, match="invalid adb serial"):
+        session.__enter__()
+    assert session._lease_acquired is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        [" input", "tap", "1", "2"],
+        ["\tinput", "keyevent", "KEYCODE_HOME"],
+        "input tap 1 1",
+        ["input tap 1 1"],
+        ["; input tap 1 1"],
+        ["true; input tap 1 1"],
+        ["true", "&&", "input", "tap", "1", "1"],
+        ["echo hi\ninput tap 1 1"],
+        ["echo $(input tap 1 1)"],
+        ["echo `input tap 1 1`"],
+        ["/system/bin/input", "tap", "1", "2"],
+        ["sh", "-c", "input tap 1 1"],
+        ["/system/bin/sh", "-c", "true; /system/bin/input swipe 1 2 3 4"],
+        ["su", "-c", "input text hi"],
+        ["su", "0", "sh", "-c", "input tap 1 1"],
+        ["env", "-u", "FOO", "input", "tap", "1", "1"],
+        ["cmd", "input", "tap", "1", "1"],
+        ["sh", "-c", "'input' tap 1 1"],
+        ["sh", "-c", "i''nput tap 1 1"],
+        ["input", 1],
+        [b"input", b"tap"],
+        [None],
+        123,
+        ["input\x00tap"],
+    ],
+)
+def test_is_input_command_catches_bypasses(cmd):
+    assert sc.is_input_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        [],
+        "",
+        None,
+        ["uiautomator", "dump", "/sdcard/input.xml"],
+        ["settings", "get", "secure", "default_input_method"],
+        ["pm", "list", "packages"],
+        ["dumpsys", "window", "windows"],
+        ["sh", "-c", "echo hi"],
+    ],
+)
+def test_is_input_command_allows_non_input(cmd):
+    assert sc.is_input_command(cmd) is False

@@ -37,12 +37,14 @@ skips torch, vibrate, consent dialog, and presence notifications. Prefer this
 over SKIP_PRESENCE for overnight GUI jobs.
 """
 
+import math
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO not in sys.path:
@@ -64,6 +66,37 @@ HOLD_KEEPALIVE_SEC = 45
 # Portrait lock while the session holds the glass (user_rotation degrees).
 PORTRAIT_USER_ROTATION = 0
 _ROTATION_KEYS = ("accelerometer_rotation", "user_rotation")
+
+_MAX_SUBPROCESS_TIMEOUT_SEC = 86400.0
+_UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_PRESENCE_ACTION_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+_ANDROID_COMPONENT_RE = re.compile(r"\A[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+\Z")
+_ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_SPLIT_RE = re.compile(r"[;&|\n\r()`{}]+")
+_SHELL_WRAPPERS = frozenset(
+    {
+        "sh",
+        "ash",
+        "bash",
+        "dash",
+        "zsh",
+        "su",
+        "exec",
+        "eval",
+        "env",
+        "command",
+        "nohup",
+        "busybox",
+        "toybox",
+        "cmd",
+        "xargs",
+        "setsid",
+        "time",
+        "then",
+        "do",
+        "else",
+    }
+)
 
 
 # pkg/activity from dumpsys window / activity lines.
@@ -89,36 +122,134 @@ class ScreenControlError(RuntimeError):
     pass
 
 
+def _has_unsafe_text_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES for ch in text)
+
+
+def _strip_unsafe_text_chars(text: str) -> str:
+    return "".join(ch for ch in text if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES)
+
+
+def _is_valid_token(value: object) -> bool:
+    """True for non-empty str without leading '-', whitespace, NUL, or control/bidi chars."""
+    if not isinstance(value, str) or not value or value.startswith("-"):
+        return False
+    if _has_unsafe_text_chars(value):
+        return False
+    return not any(ch.isspace() for ch in value)
+
+
+def _is_valid_android_component(component: object) -> bool:
+    return isinstance(component, str) and bool(_ANDROID_COMPONENT_RE.match(component))
+
+
+def _is_valid_timeout(timeout: object) -> bool:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return False
+    try:
+        t = float(timeout)
+    except OverflowError:
+        return False
+    return math.isfinite(t) and 0 < t <= _MAX_SUBPROCESS_TIMEOUT_SEC
+
+
+def _normalize_shell_token(token: str) -> str:
+    return token.replace("'", "").replace('"', "").replace("\\", "")
+
+
+def _segment_invokes_input(segment: str) -> bool:
+    tokens = segment.split()
+    idx = 0
+    while idx < len(tokens):
+        tok = _normalize_shell_token(tokens[idx])
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        base = os.path.basename(tok) if "/" in tok else tok
+        if base == "input":
+            return True
+        if base in _SHELL_WRAPPERS:
+            idx += 1
+            while idx < len(tokens):
+                nxt = _normalize_shell_token(tokens[idx])
+                if nxt.startswith("-") and nxt != "-":
+                    idx += 1
+                    if nxt in ("-u", "-C", "-S", "-s", "-g") and base in ("env", "su") and idx < len(tokens):
+                        idx += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(nxt):
+                    idx += 1
+                    continue
+                break
+            if base == "su" and idx < len(tokens):
+                nxt = _normalize_shell_token(tokens[idx])
+                if nxt != "input" and nxt not in _SHELL_WRAPPERS:
+                    idx += 1
+            continue
+        return False
+    return False
+
+
 def is_input_command(args):
-    """True when adb shell args issue touch/key events."""
+    """True when adb shell args issue touch/key events (fail closed on bad input)."""
     if not args:
         return False
-    cmd = args[0]
-    if cmd != "input":
-        return False
-    if len(args) < 2:
+    if isinstance(args, str):
+        joined = args
+    elif isinstance(args, (list, tuple)):
+        if not all(isinstance(arg, str) for arg in args):
+            return True
+        joined = " ".join(args)
+    else:
         return True
-    # uiautomator dump is not input; input text/tap/swipe/keyevent are.
-    return args[1] in ("tap", "swipe", "draganddrop", "text", "keyevent", "roll")
+    if "\x00" in joined:
+        return True
+    for segment in _SHELL_SPLIT_RE.split(joined):
+        if _segment_invokes_input(segment):
+            return True
+    return False
 
 
 def _run(args, **kw):
+    if not isinstance(args, (list, tuple)) or not args:
+        return None
+    if not all(isinstance(arg, str) and "\x00" not in arg for arg in args):
+        return None
+    if "timeout" in kw and not _is_valid_timeout(kw["timeout"]):
+        return None
+    run_kw = dict(kw)
+    run_kw.setdefault("stdin", subprocess.DEVNULL)
+    run_kw.setdefault("capture_output", True)
+    run_kw.setdefault("text", True)
+    run_kw.setdefault("encoding", "utf-8")
+    run_kw.setdefault("errors", "replace")
     try:
-        return subprocess.run(args, capture_output=True, text=True, **kw)
-    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.run(list(args), **run_kw)
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         return None
 
 
 def mac_adb_shell(serial, *args, timeout=30):
+    if not _is_valid_token(serial):
+        return 127, ""
+    if not all(isinstance(arg, str) and "\x00" not in arg for arg in args):
+        return 127, ""
+    if not _is_valid_timeout(timeout):
+        return 127, ""
     r = _run(["adb", "-s", serial, "shell"] + list(args), timeout=timeout)
     if r is None:
         return 127, ""
-    return r.returncode, r.stdout.replace("\r", "")
+    rc = getattr(r, "returncode", None)
+    if type(rc) is not int:
+        return 1, ""
+    raw_out = getattr(r, "stdout", None)
+    stdout = raw_out if isinstance(raw_out, str) else ""
+    return rc, stdout.replace("\r", "")
 
 
 def inversion_enabled(serial):
     rc, out = mac_adb_shell(serial, "settings", "get", "secure", INVERSION_KEY)
-    if rc != 0:
+    if type(rc) is not int or rc != 0 or not isinstance(out, str):
         return False
     return out.strip() == "1"
 
@@ -126,7 +257,7 @@ def inversion_enabled(serial):
 def set_inversion(serial, enabled):
     state = "1" if enabled else "0"
     rc, _out = mac_adb_shell(serial, "settings", "put", "secure", INVERSION_KEY, state)
-    return rc == 0 and inversion_enabled(serial) == enabled
+    return type(rc) is int and rc == 0 and inversion_enabled(serial) == bool(enabled)
 
 
 def apply_portrait_lock(serial):
@@ -141,7 +272,7 @@ def apply_portrait_lock(serial):
         ("user_rotation", str(PORTRAIT_USER_ROTATION)),
     ):
         rc, _out = mac_adb_shell(serial, "settings", "put", "system", key, val, timeout=10)
-        ok = ok and rc == 0
+        ok = ok and type(rc) is int and rc == 0
     # Android 11+ window window (ignore failures on older builds).
     for args in (
         ("cmd", "window", "set-user-rotation", "lock", str(PORTRAIT_USER_ROTATION)),
@@ -149,7 +280,7 @@ def apply_portrait_lock(serial):
         ("wm", "user-rotation", "lock", str(PORTRAIT_USER_ROTATION)),
     ):
         rc, _out = mac_adb_shell(serial, *args, timeout=10)
-        if rc == 0:
+        if type(rc) is int and rc == 0:
             break
     return ok
 
@@ -162,24 +293,28 @@ def lock_portrait_orientation(serial):
 
 def get_default_ime(serial):
     rc, out = mac_adb_shell(serial, "settings", "get", "secure", "default_input_method")
-    if rc != 0:
+    if type(rc) is not int or rc != 0 or not isinstance(out, str):
         return None
     ime = out.strip()
-    return ime if ime and ime != "null" else None
+    if not ime or ime == "null" or not _is_valid_android_component(ime):
+        return None
+    return ime
 
 
 def set_default_ime(serial, ime):
-    if not ime or ime == "null":
+    if not _is_valid_android_component(ime):
         return False
     mac_adb_shell(serial, "ime", "enable", ime)
     rc, _out = mac_adb_shell(serial, "settings", "put", "secure", "default_input_method", ime)
-    return rc == 0 and get_default_ime(serial) == ime
+    return type(rc) is int and rc == 0 and get_default_ime(serial) == ime
 
 
 def restore_default_ime(serial, saved_ime):
     """Switch back from automation keyboards (uiautomator2 AdbKeyboard)."""
-    if not saved_ime:
+    if saved_ime is None or saved_ime == "":
         return True
+    if not _is_valid_android_component(saved_ime):
+        return False
     cur = get_default_ime(serial)
     if cur == saved_ime:
         return True
@@ -217,10 +352,10 @@ def get_foreground_component(serial):
         ("dumpsys", "activity", "activities"),
     ):
         rc, out = mac_adb_shell(serial, *args, timeout=20)
-        if rc != 0 or not out:
+        if type(rc) is not int or rc != 0 or not isinstance(out, str) or not out:
             continue
         comp = parse_foreground_component(out)
-        if comp:
+        if comp and _is_valid_android_component(comp):
             return comp
     return None
 
@@ -232,13 +367,15 @@ def restore_foreground(serial, component, shell_fn=None):
     Soft-fails (returns False) rather than raising — cleanup must continue.
     """
     run = shell_fn or (lambda *a, **k: mac_adb_shell(serial, *a, **k))
-    if not component or "/" not in component:
+    if component is None or component == "":
         rc, _ = run("input", "keyevent", "KEYCODE_HOME", timeout=10)
-        return rc == 0
+        return type(rc) is int and rc == 0
+    if not _is_valid_android_component(component):
+        return False
     pkg = component.split("/", 1)[0]
     if pkg in _LAUNCHER_OR_IDLE_PKGS or pkg.endswith(".launcher"):
         rc, _ = run("input", "keyevent", "KEYCODE_HOME", timeout=10)
-        return rc == 0
+        return type(rc) is int and rc == 0
     # Prefer bringing the existing task forward over a cold launch.
     rc, _ = run(
         "am",
@@ -249,16 +386,30 @@ def restore_foreground(serial, component, shell_fn=None):
         component,
         timeout=15,
     )
-    if rc == 0:
+    if type(rc) is int and rc == 0:
         return True
     rc, _ = run("am", "start", "-n", component, timeout=15)
-    return rc == 0
+    return type(rc) is int and rc == 0
 
 
 def ssh_presence(host, action, label, agent):
-    host = dev.resolve_ssh_host(host) or host
-    if not host:
+    if host is None or host == "":
         return 127, "no ssh host"
+    if not _is_valid_token(host):
+        return 127, "invalid ssh host"
+    host = dev.resolve_ssh_host(host) or host
+    if not _is_valid_token(host):
+        return 127, "invalid ssh host"
+    if not isinstance(action, str) or not _PRESENCE_ACTION_RE.match(action):
+        return 127, "invalid presence action"
+    if label is None:
+        label = ""
+    elif not isinstance(label, str) or _has_unsafe_text_chars(label):
+        return 127, "invalid presence label"
+    if agent is None:
+        agent = ""
+    elif not isinstance(agent, str) or _has_unsafe_text_chars(agent):
+        return 127, "invalid presence agent"
     quiet = os.environ.get("STAYTURGID_PRESENCE_QUIET") == "1"
     quiet_export = "export STAYTURGID_PRESENCE_QUIET=1; " if quiet else ""
     # Prefer single-root deploy path; fall back to legacy ~/ shim if present.
@@ -268,7 +419,7 @@ def ssh_presence(host, action, label, agent):
         PRESENCE_SCRIPT,
         PRESENCE_SCRIPT_LEGACY,
         PRESENCE_SCRIPT_LEGACY,
-        action,
+        _shell_quote(action),
         _shell_quote(label),
         _shell_quote(agent),
     )
@@ -285,19 +436,32 @@ def ssh_presence(host, action, label, agent):
     try:
         r = subprocess.run(
             ["ssh"] + dev.SSH_OPTS + [host, remote],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=limit,
         )
     except subprocess.TimeoutExpired:
         return 124, "ssh presence timed out after %ss (action=%s)" % (limit, action)
-    except OSError as e:
-        return 127, str(e)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as e:
+        return 127, _strip_unsafe_text_chars(str(e))
+    rc = getattr(r, "returncode", None)
+    if type(rc) is not int:
+        rc = 127
+    raw_out = getattr(r, "stdout", None)
+    raw_err = getattr(r, "stderr", None)
+    stdout = raw_out if isinstance(raw_out, str) else ""
+    stderr = raw_err if isinstance(raw_err, str) else ""
+    return rc, _strip_unsafe_text_chars(stdout + stderr)
 
 
 def _shell_quote(text):
-    return "'" + str(text).replace("'", "'\"'\"'") + "'"
+    value = str(text)
+    if "\x00" in value:
+        raise ValueError("embedded null byte in shell argument")
+    return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
 def guarded_adb_shell(serial, active, *args, timeout=30):
@@ -429,6 +593,8 @@ class ScreenControlSession:
             raise
 
     def _enter_session(self):
+        if not _is_valid_token(self.serial):
+            raise ScreenControlError("invalid adb serial for %s" % _strip_unsafe_text_chars(str(self.host)))
         _run(["adb", "connect", self.serial], timeout=15)
         _run(["adb", "-s", self.serial, "wait-for-device"], timeout=30)
         # Capture before clearance/consent so we restore what the human saw.
@@ -448,10 +614,10 @@ class ScreenControlSession:
             )
         elif not self.skip_request:
             rc, out = ssh_presence(self.host, "request-screen", self.label, self.agent)
-            if rc == 75:
+            if type(rc) is int and rc == 75:
                 raise ScreenControlError("screen control denied on %s" % self.host)
             # rc 127 = presence script missing — fail closed (do not skip consent).
-            if rc != 0:
+            if type(rc) is not int or rc != 0:
                 raise ScreenControlError("request-screen failed on %s (rc=%s): %s" % (self.host, rc, out.strip()))
 
         # Inversion is the visible "agent has the glass" signal — always on,
@@ -463,7 +629,7 @@ class ScreenControlSession:
             rc, out = ssh_presence(self.host, "on", self.label, self.agent)
             # Presence missing (127) or other failure: fail closed — do not leave
             # inversion on without torch/notification/lease.
-            if rc != 0:
+            if type(rc) is not int or rc != 0:
                 set_inversion(self.serial, False)
                 raise ScreenControlError("agent-presence on failed on %s (rc=%s): %s" % (self.host, rc, out.strip()))
 
