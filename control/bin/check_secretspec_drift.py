@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import re
 import subprocess
 import sys
@@ -90,6 +91,17 @@ CALLOUT_HISTORICAL = re.compile(r"^>\s*(?:\[!\w+\]\s*)?\**historical\b", re.IGNO
 HEADING = re.compile(r"^#{1,6}\s")
 
 
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip ANSI escape sequences and replace ASCII control characters with spaces."""
+    cleaned = _ANSI_RE.sub("", text)
+    cleaned = _CTRL_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
 @dataclass(frozen=True)
 class Finding:
     path: str
@@ -98,12 +110,21 @@ class Finding:
     text: str
 
     def __str__(self) -> str:
-        return f"{self.path}:{self.line}: {self.rule}: {self.text.strip()[:160]}"
+        path = _sanitize_text(self.path)
+        rule = _sanitize_text(self.rule)
+        text = _sanitize_text(self.text)[:160]
+        return f"{path}:{self.line}: {rule}: {text}"
 
 
 def tracked_files(root: Path) -> list[str]:
     out = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True, check=True, timeout=60
+        ["git", "-C", str(root), "ls-files", "-z"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        timeout=60,
     ).stdout
     return [p for p in out.split("\0") if p]
 
@@ -133,7 +154,7 @@ def code_lines(path: Path) -> list[tuple[int, str]]:
     String literals that are *not* docstrings stay: an error message or an
     ``os.environ["SECRETSPEC_FILE"]`` is exactly what this gate is for.
     """
-    text = path.read_text(errors="replace")
+    text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     if path.suffix == ".py":
         blank: set[tuple[int, int, int, int]] = set()
@@ -146,13 +167,14 @@ def code_lines(path: Path) -> list[tuple[int, str]]:
                     blank.add((tok.start[0], tok.start[1], tok.end[0], tok.end[1]))
                 if tok.type not in (tokenize.NL, tokenize.COMMENT):
                     prev = tok.type
-        except (tokenize.TokenError, IndentationError, SyntaxError):
+        except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
             return list(enumerate(lines, 1))
         for sl, sc, el, ec in blank:
             for ln in range(sl, el + 1):
-                s = sc if ln == sl else 0
-                e = ec if ln == el else len(lines[ln - 1])
-                lines[ln - 1] = lines[ln - 1][:s] + " " * (e - s) + lines[ln - 1][e:]
+                if 1 <= ln <= len(lines):
+                    s = sc if ln == sl else 0
+                    e = ec if ln == el else len(lines[ln - 1])
+                    lines[ln - 1] = lines[ln - 1][:s] + " " * (e - s) + lines[ln - 1][e:]
         return list(enumerate(lines, 1))
     if path.suffix in (".sh", ".just", ".yml", ".yaml", ".toml") or path.name == "justfile":
         return [(n, re.sub(r"(^|\s)#.*$", "", line)) for n, line in enumerate(lines, 1)]
@@ -166,14 +188,39 @@ def _excused(lines: list[str], idx: int, heading: str) -> bool:
 
 def scan(root: Path, files: list[str]) -> list[Finding]:
     findings: list[Finding] = []
+    root_resolved = root.resolve(strict=False)
     for rel in files:
-        path = root / rel
+        norm = os.path.normpath(rel) if rel and "\0" not in rel else ""
+        if not rel or "\0" in rel or Path(rel).is_absolute() or norm == ".." or norm.startswith(f"..{os.sep}"):
+            findings.append(Finding(rel, 0, "invalid-path", "path escapes repository root"))
+            continue
+        candidate = root_resolved / rel
+        try:
+            parent_resolved = candidate.parent.resolve(strict=False)
+            in_repo = parent_resolved.is_relative_to(root_resolved)
+        except (OSError, ValueError):
+            in_repo = False
+        if not in_repo:
+            findings.append(Finding(rel, 0, "invalid-path", "path escapes repository root"))
+            continue
         if is_store(rel):
             findings.append(Finding(rel, 0, "store", "tracked SecretSpec manifest or .env store"))
-        if rel == SELF or path.is_symlink() or not path.is_file():
+        if rel == SELF:
+            continue
+        try:
+            skip = candidate.is_symlink() or not candidate.is_file()
+        except (OSError, ValueError) as exc:
+            findings.append(Finding(rel, 0, "unreadable", f"could not read file ({type(exc).__name__})"))
+            continue
+        if skip:
             continue
         if is_code(rel):
-            for n, line in code_lines(path):
+            try:
+                scanned_lines = code_lines(candidate)
+            except OSError as exc:
+                findings.append(Finding(rel, 0, "unreadable", f"could not read file ({type(exc).__name__})"))
+                continue
+            for n, line in scanned_lines:
                 if rel != SEAM and SELECTOR.search(line):
                     findings.append(Finding(rel, n, "selector", line))
                 plain = PLAIN_CLI_PY.search(line) if rel.endswith(".py") else PLAIN_CLI_TEXT.search(line)
@@ -182,7 +229,11 @@ def scan(root: Path, files: list[str]) -> list[Finding]:
                 if RETIRED.search(line):
                     findings.append(Finding(rel, n, "retired", line))
         elif is_doc(rel):
-            lines = path.read_text(errors="replace").splitlines()
+            try:
+                lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                findings.append(Finding(rel, 0, "unreadable", f"could not read file ({type(exc).__name__})"))
+                continue
             heading = ""
             fenced = False
             historical_section = False
@@ -209,21 +260,24 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     root = args.root or Path(__file__).resolve().parents[2]
     try:
-        files = tracked_files(root)
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"check_secretspec_drift: not a git checkout: {exc}", file=sys.stderr)
-        return 2
-    findings = scan(root, files)
-    for f in findings:
-        print(f)
-    if findings:
-        print(
-            f"check_secretspec_drift: {len(findings)} finding(s). The vault behind sudo-secretspec is the "
-            "only secret store; see docs/operations/secretspec-boundary-lifecycle.md.",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
+        try:
+            files = tracked_files(root)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"check_secretspec_drift: not a git checkout: {_sanitize_text(str(exc))}", file=sys.stderr)
+            return 2
+        findings = scan(root, files)
+        for f in findings:
+            print(f)
+        if findings:
+            print(
+                f"check_secretspec_drift: {len(findings)} finding(s). The vault behind sudo-secretspec is the "
+                "only secret store; see docs/operations/secretspec-boundary-lifecycle.md.",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
