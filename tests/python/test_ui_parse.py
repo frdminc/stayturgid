@@ -394,3 +394,134 @@ def test_adversarial_50k_inputs_stay_linear_time():
             elapsed = time.perf_counter() - t0
             assert result is None, f"{fn_name}({name}) returned {result!r}"
             assert elapsed < 0.1, f"{fn_name}({name}) took {elapsed:.4f}s (>= 0.1s)"
+
+
+def test_scan_xml_nodes_mixed_quote_large_tag_linear_time():
+    node = '<node text="Ok" bounds="[10,20][30,40]" />'
+    # Correctness with mixed quotes, '<', and '>' inside attribute values.
+    mixed_ok = '<other a=">" b="\'" c="<" /><node text="Ok" bounds="[10,20][30,40]" />'
+    assert up.parse_text_center(mixed_ok, "Ok") == (20, 30)
+    # '<' outside quotes after mixed quotes must still fail closed.
+    assert up.parse_text_center('<other a="x" b="\'" c="y" < >' + node, "Ok") is None
+    assert up.parse_text_center('<other a="x" b="\'" <!DOCTYPE x> >' + node, "Ok") is None
+
+    payloads = [
+        ("mixed_quotes_40k", "<other " + 'a="x" ' * 40_000 + 'b="\'" ' + 'a="x" ' * 40_000 + ">"),
+        (
+            "padded_lt_20k",
+            "<other " + 'a="x" ' * 20_000 + 'b="\'" ' + 'a="x" ' * 20_000 + 'c="' + "x" * 370_000 + '<">',
+        ),
+        ("repeated_lt_in_quotes_20k", "<other " + 'a="<" ' * 20_000 + 'b="\'" ' + 'a="x" ' * 20_000 + ">"),
+        ("repeated_gt_in_quotes_20k", "<other " + 'a=">" ' * 20_000 + 'b="\'" ' + 'a="x" ' * 20_000 + ">"),
+    ]
+    for name, prefix in payloads:
+        t0 = time.perf_counter()
+        result = up.parse_text_center(prefix + node, "Ok")
+        elapsed = time.perf_counter() - t0
+        assert result == (20, 30), f"{name} returned {result!r}"
+        assert elapsed < 0.1, f"{name} took {elapsed:.4f}s (>= 0.1s)"
+
+
+def test_sanitize_diagnostic_ansi_ecma48_probes():
+    cases = [
+        ("\x1b/def", "/def"),
+        ("\x1b7ok", "ok"),
+        ("\x1b8ok", "ok"),
+        ("\x1bcok", "ok"),
+        ("\x1b!bok", "ok"),
+        ("\x1b(Bok", "ok"),
+        ("\x1b[123", ""),
+        ("\x9b123", ""),
+        ("\x1b[31\x1b]0;title\x07 ok", "ok"),
+        ("\x9b31\x9d0;title\x9c ok", "ok"),
+        ("\x1b[31\x1b[0mok", "ok"),
+        ("\x1b]0;a\nb\x07ok", "ok"),
+        ("\x1b]0;a\nb\x1b\\ok", "ok"),
+        ("\x1b]0;a\nb\x9cok", "ok"),
+        ("\x9d0;a\nb\x07ok", "ok"),
+        ("\x9d0;a\nb\x9cok", "ok"),
+        ("\x9d0;a\nb\x1b\\ok", "ok"),
+        ("\x1bPa\nb\x1b\\ok", "ok"),
+        ("\x1bXa\nb\x1b\\ok", "ok"),
+        ("\x1b^a\nb\x1b\\ok", "ok"),
+        ("\x1b_a\nb\x1b\\ok", "ok"),
+        ("\x90a\nb\x9cok", "ok"),
+        ("\x98a\nb\x9cok", "ok"),
+        ("\x9ea\nb\x9cok", "ok"),
+        ("\x9fa\nb\x9cok", "ok"),
+        ("\x1bPa\nb\x07c\x1b\\ok", "ok"),
+        ("\x1b]0;a\x07mid\x1b]1;b\x1b\\end", "midend"),
+        ("a\x00\x07\x08\x7f\x85b", "ab"),
+    ]
+    for raw, expected in cases:
+        assert up._sanitize_diagnostic(raw) == expected, f"raw={raw!r}"
+
+    # Unterminated and repeated ANSI inputs must remain linear-time.
+    ansi_bombs = [
+        "\x1b " * 25_000,
+        "\x1b" + " " * 50_000,
+        "\x1bP" * 25_000,
+        "\x1b]0;x" * 15_000,
+        "\x1b]0;\x1b\\" * 15_000,
+        "\x1b[" + "0" * 50_000,
+    ]
+    for bomb in ansi_bombs:
+        t0 = time.perf_counter()
+        out = up._strip_ansi(bomb)
+        elapsed = time.perf_counter() - t0
+        assert "\x1b" not in out
+        assert elapsed < 0.1, f"ANSI strip took {elapsed:.4f}s (>= 0.1s)"
+
+
+def test_sanitize_diagnostic_bare_qf_and_pem_redaction():
+    # Bare fragments and queries (no "://") must redact secret KVs.
+    secret_cases = [
+        ("#id_token=tok_frag_1", "tok_frag_1", "#id_token=<redacted>"),
+        ("#access_token=tok_acc_2", "tok_acc_2", "#access_token=<redacted>"),
+        ("cb ?access_token=tok_q_3&x=1", "tok_q_3", "cb ?access_token=<redacted>&x=1"),
+        ("?page=2&access%5Ftoken=tok_enc_4&sort=asc", "tok_enc_4", "?page=2&access%5Ftoken=<redacted>&sort=asc"),
+        ("?access%255Ftoken=tok_denc_5", "tok_denc_5", "?access%255Ftoken=<redacted>"),
+        ("#state=ok&id_token=tok_mix_6", "tok_mix_6", "#state=ok&id_token=<redacted>"),
+        ("(#id_token=tok_paren_7)", "tok_paren_7", "(#id_token=<redacted>)"),
+        ("?next=https%3A%2F%2Fapp.example%2Fcb", "app.example", "?next=<redacted>"),
+    ]
+    for raw, leaked, expected in secret_cases:
+        out = up._sanitize_diagnostic(raw)
+        assert leaked not in out, f"leaked {leaked!r} in {out!r}"
+        assert out == expected
+
+    # Benign bare fragments, query params, and user-handle paths are preserved.
+    assert up._sanitize_diagnostic("#section-2") == "#section-2"
+    assert up._sanitize_diagnostic("?page=2&sort=asc") == "?page=2&sort=asc"
+    assert up._sanitize_diagnostic("@alice/repo") == "@alice/repo"
+
+    # PEM blocks and header-only fragments (built dynamically without PEM literals).
+    begin_tok = "-----" + "BEGIN "
+    end_tok = "-----" + "END "
+    dash = "-----"
+    full_pem = f"before {begin_tok}PRIVATE KEY{dash}\ndemo_key_material_xyz\n{end_tok}PRIVATE KEY{dash} after"
+    assert up._sanitize_diagnostic(full_pem) == "before <redacted> after"
+
+    lower_pem = f"before {begin_tok.lower()}rsa private key{dash}\ndemo_key_material_xyz\n{end_tok.lower()}rsa private key{dash} after"
+    assert up._sanitize_diagnostic(lower_pem) == "before <redacted> after"
+
+    hdr_only = f"before {begin_tok}PRIVATE KEY{dash}\ndemo_key_material_xyz"
+    assert up._sanitize_diagnostic(hdr_only) == "before <redacted>"
+
+    partial_hdr = f"before {begin_tok}RSA PRIVATE KEY"
+    assert up._sanitize_diagnostic(partial_hdr) == "before <redacted>"
+
+    ansi_split_pem = f"before -----BEG\x1b[0mIN PRIVATE KEY{dash}\ndemo_key_material_xyz"
+    assert up._sanitize_diagnostic(ansi_split_pem) == "before <redacted>"
+
+    pem_bombs = [
+        begin_tok * 5_950,
+        f"{begin_tok}{'A' * 50_000}{dash}",
+        f"{begin_tok}A{dash} {end_tok}B{dash} " * 1_000,
+    ]
+    for bomb in pem_bombs:
+        t0 = time.perf_counter()
+        out = up._redact_pem(bomb)
+        elapsed = time.perf_counter() - t0
+        assert "BEGIN " not in out
+        assert elapsed < 0.1, f"PEM redact took {elapsed:.4f}s (>= 0.1s)"

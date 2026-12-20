@@ -53,18 +53,72 @@ _ATTR_RE = re.compile(
     re.ASCII,
 )
 
-# Diagnostic sanitizer regexes (never applied to UI matching inputs).
-_ANSI_ESC_RE = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\Z)"
-    r"|\x1b[@-Z\\-_]"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
-    r"|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\|\Z)"
-)
+# Diagnostic sanitizer patterns and tables (never applied to UI matching inputs).
+_ANSI_INTRO_RE = re.compile(r"[\x1b\x90\x98\x9b\x9d\x9e\x9f]")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{1,31}://[^\s<>\"')\]}]+", re.ASCII)
+_BARE_QF_RE = re.compile(r"[?#][^\s<>\"')\]},]+")
+_QF_SPLIT_RE = re.compile(r"([&;#?])")
+_PCT_HEX_RE = re.compile(r"%([0-9A-Fa-f]{2})", re.ASCII)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN ", re.IGNORECASE | re.ASCII)
+_PEM_LABEL_RE = re.compile(r"\A[A-Za-z0-9 _./-]{1,117}\Z", re.ASCII)
+_PEM_END_RE = re.compile(r"-----END ([A-Za-z0-9 _./-]{1,117})-----", re.IGNORECASE | re.ASCII)
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(authorization)[ \t]*:[ \t]*[^\r\n;,]+", re.ASCII)
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+", re.ASCII)
+
+_SECRET_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "auth_code",
+        "auth_token",
+        "authorization",
+        "authorization_code",
+        "bearer",
+        "client_secret",
+        "cookie",
+        "credential",
+        "credentials",
+        "csrf_token",
+        "id_token",
+        "jwt",
+        "oauth_token",
+        "oauth_token_secret",
+        "pass",
+        "passwd",
+        "password",
+        "private_key",
+        "pwd",
+        "refresh_token",
+        "secret",
+        "session",
+        "session_id",
+        "session_token",
+        "sessionid",
+        "set_cookie",
+        "sig",
+        "signature",
+        "token",
+        "x_amz_credential",
+        "x_amz_security_token",
+        "x_amz_signature",
+        "x_api_key",
+        "x_goog_credential",
+        "x_goog_signature",
+    }
+)
+_SECRET_QUERY_SUFFIXES = (
+    "_api_key",
+    "_apikey",
+    "_passwd",
+    "_password",
+    "_private_key",
+    "_secret",
+    "_signature",
+    "_token",
+)
 
 _CONTROL_AND_BIDI_TABLE: dict[int, str | None] = {
     **{cp: None for cp in range(0x00, 0x20) if cp not in (0x09, 0x0A, 0x0D)},
@@ -80,12 +134,210 @@ _CONTROL_AND_BIDI_TABLE: dict[int, str | None] = {
 }
 
 
+def _strip_ansi(text: str) -> str:
+    """Single-pass O(N) ECMA-48 escape sequence stripper.
+
+    Handles 7-bit ESC CSI/OSC/DCS/SOS/PM/APC, 2-char Fp/Fe/Fs sequences,
+    nF sequences with first byte in 0x20..0x2E (preserving ESC / as '/'),
+    unterminated and aborted CSI, multiline control strings, and 8-bit C1
+    introducers (0x90, 0x98, 0x9B, 0x9D, 0x9E, 0x9F).
+    """
+    n = len(text)
+    search = _ANSI_INTRO_RE.search
+    find = text.find
+    match = search(text, 0)
+    if match is None:
+        return text
+
+    out: list[str] = []
+    i = 0
+    next_st7: int | None = None
+    next_st8: int | None = None
+    next_bel: int | None = None
+
+    while match is not None:
+        pos = match.start()
+        if pos > i:
+            out.append(text[i:pos])
+        ch = text[pos]
+        is_str = False
+        is_osc = False
+        str_start = pos
+
+        if ch == "\x1b":
+            if pos + 1 >= n:
+                i = n
+                break
+            nxt = ord(text[pos + 1])
+            if nxt == 0x5B:  # '[': 7-bit CSI
+                j = pos + 2
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif nxt in (0x50, 0x58, 0x5D, 0x5E, 0x5F):  # P, X, ], ^, _
+                is_str = True
+                is_osc = nxt == 0x5D
+                str_start = pos + 2
+            elif 0x20 <= nxt <= 0x2E:  # nF (excludes 0x2F '/' so ESC /def -> '/def')
+                j = pos + 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif 0x30 <= nxt <= 0x7E:  # 2-char Fp / Fe / Fs (incl. ESC 7, ESC c)
+                i = pos + 2
+            else:
+                i = pos + 1
+        elif ch == "\x9b":  # C1 CSI
+            j = pos + 1
+            while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                j += 1
+            while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                j += 1
+            if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                j += 1
+            i = j
+        else:  # C1 DCS (0x90), SOS (0x98), OSC (0x9D), PM (0x9E), APC (0x9F)
+            is_str = True
+            is_osc = ch == "\x9d"
+            str_start = pos + 1
+
+        if is_str:
+            if next_st7 is None or (next_st7 != -1 and next_st7 < str_start):
+                next_st7 = find("\x1b\\", str_start)
+            if next_st8 is None or (next_st8 != -1 and next_st8 < str_start):
+                next_st8 = find("\x9c", str_start)
+            if is_osc and (next_bel is None or (next_bel != -1 and next_bel < str_start)):
+                next_bel = find("\x07", str_start)
+
+            end_at = -1
+            step = 0
+            if next_st7 != -1:
+                end_at = next_st7
+                step = 2
+            if next_st8 != -1 and (end_at == -1 or next_st8 < end_at):
+                end_at = next_st8
+                step = 1
+            if is_osc and next_bel is not None and next_bel != -1 and (end_at == -1 or next_bel < end_at):
+                end_at = next_bel
+                step = 1
+            i = n if end_at == -1 else end_at + step
+
+        if i >= n:
+            break
+        match = search(text, i)
+    else:
+        if i < n:
+            out.append(text[i:])
+
+    return "".join(out)
+
+
+def _unquote_bounded(value: str, rounds: int = 3) -> str:
+    cur = value
+    for _ in range(rounds):
+        if "%" not in cur:
+            break
+        nxt = _PCT_HEX_RE.sub(lambda m: chr(int(m.group(1), 16)), cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _is_secret_kv(raw_key: str, raw_val: str) -> bool:
+    if not raw_val:
+        return False
+    key = _unquote_bounded(raw_key).lower().replace("-", "_")
+    if key in _SECRET_QUERY_KEYS or key.endswith(_SECRET_QUERY_SUFFIXES):
+        return True
+    if "://" in raw_val:
+        return True
+    if "%" in raw_val and len(raw_val) <= 1024 and "://" in _unquote_bounded(raw_val):
+        return True
+    return False
+
+
+def _scrub_bare_qf_match(match: re.Match[str]) -> str:
+    parts = _QF_SPLIT_RE.split(match.group(0))
+    for idx in range(2, len(parts), 2):
+        item = parts[idx]
+        eq = item.find("=")
+        if eq <= 0:
+            continue
+        raw_key = item[:eq]
+        raw_val = item[eq + 1 :]
+        if _is_secret_kv(raw_key, raw_val):
+            parts[idx] = raw_key + "=<redacted>"
+    return "".join(parts)
+
+
+def _scrub_bare_query_and_fragment(text: str) -> str:
+    if "?" not in text and "#" not in text:
+        return text
+    return _BARE_QF_RE.sub(_scrub_bare_qf_match, text)
+
+
+def _redact_pem(text: str) -> str:
+    """Redact PEM blocks and header-only fragments in O(N) time."""
+    n = len(text)
+    search_begin = _PEM_BEGIN_RE.search
+    match = search_begin(text, 0)
+    if match is None:
+        return text
+
+    out: list[str] = []
+    pos = 0
+    while match is not None:
+        start = match.start()
+        if start > pos:
+            out.append(text[pos:start])
+        out.append("<redacted>")
+        label_start = match.end()
+        limit = min(n, start + 128)
+        dash_end = text.find("-----", label_start, limit)
+        if dash_end == -1:
+            pos = n
+            break
+        label = text[label_start:dash_end]
+        if _PEM_LABEL_RE.fullmatch(label) is None:
+            pos = n
+            break
+        label_lower = label.lower()
+        end_pos = -1
+        scan_from = dash_end + 5
+        while scan_from < n:
+            m_end = _PEM_END_RE.search(text, scan_from)
+            if m_end is None:
+                break
+            if m_end.group(1).lower() == label_lower:
+                end_pos = m_end.end()
+                break
+            scan_from = m_end.end()
+        if end_pos == -1:
+            pos = n
+            break
+        pos = end_pos
+        match = search_begin(text, pos)
+    else:
+        if pos < n:
+            out.append(text[pos:])
+
+    return "".join(out)
+
+
 def _sanitize_diagnostic(value: object, *, max_len: int = MAX_DIAGNOSTIC_CHARS) -> str:
     """Return a bounded, single-line safe string for diagnostics/errors.
 
-    Strips ANSI escapes, C0/C1/DEL control chars, BiDi/zero-width format
-    chars, and lone surrogates, and redacts URLs and Authorization/Bearer/Basic
-    tokens in O(N) time. Never used on UI matching inputs.
+    Strips ECMA-48 ANSI escapes, C0/C1/DEL control chars, BiDi/zero-width format
+    chars, and lone surrogates, and redacts PEM blocks/headers, URLs, bare
+    query/fragment secret parameters, and Authorization/Bearer/Basic tokens in
+    O(N) time. Never used on UI matching inputs.
     """
     if type(max_len) is not int or max_len < 0:
         max_len = MAX_DIAGNOSTIC_CHARS
@@ -113,13 +365,15 @@ def _sanitize_diagnostic(value: object, *, max_len: int = MAX_DIAGNOSTIC_CHARS) 
     cap = max(max_len * 4, 4096)
     if len(text) > cap:
         text = text[:cap]
-    if "\x1b" in text or "\x9b" in text or "\x9d" in text:
-        text = _ANSI_ESC_RE.sub("", text)
+    text = _strip_ansi(text)
     text = text.translate(_CONTROL_AND_BIDI_TABLE)
     if not text.isascii():
         text = _SURROGATE_RE.sub("", text)
+    text = _redact_pem(text)
     if "://" in text:
         text = _URL_RE.sub("<url>", text)
+    if "?" in text or "#" in text:
+        text = _scrub_bare_query_and_fragment(text)
     lower = text.lower()
     if "authorization" in lower:
         text = _AUTH_HEADER_RE.sub(r"\1: <redacted>", text)
@@ -328,15 +582,34 @@ def _scan_xml_nodes(xml: str) -> list[tuple[int, dict[str, str]]] | None:
                 if next_dq != -1 and (next_sq == -1 or next_dq < next_sq):
                     q_at = next_dq
                     q_ch = '"'
+                    other_q = "'"
+                    next_other = next_sq
                 else:
                     q_at = next_sq
                     q_ch = "'"
+                    other_q = '"'
+                    next_other = next_dq
                 if next_lt != -1 and (q_at == -1 or next_lt < q_at):
                     return None
                 if q_at == -1:
                     tag_end = gt
                     break
-                q_end = find(q_ch, q_at + 1)
+                # Between cursor and stop there is no '<' and no other_q, so parity of q_ch
+                # determines whether stop lies inside a q_ch-quoted attribute value.
+                stop = gt
+                if next_other != -1 and next_other < stop:
+                    stop = next_other
+                if next_lt != -1 and next_lt < stop:
+                    stop = next_lt
+                if (count(q_ch, cursor, stop) & 1) == 0:
+                    if stop == gt:
+                        tag_end = gt
+                        break
+                    if stop == next_lt:
+                        return None
+                    q_end = find(other_q, stop + 1)
+                else:
+                    q_end = find(q_ch, stop + 1)
                 if q_end == -1:
                     return None
                 cursor = q_end + 1
@@ -346,9 +619,16 @@ def _scan_xml_nodes(xml: str) -> list[tuple[int, dict[str, str]]] | None:
                         return None
                     if is_node and gt - name_end > MAX_NODE_CHARS:
                         return None
-                next_lt = find("<", cursor, gt)
-                next_dq = find('"', cursor, gt)
-                next_sq = find("'", cursor, gt)
+                    next_lt = find("<", cursor, gt)
+                    next_dq = find('"', cursor, gt)
+                    next_sq = find("'", cursor, gt)
+                else:
+                    if next_lt != -1 and next_lt < cursor:
+                        next_lt = find("<", cursor, gt)
+                    if next_dq != -1 and next_dq < cursor:
+                        next_dq = find('"', cursor, gt)
+                    if next_sq != -1 and next_sq < cursor:
+                        next_sq = find("'", cursor, gt)
             if tag_end == -1:
                 return None
             if is_node and tag_end - name_end > MAX_NODE_CHARS:
