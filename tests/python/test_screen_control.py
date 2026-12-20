@@ -412,7 +412,7 @@ def test_ssh_presence_coerces_non_int_rc_and_sanitizes_output(monkeypatch, bad_r
     )
     rc, out = sc.ssh_presence("oneui-device", "on", "lbl", "Auto")
     assert rc == 127
-    assert out == "errmore!"
+    assert out == "err more!"
 
 
 @pytest.mark.parametrize(
@@ -584,7 +584,60 @@ def test_session_rejects_invalid_serial_before_adb_connect(monkeypatch, tmp_path
         ["/system/bin/sh", "-c", "true; /system/bin/input swipe 1 2 3 4"],
         ["su", "-c", "input text hi"],
         ["su", "0", "sh", "-c", "input tap 1 1"],
+        ["su", "0", "-c", "input tap 1 1"],
+        ["su", "--command=input tap 1 1"],
+        ["su", "0", "--command=input tap 1 1"],
+        ["su", "0", "--command", "input tap 1 1"],
+        ["su", "-s", "/bin/sh", "0", "-c", "input tap 1 1"],
+        ["su", "-s", "/system/bin/input", "0"],
+        ["su", "-s/system/bin/input", "0"],
+        ["su", "--shell=/system/bin/input", "0"],
+        ["su", "-", "0", "-c", "input tap 1 1"],
+        ["su", "-cinput tap 1 1"],
+        ["su", "0", "-c"],
         ["env", "-u", "FOO", "input", "tap", "1", "1"],
+        ["env", "-S", "input tap 1 1"],
+        ["env", "--split-string=input tap 1 1"],
+        ["env", "--split-string", "input tap 1 1"],
+        ["env", "-iS", "input tap 1 1"],
+        ["env", "-Sinput tap 1 1"],
+        ["env", "-S", "sh -c", "input tap 1 1"],
+        ["env", "-S", "-u FOO input tap 1 1"],
+        ["env", "-S", "unterminated'quote"],
+        ["env", "-S"],
+        ["env", "-S", "i\\_nput tap 1 1"],
+        ["env", "x=input", "$x", "tap", "1", "1"],
+        ["sh", "-c", "input<>/dev/null"],
+        ["sh", "-c", ">/dev/null input tap 1 1"],
+        ["sh", "-c", "input>/dev/null"],
+        ["sh", "-c", "2>&1 input tap 1 1"],
+        ["sh", "-c", "2>&- input tap 1 1"],
+        ["sh", "-c", "&>/dev/null input tap 1 1"],
+        ["sh", "-c", "&> /dev/null input tap 1 1"],
+        ["sh", "-c", "input&>/dev/null"],
+        ["sh", "-c", "2> /dev/null input tap 1 1"],
+        ["sh", "-c", "input 2>&1"],
+        ["sh", "-c", "$'input tap 1 1'"],
+        ["sh", "-c", "$'\\x69nput tap 1 1'"],
+        ["sh", "-c", "x=input; $x tap 1 1"],
+        ["sh", "-c", "${x} tap 1 1"],
+        ["sh", "-o", "errexit", "-c", "input tap 1 1"],
+        ["timeout", "5", "input", "tap", "1", "1"],
+        ["timeout", "-k", "2", "-s", "TERM", "5s", "input", "tap", "1", "1"],
+        ["timeout", "--signal=KILL", "5", "input", "tap", "1", "1"],
+        ["nice", "input", "tap", "1", "1"],
+        ["nice", "-n", "10", "input", "tap", "1", "1"],
+        ["nice", "-n10", "input", "tap", "1", "1"],
+        ["stdbuf", "-o0", "input", "tap", "1", "1"],
+        ["stdbuf", "-o", "0", "-e", "L", "input", "tap", "1", "1"],
+        ["sudo", "input", "tap", "1", "1"],
+        ["sudo", "-u", "root", "-E", "input", "tap", "1", "1"],
+        ["sudo", "-Eu", "root", "input", "tap", "1", "1"],
+        ["if", "true", "then", "input", "tap", "1", "1"],
+        ["if", "true", "then", "echo", "hi", "else", "input", "tap", "1", "1"],
+        ["if", "true", "then", "echo", "hi", "elif", "true", "then", "input", "tap", "1", "1"],
+        ["while", "true", "do", "input", "tap", "1", "1"],
+        ["until", "false", "do", "input", "tap", "1", "1"],
         ["cmd", "input", "tap", "1", "1"],
         ["sh", "-c", "'input' tap 1 1"],
         ["sh", "-c", "i''nput tap 1 1"],
@@ -606,11 +659,135 @@ def test_is_input_command_catches_bypasses(cmd):
         "",
         None,
         ["uiautomator", "dump", "/sdcard/input.xml"],
+        ["echo", "input", "tap", "1", "1"],
+        ["settings", "put", "secure", "x", "1"],
         ["settings", "get", "secure", "default_input_method"],
         ["pm", "list", "packages"],
         ["dumpsys", "window", "windows"],
         ["sh", "-c", "echo hi"],
+        ["sh", "-c", "echo $HOME"],
+        ["sh", "-c", "echo $'hello'"],
+        ["sh", "-c", "x=hello; echo $x"],
+        ["env", "-S", "echo hi"],
+        ["env", "-S", "-u FOO echo hi"],
+        ["su", "0", "-c", "echo hi"],
+        ["su", "--command=echo hi"],
+        ["timeout", "5", "echo", "hi"],
+        ["nice", "-n", "10", "echo", "hi"],
+        ["stdbuf", "-o0", "echo", "hi"],
+        ["sudo", "-u", "root", "echo", "hi"],
+        ["if", "true", "then", "echo", "hi", "fi"],
+        ["while", "true", "do", "echo", "hi", "done"],
+        ["cat", "</sdcard/input.xml"],
+        [">", "/sdcard/input.xml", "echo", "hi"],
+        ["sh", "-c", "echo hi &>/dev/null"],
     ],
 )
 def test_is_input_command_allows_non_input(cmd):
     assert sc.is_input_command(cmd) is False
+
+
+def test_unsafe_text_rejects_surrogates_and_scrubs_ansi_urls_and_whitespace(monkeypatch):
+    assert sc._has_unsafe_text_chars("a\ud800b") is True
+    assert sc._is_valid_token("a\ud800b") is False
+    assert sc._strip_unsafe_text_chars("a\ud800b") == "ab"
+    assert sc._strip_unsafe_text_chars("err\x1b[31m\nhttps://u:pw@ex.com/?tok=s#f") == "err https://ex.com/"
+    assert sc._strip_unsafe_text_chars("a\tb\r\nc") == "a b c"
+    assert sc._strip_unsafe_text_chars("https://u:p@ss@ex.com/p?t=1#f.") == "https://ex.com/p."
+    assert sc._strip_unsafe_text_chars("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/456@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert sc._strip_unsafe_text_chars("https://ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
+    assert sc._strip_unsafe_text_chars("https://ex.com:8080/@alice/r?t=1#f") == "https://ex.com:8080/@alice/r"
+    assert (
+        sc._strip_unsafe_text_chars("https://ex.com:8080/users/foo@bar.com/profile?t=1#f")
+        == "https://ex.com:8080/users/foo@bar.com/profile"
+    )
+
+    monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda _h: "oneui-device")
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: type(
+            "R",
+            (),
+            {"returncode": 1, "stdout": "err\x1b[31m ", "stderr": "https://u:pw@ex.com/?tok=s#f"},
+        )(),
+    )
+    assert sc.ssh_presence("oneui-device", "on", "lbl", "Auto") == (1, "err https://ex.com/")
+
+
+@pytest.mark.parametrize("bad_shell", [True, 1, "yes", None])
+def test_run_refuses_non_false_shell(monkeypatch, bad_shell):
+    monkeypatch.setattr(
+        sc.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("subprocess must not run")),
+    )
+    with pytest.raises(ValueError, match="shell"):
+        sc._run(["echo", "hi"], shell=bad_shell, timeout=10)
+
+
+def test_run_forces_shell_false(monkeypatch):
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        captured["kw"] = kw
+        return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.setattr(sc.subprocess, "run", fake_run)
+    assert sc._run(["echo", "hi"], timeout=10) is not None
+    assert captured["kw"]["shell"] is False
+    assert sc._run(["echo", "hi"], shell=False, timeout=10) is not None
+    assert captured["kw"]["shell"] is False
+
+
+@pytest.mark.parametrize("bad_val", [None, True, False, 123, b"hi"])
+def test_shell_quote_rejects_non_str(bad_val):
+    with pytest.raises(TypeError):
+        sc._shell_quote(bad_val)
+
+
+@pytest.mark.parametrize(
+    "bad_comp",
+    ["../..", "../com.example", "com.example/..", "com..example/.Act", "./.", "com.example/."],
+)
+def test_is_valid_android_component_rejects_traversal(bad_comp):
+    assert sc._is_valid_android_component(bad_comp) is False
+
+
+def test_is_valid_android_component_accepts_valid_component():
+    assert sc._is_valid_android_component("com.discord/.MainActivity") is True
+
+
+def test_enter_session_sanitizes_host_in_errors(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEVICE_SCREEN_CONTROL_DIR", str(tmp_path / "dsc"))
+    monkeypatch.setenv("DEVICE_SCREEN_CONTROL_PROJECT", "stayturgid")
+    monkeypatch.setattr(sc.dev, "device_row", lambda *a, **k: None)
+    monkeypatch.setattr(sc.dev, "resolve_adb", lambda *a, **k: "serial-1")
+    monkeypatch.setattr(sc, "_run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    monkeypatch.setattr(sc, "lock_portrait_orientation", lambda _s: None)
+    monkeypatch.setattr(sc.uc, "clear_ui_obstructions", lambda *a, **k: [])
+    monkeypatch.setattr(sc, "get_default_ime", lambda _s: "com.example/.Ime")
+
+    dirty_host = "bad\x1b[31m\u202ehost"
+    session = sc.ScreenControlSession(dirty_host)
+    with pytest.raises(sc.ScreenControlError) as ei:
+        session.__enter__()
+    msg = str(ei.value)
+    assert msg == "request-screen failed on badhost (rc=127): invalid ssh host"
+    assert "\x1b" not in msg
+    assert "\u202e" not in msg
+
+    monkeypatch.setattr(sc, "ssh_presence", lambda *a, **k: (75, ""))
+    session_denied = sc.ScreenControlSession(dirty_host)
+    with pytest.raises(sc.ScreenControlError) as ei_denied:
+        session_denied.__enter__()
+    assert str(ei_denied.value) == "screen control denied on badhost"
+
+    monkeypatch.setattr(sc, "set_inversion", lambda _s, _en: True)
+    monkeypatch.setattr(sc, "ssh_presence", lambda *a, **k: (127, "err\x1b[31m\u202e"))
+    session_on = sc.ScreenControlSession(dirty_host, skip_request=True)
+    with pytest.raises(sc.ScreenControlError) as ei_on:
+        session_on.__enter__()
+    assert str(ei_on.value) == "agent-presence on failed on badhost (rc=127): err"

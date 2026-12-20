@@ -40,6 +40,7 @@ over SKIP_PRESENCE for overnight GUI jobs.
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -68,11 +69,65 @@ PORTRAIT_USER_ROTATION = 0
 _ROTATION_KEYS = ("accelerometer_rotation", "user_rotation")
 
 _MAX_SUBPROCESS_TIMEOUT_SEC = 86400.0
-_UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s<>\"'()]+)")
+_URL_TRAILING_PUNCT = ".,;:!?"
+_URL_HOST_PORT_RE = re.compile(r"\A(?:\[[^\]]+\]|[^:/\s]+):\d+/")
+_URL_NON_RFC_USERINFO_RE = re.compile(r"\A[^/@\s]+:[^@\s]+@(?=\[[^\]]+\]|[^/@\s]+)")
 _PRESENCE_ACTION_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-_ANDROID_COMPONENT_RE = re.compile(r"\A[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+\Z")
+_ANDROID_COMPONENT_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+\Z")
 _ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 _SHELL_SPLIT_RE = re.compile(r"[;&|\n\r()`{}]+")
+_AMP_REDIR_RE = re.compile(r"\d*(?:>&|<&)(?:\d+|-)|&>>?\s*[^\s;&|\n\r()`{}]+")
+_REDIR_ONLY_RE = re.compile(r"\A\d*(?:<<-|<<|<>|>>|>&|<&|>\|?|<)\Z")
+_REDIR_FULL_RE = re.compile(r"\A\d*(?:<<-|<<|<>|>>|>&|<&|>\|?|<)\S+\Z")
+_REDIR_ATTACH_SPLIT_RE = re.compile(r"[<>]")
+_ENV_SPLIT_UNSAFE_ESCAPES = ("\\_", "\\s", "\\t", "\\n", "\\r", "\\v", "\\f", "\\$", "\\#", "\\c")
+_ENV_VALUE_OPTS = frozenset({"-u", "-C", "--unset", "--chdir"})
+_ENV_VALUE_SHORT_CHARS = frozenset({"u", "C"})
+_SU_VALUE_OPTS = frozenset({"-s", "-g", "-G", "-u", "--shell", "--group", "--supp-group", "--user"})
+_SU_VALUE_SHORT_CHARS = frozenset({"s", "g", "G", "u"})
+_TIMEOUT_VALUE_OPTS = frozenset({"-k", "-s", "--kill-after", "--signal"})
+_TIMEOUT_VALUE_SHORT_CHARS = frozenset({"k", "s"})
+_NICE_VALUE_OPTS = frozenset({"-n", "--adjustment"})
+_NICE_VALUE_SHORT_CHARS = frozenset({"n"})
+_STDBUF_VALUE_OPTS = frozenset({"-i", "-o", "-e", "--input", "--output", "--error"})
+_STDBUF_VALUE_SHORT_CHARS = frozenset({"i", "o", "e"})
+_SUDO_VALUE_OPTS = frozenset(
+    {
+        "-u",
+        "-g",
+        "-C",
+        "-D",
+        "-h",
+        "-p",
+        "-r",
+        "-t",
+        "-T",
+        "-U",
+        "-R",
+        "-a",
+        "-c",
+        "--user",
+        "--group",
+        "--close-from",
+        "--chdir",
+        "--host",
+        "--prompt",
+        "--role",
+        "--type",
+        "--command-timeout",
+        "--other-user",
+        "--chroot",
+        "--auth-type",
+        "--login-class",
+    }
+)
+_SUDO_VALUE_SHORT_CHARS = frozenset({"u", "g", "C", "D", "h", "p", "r", "t", "T", "U", "R", "a", "c"})
+_POSIX_SHELLS = frozenset({"sh", "ash", "bash", "dash", "zsh"})
+_COMPOUND_START_KEYWORDS = frozenset({"if", "while", "until", "elif"})
+_COMPOUND_CLAUSE_KEYWORDS = frozenset({"then", "do", "elif", "else", "fi", "done"})
 _SHELL_WRAPPERS = frozenset(
     {
         "sh",
@@ -81,6 +136,7 @@ _SHELL_WRAPPERS = frozenset(
         "dash",
         "zsh",
         "su",
+        "sudo",
         "exec",
         "eval",
         "env",
@@ -92,6 +148,13 @@ _SHELL_WRAPPERS = frozenset(
         "xargs",
         "setsid",
         "time",
+        "timeout",
+        "nice",
+        "stdbuf",
+        "if",
+        "while",
+        "until",
+        "elif",
         "then",
         "do",
         "else",
@@ -126,8 +189,37 @@ def _has_unsafe_text_chars(text: str) -> bool:
     return any(unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES for ch in text)
 
 
+def _scrub_url_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    raw = match.group(2)
+    trimmed = raw.rstrip(_URL_TRAILING_PUNCT)
+    suffix = raw[len(trimmed) :]
+    body = re.split(r"[?#]", trimmed, maxsplit=1)[0]
+    first_slash = body.find("/")
+    authority = body if first_slash < 0 else body[:first_slash]
+    path = "" if first_slash < 0 else body[first_slash:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    elif ":" in authority and "@" in path:
+        is_host_port = bool(_URL_HOST_PORT_RE.match(body))
+        after_colon = body.split(":", 1)[1]
+        before_at = after_colon.split("@", 1)[0]
+        has_extra_slash = "/" in before_at.split("/", 1)[1] if "/" in before_at else False
+        if not (is_host_port and (path.startswith("/@") or has_extra_slash)):
+            m = _URL_NON_RFC_USERINFO_RE.match(body)
+            if m:
+                rest = body[m.end() :]
+                rest_slash = rest.find("/")
+                authority = rest if rest_slash < 0 else rest[:rest_slash]
+                path = "" if rest_slash < 0 else rest[rest_slash:]
+    return scheme + authority + path + suffix
+
+
 def _strip_unsafe_text_chars(text: str) -> str:
-    return "".join(ch for ch in text if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES)
+    cleaned = _ANSI_CSI_RE.sub("", text)
+    cleaned = _URL_RE.sub(_scrub_url_match, cleaned)
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES).strip()
 
 
 def _is_valid_token(value: object) -> bool:
@@ -140,7 +232,10 @@ def _is_valid_token(value: object) -> bool:
 
 
 def _is_valid_android_component(component: object) -> bool:
-    return isinstance(component, str) and bool(_ANDROID_COMPONENT_RE.match(component))
+    if not isinstance(component, str) or not _ANDROID_COMPONENT_RE.match(component):
+        return False
+    pkg, cls = component.split("/", 1)
+    return pkg != "." and cls != "."
 
 
 def _is_valid_timeout(timeout: object) -> bool:
@@ -157,37 +252,287 @@ def _normalize_shell_token(token: str) -> str:
     return token.replace("'", "").replace('"', "").replace("\\", "")
 
 
-def _segment_invokes_input(segment: str) -> bool:
-    tokens = segment.split()
+def _command_base(token: str) -> str:
+    cmd_part = _REDIR_ATTACH_SPLIT_RE.split(token, maxsplit=1)[0]
+    return os.path.basename(cmd_part) if "/" in cmd_part else cmd_part
+
+
+def _short_opt_consumes_next(tok: str, value_chars: frozenset[str]) -> bool:
+    if not tok.startswith("-") or tok.startswith("--") or tok == "-":
+        return False
+    flags = tok[1:]
+    for i, ch in enumerate(flags):
+        if ch in value_chars:
+            return i == len(flags) - 1
+    return False
+
+
+def _extract_env_split_value(raw_opt: str, nxt: str) -> tuple[bool, str | None]:
+    if nxt == "--split-string":
+        return True, None
+    if nxt.startswith("--split-string="):
+        return True, raw_opt.split("=", 1)[1] if "=" in raw_opt else ""
+    if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-":
+        flags = nxt[1:]
+        for i, ch in enumerate(flags):
+            if ch in _ENV_VALUE_SHORT_CHARS:
+                return False, None
+            if ch == "S":
+                if i < len(flags) - 1:
+                    raw_idx = raw_opt.find("S")
+                    return True, raw_opt[raw_idx + 1 :] if raw_idx >= 0 else flags[i + 1 :]
+                return True, None
+    return False, None
+
+
+def _env_split_invokes_input(raw_joined: str, depth: int) -> bool:
+    if not raw_joined:
+        return True
+    if any(esc in raw_joined for esc in _ENV_SPLIT_UNSAFE_ESCAPES):
+        return True
+    try:
+        split_tokens = shlex.split(raw_joined)
+    except ValueError:
+        return True
+    if not split_tokens:
+        return False
+    rejoined = _AMP_REDIR_RE.sub(" ", " ".join(split_tokens))
+    if any(_segment_invokes_input(seg, depth + 1) for seg in _SHELL_SPLIT_RE.split(rejoined)):
+        return True
+    return _tokens_invoke_input(["env"] + rejoined.split(), depth + 1)
+
+
+def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
+    if depth > 8:
+        return True
     idx = 0
     while idx < len(tokens):
-        tok = _normalize_shell_token(tokens[idx])
+        raw_tok = tokens[idx]
+        tok = _normalize_shell_token(raw_tok)
+        if not tok:
+            idx += 1
+            continue
+        if _REDIR_ONLY_RE.match(tok):
+            idx += 2
+            continue
+        if _REDIR_FULL_RE.match(tok):
+            idx += 1
+            continue
         if _ENV_ASSIGN_RE.match(tok):
             idx += 1
             continue
-        base = os.path.basename(tok) if "/" in tok else tok
+        cmd_part = _REDIR_ATTACH_SPLIT_RE.split(tok, maxsplit=1)[0]
+        if "$" in cmd_part or "$'" in raw_tok:
+            return True
+        base = os.path.basename(cmd_part) if "/" in cmd_part else cmd_part
         if base == "input":
             return True
-        if base in _SHELL_WRAPPERS:
+        if base in _COMPOUND_START_KEYWORDS:
+            idx += 1
+            clause: list[str] = []
+            while idx < len(tokens):
+                kw_tok = _normalize_shell_token(tokens[idx])
+                if kw_tok in _COMPOUND_CLAUSE_KEYWORDS:
+                    if _tokens_invoke_input(clause, depth + 1):
+                        return True
+                    clause = []
+                    idx += 1
+                    continue
+                clause.append(tokens[idx])
+                idx += 1
+            return _tokens_invoke_input(clause, depth + 1)
+        if base == "env":
             idx += 1
             while idx < len(tokens):
-                nxt = _normalize_shell_token(tokens[idx])
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                is_split, inline_val = _extract_env_split_value(raw_opt, nxt)
+                if is_split:
+                    if inline_val is None:
+                        rem = tokens[idx + 1 :]
+                    else:
+                        rem = [inline_val] + tokens[idx + 1 :]
+                    return _env_split_invokes_input(" ".join(rem), depth)
+                if nxt in _ENV_VALUE_OPTS or _short_opt_consumes_next(nxt, _ENV_VALUE_SHORT_CHARS):
+                    idx += 2
+                    continue
+                if nxt.startswith(("--unset=", "--chdir=")):
+                    idx += 1
+                    continue
                 if nxt.startswith("-") and nxt != "-":
                     idx += 1
-                    if nxt in ("-u", "-C", "-S", "-s", "-g") and base in ("env", "su") and idx < len(tokens):
-                        idx += 1
                     continue
                 if _ENV_ASSIGN_RE.match(nxt):
                     idx += 1
                     continue
                 break
-            if base == "su" and idx < len(tokens):
-                nxt = _normalize_shell_token(tokens[idx])
-                if nxt != "input" and nxt not in _SHELL_WRAPPERS:
+            continue
+        if base == "su":
+            idx += 1
+            saw_user = False
+            while idx < len(tokens):
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
                     idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt in ("-c", "--command", "--session-command"):
+                    if idx + 1 >= len(tokens):
+                        return True
+                    return _tokens_invoke_input(tokens[idx + 1 :], depth + 1)
+                if nxt.startswith(("--command=", "--session-command=")):
+                    val = raw_opt.split("=", 1)[1] if "=" in raw_opt else ""
+                    return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
+                if nxt.startswith("-c") and len(nxt) > 2:
+                    raw_idx = raw_opt.find("c")
+                    val = raw_opt[raw_idx + 1 :] if raw_idx >= 0 else nxt[2:]
+                    return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
+                if nxt in ("-s", "--shell"):
+                    if idx + 1 < len(tokens) and _command_base(_normalize_shell_token(tokens[idx + 1])) == "input":
+                        return True
+                    idx += 2
+                    continue
+                if nxt.startswith("--shell="):
+                    shell_val = _normalize_shell_token(raw_opt.split("=", 1)[1] if "=" in raw_opt else "")
+                    if _command_base(shell_val) == "input":
+                        return True
+                    idx += 1
+                    continue
+                if nxt.startswith("-s") and len(nxt) > 2:
+                    if _command_base(nxt[2:]) == "input":
+                        return True
+                    idx += 1
+                    continue
+                if nxt in _SU_VALUE_OPTS or _short_opt_consumes_next(nxt, _SU_VALUE_SHORT_CHARS):
+                    if nxt[-1] == "s" and not nxt.startswith("--") and idx + 1 < len(tokens):
+                        if _command_base(_normalize_shell_token(tokens[idx + 1])) == "input":
+                            return True
+                    idx += 2
+                    continue
+                if nxt.startswith(("--group=", "--supp-group=", "--user=")):
+                    idx += 1
+                    continue
+                if nxt.startswith("-"):
+                    idx += 1
+                    continue
+                if not saw_user:
+                    cmd_base = _command_base(nxt)
+                    if cmd_base == "input" or cmd_base in _SHELL_WRAPPERS or "$" in nxt or "$'" in raw_opt:
+                        break
+                    saw_user = True
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "timeout":
+            idx += 1
+            saw_duration = False
+            while idx < len(tokens):
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt in _TIMEOUT_VALUE_OPTS or _short_opt_consumes_next(nxt, _TIMEOUT_VALUE_SHORT_CHARS):
+                    idx += 2
+                    continue
+                if nxt.startswith(("--kill-after=", "--signal=")):
+                    idx += 1
+                    continue
+                if nxt.startswith("-") and nxt != "-":
+                    idx += 1
+                    continue
+                if not saw_duration:
+                    cmd_base = _command_base(nxt)
+                    if cmd_base == "input" or cmd_base in _SHELL_WRAPPERS or "$" in nxt or "$'" in raw_opt:
+                        break
+                    saw_duration = True
+                    idx += 1
+                    continue
+                break
+            continue
+        if base in ("nice", "stdbuf", "sudo"):
+            if base == "nice":
+                value_opts, value_chars = _NICE_VALUE_OPTS, _NICE_VALUE_SHORT_CHARS
+            elif base == "stdbuf":
+                value_opts, value_chars = _STDBUF_VALUE_OPTS, _STDBUF_VALUE_SHORT_CHARS
+            else:
+                value_opts, value_chars = _SUDO_VALUE_OPTS, _SUDO_VALUE_SHORT_CHARS
+            idx += 1
+            while idx < len(tokens):
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt in value_opts or _short_opt_consumes_next(nxt, value_chars):
+                    idx += 2
+                    continue
+                if nxt.startswith("-") and nxt != "-":
+                    idx += 1
+                    continue
+                if base == "sudo" and _ENV_ASSIGN_RE.match(nxt):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base in _SHELL_WRAPPERS:
+            idx += 1
+            while idx < len(tokens):
+                nxt = _normalize_shell_token(tokens[idx])
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if base in _POSIX_SHELLS and nxt in ("-o", "+o", "-O", "+O"):
+                    idx += 2
+                    continue
+                if nxt.startswith("-") and nxt != "-":
+                    idx += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(nxt):
+                    idx += 1
+                    continue
+                break
             continue
         return False
     return False
+
+
+def _segment_invokes_input(segment: str, depth: int = 0) -> bool:
+    return _tokens_invoke_input(segment.split(), depth)
 
 
 def is_input_command(args):
@@ -204,13 +549,16 @@ def is_input_command(args):
         return True
     if "\x00" in joined:
         return True
-    for segment in _SHELL_SPLIT_RE.split(joined):
+    cleaned = _AMP_REDIR_RE.sub(" ", joined)
+    for segment in _SHELL_SPLIT_RE.split(cleaned):
         if _segment_invokes_input(segment):
             return True
     return False
 
 
 def _run(args, **kw):
+    if kw.get("shell", False) is not False:
+        raise ValueError("non-False shell is forbidden in _run()")
     if not isinstance(args, (list, tuple)) or not args:
         return None
     if not all(isinstance(arg, str) and "\x00" not in arg for arg in args):
@@ -218,6 +566,7 @@ def _run(args, **kw):
     if "timeout" in kw and not _is_valid_timeout(kw["timeout"]):
         return None
     run_kw = dict(kw)
+    run_kw["shell"] = False
     run_kw.setdefault("stdin", subprocess.DEVNULL)
     run_kw.setdefault("capture_output", True)
     run_kw.setdefault("text", True)
@@ -458,10 +807,11 @@ def ssh_presence(host, action, label, agent):
 
 
 def _shell_quote(text):
-    value = str(text)
-    if "\x00" in value:
+    if not isinstance(text, str):
+        raise TypeError("shell argument must be a str")
+    if "\x00" in text:
         raise ValueError("embedded null byte in shell argument")
-    return "'" + value.replace("'", "'\"'\"'") + "'"
+    return "'" + text.replace("'", "'\"'\"'") + "'"
 
 
 def guarded_adb_shell(serial, active, *args, timeout=30):
@@ -593,8 +943,9 @@ class ScreenControlSession:
             raise
 
     def _enter_session(self):
+        safe_host = _strip_unsafe_text_chars(str(self.host))
         if not _is_valid_token(self.serial):
-            raise ScreenControlError("invalid adb serial for %s" % _strip_unsafe_text_chars(str(self.host)))
+            raise ScreenControlError("invalid adb serial for %s" % safe_host)
         _run(["adb", "connect", self.serial], timeout=15)
         _run(["adb", "-s", self.serial, "wait-for-device"], timeout=30)
         # Capture before clearance/consent so we restore what the human saw.
@@ -615,15 +966,19 @@ class ScreenControlSession:
         elif not self.skip_request:
             rc, out = ssh_presence(self.host, "request-screen", self.label, self.agent)
             if type(rc) is int and rc == 75:
-                raise ScreenControlError("screen control denied on %s" % self.host)
+                raise ScreenControlError("screen control denied on %s" % safe_host)
             # rc 127 = presence script missing — fail closed (do not skip consent).
             if type(rc) is not int or rc != 0:
-                raise ScreenControlError("request-screen failed on %s (rc=%s): %s" % (self.host, rc, out.strip()))
+                raise ScreenControlError(
+                    "request-screen failed on %s (rc=%s): %s" % (safe_host, rc, _strip_unsafe_text_chars(str(out)))
+                )
 
         # Inversion is the visible "agent has the glass" signal — always on,
         # including SKIP_PRESENCE. Input stays gated on inversion.
         if not set_inversion(self.serial, True):
-            raise ScreenControlError("failed to enable display inversion on %s" % self.serial)
+            raise ScreenControlError(
+                "failed to enable display inversion on %s" % _strip_unsafe_text_chars(str(self.serial))
+            )
 
         if not self._skip:
             rc, out = ssh_presence(self.host, "on", self.label, self.agent)
@@ -631,7 +986,9 @@ class ScreenControlSession:
             # inversion on without torch/notification/lease.
             if type(rc) is not int or rc != 0:
                 set_inversion(self.serial, False)
-                raise ScreenControlError("agent-presence on failed on %s (rc=%s): %s" % (self.host, rc, out.strip()))
+                raise ScreenControlError(
+                    "agent-presence on failed on %s (rc=%s): %s" % (safe_host, rc, _strip_unsafe_text_chars(str(out)))
+                )
 
         self.active = True
         self._start_keepalive()
