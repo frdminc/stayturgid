@@ -23,6 +23,7 @@ import stayturgid_device as dev
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"]
 
 _SDCARD_DEFAULT = "/sdcard"
+_MAX_TIMEOUT_S = 86400.0
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
 
 
@@ -66,7 +67,7 @@ def _validate_timeout(timeout: int | float) -> int | float:
         finite = math.isfinite(timeout)
     except OverflowError:
         finite = False
-    if not finite or timeout <= 0:
+    if not finite or timeout <= 0 or timeout > _MAX_TIMEOUT_S:
         raise ValueError("invalid timeout")
     return timeout
 
@@ -112,6 +113,8 @@ def resolve_external_storage(serial: str) -> str:
     try:
         result = adb(serial, "shell", "echo", "${EXTERNAL_STORAGE:-/sdcard}")
     except (OSError, subprocess.TimeoutExpired):
+        return _SDCARD_DEFAULT
+    if type(result.returncode) is not int or result.returncode != 0:
         return _SDCARD_DEFAULT
     raw = (result.stdout or _SDCARD_DEFAULT).strip()
     if not raw.startswith("/") or any(ch.isspace() for ch in raw) or _has_control_chars(raw) or ".." in raw.split("/"):
@@ -196,11 +199,11 @@ def ssh_ok(host: str, *, timeout: int | float = 5) -> bool:
         result = run(
             ["ssh", *SSH_OPTS, "-o", f"ConnectTimeout={connect_timeout}", "--", host, "true"],
             check=False,
-            timeout=connect_timeout + 5,
+            timeout=min(int(_MAX_TIMEOUT_S), connect_timeout + 5),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, OverflowError):
         return False
-    return result.returncode == 0
+    return type(result.returncode) is int and result.returncode == 0
 
 
 def ssh_run(host: str, script: str, *, timeout: int | float = 60) -> subprocess.CompletedProcess:
@@ -314,8 +317,9 @@ def check_adb_prompt(serial: str, *, restart_adbd: bool = False, window_s: int =
     except (subprocess.TimeoutExpired, OSError) as exc:
         print("%s: detached adbd restart failed (%s)." % (safe_serial, _sanitize_line(exc)))
         return "restart-failed"
-    if result.returncode != 0:
-        print("%s: detached adbd restart did not start (rc=%d)." % (safe_serial, result.returncode))
+    rc = result.returncode
+    if type(rc) is not int or rc != 0:
+        print("%s: detached adbd restart did not start (rc=%s)." % (safe_serial, _sanitize_line(rc)))
         return "restart-failed"
     print("%s: stuck adb auth prompt; detached adbd restart issued." % safe_serial)
     return "restarted"

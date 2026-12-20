@@ -235,7 +235,20 @@ def test_run_rejects_invalid_timeout(monkeypatch):
     import pytest
 
     monkeypatch.setattr(ac.subprocess, "run", lambda *a, **k: pytest.fail("should not invoke subprocess.run"))
-    for bad in (0, -1, -0.1, True, False, float("nan"), float("inf"), float("-inf"), "5", 10**400):
+    for bad in (
+        0,
+        -1,
+        -0.1,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "5",
+        10**400,
+        1e100,
+        ac._MAX_TIMEOUT_S + 1,
+    ):
         with pytest.raises(ValueError, match="invalid timeout"):
             ac.run(["true"], timeout=bad)
 
@@ -287,6 +300,10 @@ def test_ssh_ok_uses_double_dash_and_bounds_timeout(monkeypatch):
     assert seen["cmd"] == ["ssh", *ac.SSH_OPTS, "-o", "ConnectTimeout=1", "--", "device.ts.net", "true"]
     assert seen["kwargs"]["timeout"] == 6
 
+    assert ac.ssh_ok("device.ts.net", timeout=ac._MAX_TIMEOUT_S) is True
+    assert seen["cmd"] == ["ssh", *ac.SSH_OPTS, "-o", "ConnectTimeout=86400", "--", "device.ts.net", "true"]
+    assert seen["kwargs"]["timeout"] == 86400
+
 
 def test_ssh_ok_handles_invalid_inputs_and_errors(monkeypatch):
     import pytest
@@ -295,16 +312,22 @@ def test_ssh_ok_handles_invalid_inputs_and_errors(monkeypatch):
     for bad_host in ("", "-oProxyCommand=id", "ssh://host", "bad host", "bad\nhost", "bad\x00host", None, 42):
         assert ac.ssh_ok(bad_host) is False
 
-    for bad_timeout in (0, -5, True, float("nan")):
+    for bad_timeout in (0, -5, True, float("nan"), 1e100, ac._MAX_TIMEOUT_S + 1):
         with pytest.raises(ValueError, match="invalid timeout"):
-            ac.ssh_ok("host", timeout=bad_timeout)
+            ac.ssh_ok("example.com", timeout=bad_timeout)
 
-    for exc in (OSError("ssh missing"), subprocess.TimeoutExpired(["ssh"], 10)):
+    for exc in (OSError("ssh missing"), subprocess.TimeoutExpired(["ssh"], 10), OverflowError("timestamp too large")):
 
         def boom(*a, exc=exc, **k):
             raise exc
 
         monkeypatch.setattr(ac, "run", boom)
+        assert ac.ssh_ok("host") is False
+
+    for bad_rc in (False, True):
+        monkeypatch.setattr(
+            ac, "run", lambda *a, rc=bad_rc, **k: subprocess.CompletedProcess([], rc, stdout="", stderr="")
+        )
         assert ac.ssh_ok("host") is False
 
 
@@ -416,6 +439,12 @@ def test_resolve_external_storage_validates_and_handles_errors(monkeypatch):
         monkeypatch.setattr(ac, "run", lambda *a, out=stdout, **k: subprocess.CompletedProcess([], 0, stdout=out))
         assert ac.resolve_external_storage("serial") == expected
 
+    for bad_rc, stdout in ((1, "/bogus/err"), (False, "/storage/emulated/0"), (True, "/storage/emulated/0")):
+        monkeypatch.setattr(
+            ac, "run", lambda *a, rc=bad_rc, out=stdout, **k: subprocess.CompletedProcess([], rc, stdout=out)
+        )
+        assert ac.resolve_external_storage("serial") == "/sdcard"
+
     for exc in (OSError("no adb"), subprocess.TimeoutExpired(["adb"], 10)):
 
         def boom(*a, exc=exc, **k):
@@ -473,6 +502,20 @@ def test_check_adb_prompt_handles_restart_error(monkeypatch, capsys):
         out = capsys.readouterr().out
         assert "detached adbd restart failed" in out
         assert "\x1b" not in out
+
+    for bad_rc in (False, True):
+
+        def fake_run_rc(cmd, rc=bad_rc, **kwargs):
+            if "logcat" in cmd[-1]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=PENDING_LOGCAT, stderr="")
+            if "dumpsys" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+
+        monkeypatch.setattr(ac, "run", fake_run_rc)
+        assert ac.check_adb_prompt("serial", restart_adbd=True) == "restart-failed"
+        out = capsys.readouterr().out
+        assert f"rc={bad_rc}" in out
 
 
 def test_dismiss_app_compatibility_dialog_sanitizes_before_and_guards_restore(monkeypatch):
