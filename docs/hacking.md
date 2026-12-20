@@ -52,7 +52,7 @@ Evidence (re-checked 2026-10-09 against the branch carrying this section):
 1. **Device-side Python is stdlib-only.** An `ast` walk over every Python file
    the role ships (`stayturgid_py_scripts` and `stayturgid_lib_files` in
    `termux_userland/defaults/main.yml`, plus the firerpa role's `files/*.py`;
-   21 files) finds no third-party import. The only non-stdlib names are
+   22 files) finds no third-party import. The only non-stdlib names are
    guarded fallbacks to repo-local modules (`shared.ui_clearance`,
    `control.lib.site_logging`).
 2. **The only pip packages on the fleet were hand-installed.** On t2e
