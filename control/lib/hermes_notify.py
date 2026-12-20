@@ -60,7 +60,13 @@ def _has_control_chars(s: str) -> bool:
 
 
 def _is_valid_target(target: str) -> bool:
-    return bool(target) and not target.startswith("-") and not _has_control_chars(target)
+    return (
+        bool(target)
+        and not target.startswith("-")
+        and not _has_control_chars(target)
+        and not any(ch.isspace() for ch in target)
+        and "\ufffd" not in target
+    )
 
 
 def _sanitize_notice(text: str) -> str:

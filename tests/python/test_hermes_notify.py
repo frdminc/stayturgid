@@ -243,6 +243,23 @@ def test_resolve_target_rejects_control_char_target(
     assert any("invalid target" in record.message for record in caplog.records)
 
 
+@pytest.mark.parametrize("bad_target", ["   ", "telegram:1:2 foo", "telegram:1:\ufffd2"])
+def test_resolve_target_rejects_whitespace_and_replacement_char_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, bad_target: str
+) -> None:
+    monkeypatch.setattr(
+        hermes_notify,
+        "_read_inbox_env",
+        lambda _path: {"INBOX_ROUTE_STAYTURGID_CONTROL": bad_target},
+    )
+
+    with caplog.at_level(logging.WARNING, logger=hermes_notify.logger.name):
+        target = hermes_notify.resolve_target("stayturgid.control", site_dir=tmp_path)
+
+    assert target == hermes_notify.FALLBACK_TARGET
+    assert any("invalid target" in record.message for record in caplog.records)
+
+
 @pytest.mark.parametrize("bad_route", ["", "   ", "stayturgid\ncontrol", "stayturgid\x00.control", "bad\x7froute", 123])
 def test_resolve_target_rejects_invalid_route(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_route: Any
