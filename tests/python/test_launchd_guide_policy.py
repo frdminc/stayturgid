@@ -12,20 +12,30 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GUIDE_PATH = REPO_ROOT / "docs" / "adding-a-launchd-service.md"
 
-XML_BLOCK_RE = re.compile(r"^```xml[ \t]*\r?\n(.*?)^```[ \t]*$", re.DOTALL | re.MULTILINE)
-BARE_KEEPALIVE_TRUE_RE = re.compile(r"<key>\s*KeepAlive\s*</key>\s*<true\s*/>")
+XML_BLOCK_RE = re.compile(
+    r"^[ \t]*```(?:xml|plist)[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*$",
+    re.DOTALL | re.MULTILINE,
+)
+BARE_KEEPALIVE_TRUE_RE = re.compile(
+    r"<key>\s*KeepAlive\s*</key>(?:\s|<!--.*?-->)*<true(?:\s*/>|\s*>\s*</true\s*>)",
+    re.DOTALL,
+)
+KEEPALIVE_TRUE_PROSE_RE = re.compile(r"KeepAlive`?\s*:\s*`?true\b", re.IGNORECASE)
+XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+FULL_PLIST_START_RE = re.compile(r"\s*(?:<\?xml\b.*?\?>\s*)?(?:<!DOCTYPE\b[^>]*>\s*)?<plist\b", re.DOTALL)
 MIN_THROTTLE_INTERVAL = 10
 
 
 def extract_xml_blocks(markdown: str) -> list[str]:
-    """Return the bodies of all fenced ``xml`` code blocks in *markdown*."""
+    """Return the bodies of all fenced ``xml`` or ``plist`` code blocks in *markdown*."""
     return [match.group(1) for match in XML_BLOCK_RE.finditer(markdown)]
 
 
 def parse_plist_snippet(xml_body: str) -> dict[str, Any]:
     """Parse a full ``<plist>`` document or partial plist key/value snippet."""
-    if "<plist" in xml_body:
-        payload = xml_body
+    without_comments = XML_COMMENT_RE.sub("", xml_body)
+    if FULL_PLIST_START_RE.match(without_comments):
+        payload = xml_body.lstrip()
     else:
         payload = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -37,7 +47,7 @@ def parse_plist_snippet(xml_body: str) -> dict[str, Any]:
             "</dict>\n"
             "</plist>\n"
         )
-    parsed = plistlib.loads(payload.encode("utf-8"))
+    parsed = plistlib.loads(payload.encode("utf-8"), fmt=plistlib.FMT_XML)
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected plist root dict, got {type(parsed).__name__}")
     return parsed
@@ -73,7 +83,7 @@ def validate_keepalive_policy(plist_data: dict[str, Any]) -> list[str]:
 def test_guide_has_no_bare_keepalive_true() -> None:
     text = GUIDE_PATH.read_text(encoding="utf-8")
     assert BARE_KEEPALIVE_TRUE_RE.search(text) is None
-    assert "KeepAlive: true" not in text
+    assert KEEPALIVE_TRUE_PROSE_RE.search(text) is None
 
 
 def test_guide_table_documents_conditional_keepalive() -> None:
@@ -195,9 +205,69 @@ def test_validate_keepalive_snippet_negative(snippet: str, expected_fragment: st
     [
         ("<key>KeepAlive</key><true/>", True),
         ("<key>KeepAlive</key>\n  <true />", True),
+        ("<key>KeepAlive</key><true></true>", True),
+        ("<key>KeepAlive</key><!-- x --><true></true>", True),
+        ("<key>KeepAlive</key><!-- a -->\n<!-- b -->\n<true ></true >", True),
+        ("<key>KeepAlive</key><!-- x --><key>RunAtLoad</key><true/>", False),
         ("<key>KeepAlive</key>\n<dict><key>SuccessfulExit</key><false/></dict>", False),
         ("Avoid bare `<KeepAlive><true/>` (#321).", False),
     ],
 )
 def test_bare_keepalive_true_regex(text: str, expected: bool) -> None:
     assert (BARE_KEEPALIVE_TRUE_RE.search(text) is not None) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("KeepAlive: true", True),
+        ("KeepAlive:  true", True),
+        ("`KeepAlive`: true", True),
+        ("`KeepAlive: true`", True),
+        ("keepalive: TRUE", True),
+        ("KeepAlive: {SuccessfulExit: false}", False),
+        ("KeepAlive: trueish", False),
+    ],
+)
+def test_keepalive_true_prose_regex(text: str, expected: bool) -> None:
+    assert (KEEPALIVE_TRUE_PROSE_RE.search(text) is not None) is expected
+
+
+def test_extract_xml_blocks_accepts_indented_and_plist_fences() -> None:
+    markdown = (
+        "  ```xml\n"
+        "  <key>KeepAlive</key><true/>\n"
+        "  <key>ThrottleInterval</key><integer>30</integer>\n"
+        "  ```\n\n"
+        "    ```plist\n"
+        '    <?xml version="1.0" encoding="UTF-8"?>\n'
+        '    <plist version="1.0">\n'
+        "    <dict>\n"
+        "      <key>KeepAlive</key><true/>\n"
+        "      <key>ThrottleInterval</key><integer>30</integer>\n"
+        "    </dict>\n"
+        "    </plist>\n"
+        "    ```\n"
+    )
+    blocks = extract_xml_blocks(markdown)
+    assert len(blocks) == 2
+    for block in blocks:
+        errors = validate_keepalive_policy(parse_plist_snippet(block))
+        assert any("bool True" in error for error in errors), errors
+
+
+def test_parse_plist_snippet_ignores_plist_tag_in_comment() -> None:
+    snippet = "<!-- <plist version='1.0'> -->\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>30</integer>\n"
+    errors = validate_keepalive_policy(parse_plist_snippet(snippet))
+    assert any("bool True" in error for error in errors), errors
+
+    commented_full = (
+        "<!-- header comment -->\n"
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
+        "  <key>ThrottleInterval</key><integer>30</integer>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+    assert validate_keepalive_policy(parse_plist_snippet(commented_full)) == []
