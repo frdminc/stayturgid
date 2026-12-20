@@ -26,14 +26,20 @@ if _LIB_DIR not in sys.path:
 from stayturgid_device import SSH_OPTS, iter_devices_conf  # noqa: E402
 
 DEFAULT_SECS = 30
+MIN_SECS = 1
+MAX_SECS = 600
+_TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]*")
+_INT_TOKEN_RE = re.compile(r"[+-]?[0-9]+")
 
 
 def parse_args(argv: list[str], conf_path: str | None = None) -> tuple[list[str], int, bool]:
     """Return ``(hosts, secs, is_all)`` from CLI args. Raises ValueError on bad input."""
     if not argv:
         raise ValueError("missing device target")
-    if len(argv) > 1 and argv[-1].isdigit():
+    if len(argv) > 1 and _INT_TOKEN_RE.fullmatch(argv[-1]):
         secs = int(argv[-1])
+        if not (MIN_SECS <= secs <= MAX_SECS):
+            raise ValueError(f"duration must be between {MIN_SECS} and {MAX_SECS} seconds, got {argv[-1]!r}")
         raw_targets = argv[:-1]
     else:
         secs = DEFAULT_SECS
@@ -47,12 +53,22 @@ def parse_args(argv: list[str], conf_path: str | None = None) -> tuple[list[str]
     if not tokens:
         raise ValueError("missing device target")
 
+    for t in tokens:
+        if not _TARGET_RE.fullmatch(t):
+            raise ValueError(f"invalid device target: {t!r}")
+
     is_all = any(t.lower() == "all" for t in tokens)
     hosts: list[str] = []
     seen: set[str] = set()
     for t in tokens:
         if t.lower() == "all":
-            for name, *_rest in iter_devices_conf(conf_path):
+            try:
+                conf_entries = list(iter_devices_conf(conf_path))
+            except OSError as exc:
+                raise ValueError(f"cannot read devices.conf: {exc}") from exc
+            for name, *_rest in conf_entries:
+                if not _TARGET_RE.fullmatch(name):
+                    raise ValueError(f"invalid device target in devices.conf: {name!r}")
                 if name not in seen:
                     seen.add(name)
                     hosts.append(name)
@@ -66,12 +82,21 @@ def parse_args(argv: list[str], conf_path: str | None = None) -> tuple[list[str]
 
 
 def ring_host(host: str, secs: int) -> tuple[str, int, str]:
-    """Trigger `stayturgid_battery_alarm.py ring <secs>` on *host* over SSH."""
+    """Trigger `stayturgid_battery_alarm.py ring <secs>` on *host* over SSH.
+
+    Returns ``(host, returncode, detail)``; invalid direct arguments return rc ``2``
+    so callers running ``pool.map`` stay consistent with timeout/OS error handling.
+    """
+    if not isinstance(host, str) or not _TARGET_RE.fullmatch(host):
+        return host, 2, "invalid host target"
+    if not isinstance(secs, int) or isinstance(secs, bool) or not (MIN_SECS <= secs <= MAX_SECS):
+        return host, 2, f"invalid duration: {secs!r}"
     cmd = [
         "ssh",
         *SSH_OPTS,
         "-o",
         "ConnectTimeout=5",
+        "--",
         host,
         "python ~/.stayturgid/bin/stayturgid_battery_alarm.py ring %d" % secs,
     ]
@@ -91,12 +116,19 @@ def main(argv: list[str], conf_path: str | None = None) -> int:
     except ValueError as exc:
         print("Error: %s\n\n%s" % (exc, __doc__.strip()), file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
 
-    if len(hosts) == 1:
-        results = [ring_host(hosts[0], secs)]
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
-            results = list(pool.map(lambda h: ring_host(h, secs), hosts))
+    try:
+        if len(hosts) == 1:
+            results = [ring_host(hosts[0], secs)]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+                results = list(pool.map(lambda h: ring_host(h, secs), hosts))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
 
     ok = 0
     for host, rc, err in results:
@@ -115,4 +147,8 @@ def main(argv: list[str], conf_path: str | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)

@@ -1,6 +1,8 @@
 """Unit tests for control/bin/ring_device.py."""
 
 import os
+import runpy
+import subprocess
 import sys
 
 import pytest
@@ -66,3 +68,172 @@ def test_main_explicit_list_fails_if_any_fails(devices_conf, monkeypatch):
     )
     rc = ring_device.main(["s24,t2e"], conf_path=devices_conf)
     assert rc == 1
+
+
+@pytest.mark.parametrize("raw_secs,expected", [("1", 1), ("600", 600)])
+def test_parse_args_duration_bounds_allowed(devices_conf, raw_secs, expected):
+    hosts, secs, is_all = ring_device.parse_args(["t2e", raw_secs], conf_path=devices_conf)
+    assert hosts == ["t2e"]
+    assert secs == expected
+    assert is_all is False
+
+
+@pytest.mark.parametrize("bad_secs", ["0", "-5", "601", "999999"])
+def test_parse_args_duration_out_of_range_rejected(devices_conf, bad_secs):
+    with pytest.raises(ValueError, match="duration must be between 1 and 600 seconds"):
+        ring_device.parse_args(["t2e", bad_secs], conf_path=devices_conf)
+
+
+def test_parse_args_unicode_digits_rejected(devices_conf):
+    with pytest.raises(ValueError, match="invalid device target"):
+        ring_device.parse_args(["t2e", "٣٠"], conf_path=devices_conf)
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "-oProxyCommand=id",
+        "s24;id",
+        "s24\x00",
+        "s24\x07",
+        "s24\x1b[31m",
+    ],
+)
+def test_parse_args_rejects_invalid_hosts(devices_conf, bad_host):
+    with pytest.raises(ValueError, match="invalid device target"):
+        ring_device.parse_args([bad_host], conf_path=devices_conf)
+
+
+@pytest.mark.parametrize("good_host", ["s24", "100.64.0.10", "phone.local", "user@host.example"])
+def test_parse_args_allows_valid_hosts(devices_conf, good_host):
+    hosts, secs, is_all = ring_device.parse_args([good_host], conf_path=devices_conf)
+    assert hosts == [good_host]
+    assert secs == ring_device.DEFAULT_SECS
+    assert is_all is False
+
+
+def test_parse_args_rejects_invalid_host_in_devices_conf(tmp_path):
+    conf = tmp_path / "devices.conf"
+    conf.write_text("-oProxyCommand=id SER1 100.0.0.1 - - -\n")
+    with pytest.raises(ValueError, match="invalid device target in devices.conf"):
+        ring_device.parse_args(["all"], conf_path=str(conf))
+
+
+def test_parse_args_unreadable_devices_conf_raises_value_error(monkeypatch):
+    def boom(_conf_path=None):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(ring_device, "iter_devices_conf", boom)
+    with pytest.raises(ValueError, match="cannot read devices.conf: permission denied"):
+        ring_device.parse_args(["all"], conf_path="/nonexistent/devices.conf")
+
+
+def test_main_unreadable_devices_conf_returns_2(monkeypatch, capsys):
+    def boom(_conf_path=None):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(ring_device, "iter_devices_conf", boom)
+    rc = ring_device.main(["all"], conf_path="/nonexistent/devices.conf")
+    assert rc == 2
+    assert "cannot read devices.conf: permission denied" in capsys.readouterr().err
+
+
+def test_ring_host_includes_end_of_options_separator(monkeypatch):
+    seen_cmd: list[str] = []
+
+    def fake_run(cmd, capture_output, text, timeout):
+        seen_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    host, rc, err = ring_device.ring_host("t2e", 30)
+    assert (host, rc, err) == ("t2e", 0, "")
+    sep_idx = seen_cmd.index("--")
+    assert seen_cmd[sep_idx + 1] == "t2e"
+    assert seen_cmd[sep_idx + 2] == "python ~/.stayturgid/bin/stayturgid_battery_alarm.py ring 30"
+
+
+def test_ring_host_handles_timeout_expired(monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ring_device.ring_host("t2e", 30) == ("t2e", 124, "ssh timed out")
+
+
+def test_ring_host_handles_os_error(monkeypatch):
+    def fake_run(cmd, capture_output, text, timeout):
+        raise OSError("ssh not found")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ring_device.ring_host("t2e", 30) == ("t2e", 1, "ssh not found")
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "-oProxyCommand=id",
+        "s24 bad",
+        "s24\nt2e",
+        "s24\x00",
+        "s24;id",
+        "٣٠",
+    ],
+)
+def test_ring_host_invalid_host_returns_rc_2(monkeypatch, bad_host):
+    # Contract: ring_host() returns (host, 2, detail) rather than raising so
+    # ThreadPoolExecutor.map does not abort an entire batch mid-flight.
+    called = False
+
+    def fail_run(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    host, rc, err = ring_device.ring_host(bad_host, 30)
+    assert host == bad_host
+    assert rc == 2
+    assert err == "invalid host target"
+    assert called is False
+
+
+@pytest.mark.parametrize("bad_secs", [True, False, 0, -5, 601, "30"])
+def test_ring_host_invalid_secs_returns_rc_2(monkeypatch, bad_secs):
+    called = False
+
+    def fail_run(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run must not be called")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    host, rc, err = ring_device.ring_host("t2e", bad_secs)
+    assert host == "t2e"
+    assert rc == 2
+    assert err.startswith("invalid duration:")
+    assert called is False
+
+
+def test_main_keyboard_interrupt_returns_130(devices_conf, monkeypatch, capsys):
+    def raise_interrupt(_host, _secs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ring_device, "ring_host", raise_interrupt)
+    rc = ring_device.main(["t2e"], conf_path=devices_conf)
+    assert rc == 130
+    assert capsys.readouterr().err.strip() == "interrupted"
+
+
+def test_script_main_keyboard_interrupt_exits_130(monkeypatch, capsys):
+    script_path = os.path.join(_BIN_DIR, "ring_device.py")
+    monkeypatch.setattr(sys, "argv", [script_path, "t2e"])
+
+    def raise_interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess, "run", raise_interrupt)
+    with pytest.raises(SystemExit) as excinfo:
+        runpy.run_path(script_path, run_name="__main__")
+    assert excinfo.value.code == 130
+    assert capsys.readouterr().err.strip() == "interrupted"
