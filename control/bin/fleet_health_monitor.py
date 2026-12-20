@@ -915,6 +915,15 @@ ET_MAC_HEAL_STATE = os.path.join(ROOT, "state", "et-mac-ensure")
 ET_MAC_HEAL_COOLDOWN_SEC = 30 * 60  # re-sync fleet keys on Mac at most 2×/hour
 FIRERPA_HEAL_COOLDOWN_SEC = 30 * 60  # try FIRERPA heal at most 2×/hour per host
 CFENGINE_HEAL_COOLDOWN_SEC = 30 * 60  # try CFEngine heal at most 2×/hour per host
+# Strictly greater than cf-runagent.cf.j2's 30 s protocol timeout so CFEngine
+# surfaces its own timeout cleanly instead of being killed mid-handshake.
+CFENGINE_RUNAGENT_TIMEOUT_SEC = 35
+CFENGINE_LOG_SNIPPET_CHARS = 300
+
+
+def _cf_log_snippet(text: str, limit: int = CFENGINE_LOG_SNIPPET_CHARS) -> str:
+    """Collapse whitespace/newlines and truncate so cf-runagent logs stay single-line."""
+    return " ".join(text.split())[:limit]
 
 
 def _cf_runagent_cmd(cf_runagent: str, cf_config: str, ts_ip: str) -> list:
@@ -971,18 +980,23 @@ def _try_cf_runagent_repair(name: str, ts_ip: str) -> None:
 
     cf_config = os.path.join(ROOT, "cfengine", "cf-runagent.cf")
     if not os.path.isfile(cf_config):
-        _fleet_log(INFO, "cf-runagent missing config %s" % cf_config)
+        _fleet_log(WARNING, "cf-runagent missing config %s" % cf_config)
         return
 
     cmd = _cf_runagent_cmd(cf_runagent, cf_config, ts_ip)
+    _stats_event("heal_triggered", name, heal="cfengine")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=CFENGINE_RUNAGENT_TIMEOUT_SEC)
         if r.returncode == 0:
-            _fleet_log(INFO, "cf-runagent %s success: %s" % (name, r.stdout.strip()[:100]))
+            _fleet_log(INFO, "cf-runagent %s success: %s" % (name, _cf_log_snippet(r.stdout)))
         else:
-            _fleet_log(INFO, "cf-runagent %s failed (rc=%s): %s" % (name, r.returncode, r.stderr.strip()[:100]))
+            # CFEngine often writes EXEC denials and refusals to stdout rather than stderr.
+            detail = r.stderr.strip() or r.stdout.strip()
+            _fleet_log(WARNING, "cf-runagent %s failed (rc=%s): %s" % (name, r.returncode, _cf_log_snippet(detail)))
+    except subprocess.TimeoutExpired:
+        _fleet_log(WARNING, "cf-runagent %s timed out after %ss" % (name, CFENGINE_RUNAGENT_TIMEOUT_SEC))
     except Exception as e:
-        _fleet_log(INFO, "cf-runagent %s error: %s" % (name, e))
+        _fleet_log(WARNING, "cf-runagent %s error: %s" % (name, _cf_log_snippet(str(e))))
 
 
 def _try_firerpa_heal_fallback(name: str, ts_ip: str) -> None:

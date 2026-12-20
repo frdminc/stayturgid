@@ -16,9 +16,16 @@ an unprovisioned Mac does not re-probe port 5308 every health cycle.
 from __future__ import annotations
 
 import os
+import re
 import socket
+import subprocess
+import types
+from pathlib import Path
 
 import fleet_health_monitor as monitor
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CF_RUNAGENT_J2 = REPO_ROOT / "ansible" / "roles" / "control_node" / "templates" / "cf-runagent.cf.j2"
 
 
 def test_cf_runagent_cmd_targets_host_with_hail() -> None:
@@ -47,13 +54,30 @@ def _stub_reachable(monkeypatch) -> None:
     monkeypatch.setattr(socket, "create_connection", lambda *a, **k: _Sock())
 
 
+def _setup_repair_env(monkeypatch, tmp_path: Path, *, create_config: bool = True):
+    """Prepare isolated ROOT, reachable port 5308, and captured logs/events."""
+    (tmp_path / "state").mkdir()
+    if create_config:
+        cfg_dir = tmp_path / "cfengine"
+        cfg_dir.mkdir()
+        (cfg_dir / "cf-runagent.cf").write_text("# stub config\n", encoding="utf-8")
+    monkeypatch.setattr(monitor, "ROOT", str(tmp_path))
+    _stub_reachable(monkeypatch)
+
+    logs: list[tuple[int, str]] = []
+    events: list[tuple[str, str, dict[str, object]]] = []
+    monkeypatch.setattr(monitor, "_fleet_log", lambda level, msg: logs.append((level, msg)))
+    monkeypatch.setattr(
+        monitor,
+        "_stats_event",
+        lambda event_type, device, **details: events.append((event_type, device, details)),
+    )
+    return logs, events
+
+
 def test_missing_config_still_writes_cooldown_stamp(monkeypatch, tmp_path) -> None:
     """A Mac without a rendered cf-runagent.cf must not re-probe every cycle."""
-    root = tmp_path
-    (root / "state").mkdir()
-    monkeypatch.setattr(monitor, "ROOT", str(root))
-    _stub_reachable(monkeypatch)
-    # cf_config path will not exist under tmp_path -> missing-config branch.
+    logs, events = _setup_repair_env(monkeypatch, tmp_path, create_config=False)
 
     def _boom(*_a, **_k):  # subprocess must NOT run when config is missing
         raise AssertionError("subprocess.run should not be called")
@@ -62,8 +86,122 @@ def test_missing_config_still_writes_cooldown_stamp(monkeypatch, tmp_path) -> No
 
     monitor._try_cf_runagent_repair("hd8", "100.64.0.9")
 
-    stamp = root / "state" / "cfengine-heal-fallback-hd8"
+    stamp = tmp_path / "state" / "cfengine-heal-fallback-hd8"
     assert stamp.exists(), "cooldown stamp must be written even on missing-config early return"
+    assert any(level == monitor.WARNING and "missing config" in msg for level, msg in logs)
+    assert events == [], "heal_triggered must not be emitted when cf-runagent never ran"
+
+
+def test_success_path_uses_timeout_emits_event_and_logs_info_snippet(monkeypatch, tmp_path) -> None:
+    logs, events = _setup_repair_env(monkeypatch, tmp_path)
+    recorded_kwargs: list[dict[str, object]] = []
+
+    def _fake_run(_cmd, **kwargs):
+        recorded_kwargs.append(kwargs)
+        return types.SimpleNamespace(returncode=0, stdout="R: healed\n  ok line\n", stderr="")
+
+    monkeypatch.setattr(monitor.subprocess, "run", _fake_run)
+
+    monitor._try_cf_runagent_repair("hd8", "100.64.0.9")
+
+    assert len(recorded_kwargs) == 1
+    assert recorded_kwargs[0]["timeout"] == monitor.CFENGINE_RUNAGENT_TIMEOUT_SEC
+    assert events == [("heal_triggered", "hd8", {"heal": "cfengine"})]
+    success_logs = [entry for entry in logs if "cf-runagent hd8 success:" in entry[1]]
+    assert len(success_logs) == 1
+    level, msg = success_logs[0]
+    assert level == monitor.INFO
+    assert "\n" not in msg
+    assert "R: healed ok line" in msg
+
+
+def test_failure_path_logs_warning_with_stderr_collapsed_and_truncated(monkeypatch, tmp_path) -> None:
+    logs, events = _setup_repair_env(monkeypatch, tmp_path)
+    long_stderr = "ERR line1\n" + ("a" * 150) + "\n" + ("b" * 200)
+
+    monkeypatch.setattr(
+        monitor.subprocess,
+        "run",
+        lambda *_a, **_k: types.SimpleNamespace(returncode=1, stdout="ignored stdout", stderr=long_stderr),
+    )
+
+    monitor._try_cf_runagent_repair("hd8", "100.64.0.9")
+
+    assert events == [("heal_triggered", "hd8", {"heal": "cfengine"})]
+    fail_logs = [entry for entry in logs if "cf-runagent hd8 failed (rc=1):" in entry[1]]
+    assert len(fail_logs) == 1
+    level, msg = fail_logs[0]
+    assert level == monitor.WARNING
+    assert "\n" not in msg
+    snippet = msg.split("cf-runagent hd8 failed (rc=1): ", 1)[1]
+    assert len(snippet) == monitor.CFENGINE_LOG_SNIPPET_CHARS
+    assert snippet.startswith("ERR line1 " + ("a" * 150) + " b")
+
+
+def test_failure_path_falls_back_to_stdout_when_stderr_empty(monkeypatch, tmp_path) -> None:
+    logs, events = _setup_repair_env(monkeypatch, tmp_path)
+    stdout_refusal = "Unspecified server refusal\n" + ("x" * 140) + "\ntail"
+
+    monkeypatch.setattr(
+        monitor.subprocess,
+        "run",
+        lambda *_a, **_k: types.SimpleNamespace(returncode=1, stdout=stdout_refusal, stderr="   \n"),
+    )
+
+    monitor._try_cf_runagent_repair("hd8", "100.64.0.9")
+
+    assert events == [("heal_triggered", "hd8", {"heal": "cfengine"})]
+    fail_logs = [entry for entry in logs if "cf-runagent hd8 failed (rc=1):" in entry[1]]
+    assert len(fail_logs) == 1
+    level, msg = fail_logs[0]
+    assert level == monitor.WARNING
+    assert "\n" not in msg
+    expected = "Unspecified server refusal " + ("x" * 140) + " tail"
+    assert msg.endswith(expected)
+
+
+def test_timeout_expired_logs_warning_and_emits_event(monkeypatch, tmp_path) -> None:
+    logs, events = _setup_repair_env(monkeypatch, tmp_path)
+
+    def _timeout(cmd, **_k):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=monitor.CFENGINE_RUNAGENT_TIMEOUT_SEC)
+
+    monkeypatch.setattr(monitor.subprocess, "run", _timeout)
+
+    monitor._try_cf_runagent_repair("hd8", "100.64.0.9")
+
+    assert events == [("heal_triggered", "hd8", {"heal": "cfengine"})]
+    timeout_logs = [entry for entry in logs if "timed out" in entry[1]]
+    assert len(timeout_logs) == 1
+    level, msg = timeout_logs[0]
+    assert level == monitor.WARNING
+    assert f"{monitor.CFENGINE_RUNAGENT_TIMEOUT_SEC}s" in msg
+
+
+def test_file_not_found_logs_warning_and_emits_event(monkeypatch, tmp_path) -> None:
+    logs, events = _setup_repair_env(monkeypatch, tmp_path)
+
+    def _missing(*_a, **_k):
+        raise FileNotFoundError("No such file or directory: 'cf-runagent'")
+
+    monkeypatch.setattr(monitor.subprocess, "run", _missing)
+
+    monitor._try_cf_runagent_repair("hd8", "100.64.0.9")
+
+    assert events == [("heal_triggered", "hd8", {"heal": "cfengine"})]
+    err_logs = [entry for entry in logs if "cf-runagent hd8 error:" in entry[1]]
+    assert len(err_logs) == 1
+    level, msg = err_logs[0]
+    assert level == monitor.WARNING
+    assert "cf-runagent" in msg
+
+
+def test_runagent_timeout_exceeds_j2_protocol_timeout() -> None:
+    text = CF_RUNAGENT_J2.read_text(encoding="utf-8")
+    match = re.search(r'timeout\s*=>\s*"(\d+)"', text)
+    assert match, f"{CF_RUNAGENT_J2}: timeout setting not found"
+    j2_timeout = int(match.group(1))
+    assert monitor.CFENGINE_RUNAGENT_TIMEOUT_SEC > j2_timeout
 
 
 def test_cooldown_suppresses_second_attempt(monkeypatch, tmp_path) -> None:
