@@ -6,11 +6,16 @@ import base64
 import datetime
 import hashlib
 import hmac
+import importlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import jinja2
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -556,3 +561,302 @@ def test_tombstone_block_fails_loudly_and_beats_a_catch_all_block(tmp_path):
         timeout=30,
     )
     assert run.returncode != 0 and "hd8-no-usable-lan-address.invalid." in run.stderr
+
+
+# --- Hardening: HOME, subprocess, strict JSON, injection, safe I/O, timestamps, CLI ---
+
+
+def test_safe_home_rejects_bad_values_without_pwd_fallback(monkeypatch):
+    bad_homes = [
+        None,
+        "",
+        "   ",
+        " /example/alice",
+        "/example/alice ",
+        "relative/home",
+        "/example/alice\x00",
+        "/example/alice\n",
+        "/example/alice\u202e",
+        "/example/alice\x1b",
+    ]
+    for bad in bad_homes:
+        fake_env = {} if bad is None else {"HOME": bad}
+        with monkeypatch.context() as mp:
+            mp.setattr(lan_ips.os, "environ", fake_env)
+            assert lan_ips._safe_home() is None
+
+    # Importing with HOME unset must not crash and must not fall back to pwd.
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("STAYTURGID_DEVICES_CONF", raising=False)
+    reloaded = importlib.reload(lan_ips)
+    try:
+        assert reloaded.ROOT == ""
+        assert reloaded.STATE_PATH == ""
+        assert reloaded.DEVICES_CONF == ""
+        assert reloaded.SSH_FRAGMENT == ""
+        assert reloaded.KNOWN_HOSTS == ""
+    finally:
+        monkeypatch.setenv("HOME", str(Path.home()))
+        importlib.reload(lan_ips)
+
+
+def test_safe_home_preserves_module_constants_when_valid(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("STAYTURGID_DEVICES_CONF", raising=False)
+    reloaded = importlib.reload(lan_ips)
+    try:
+        assert reloaded.ROOT == str(tmp_path / ".config" / "stayturgid")
+        assert reloaded.STATE_PATH == str(tmp_path / ".config" / "stayturgid" / "state" / "lan_ips.json")
+        assert reloaded.DEVICES_CONF == str(tmp_path / ".config" / "stayturgid" / "devices.conf")
+        assert reloaded.SSH_FRAGMENT == str(tmp_path / ".ssh" / "config.d" / "stayturgid")
+        assert reloaded.KNOWN_HOSTS == str(tmp_path / ".ssh" / "known_hosts")
+    finally:
+        monkeypatch.setenv("HOME", str(Path.home()))
+        importlib.reload(lan_ips)
+
+
+def test_adb_wlan_ip_validates_inputs_and_subprocess_result(monkeypatch):
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(
+            returncode=0, stdout="2: wlan0    inet 192.168.68.62/24 brd 192.168.68.255 scope global\n"
+        )
+
+    monkeypatch.setattr(lan_ips.subprocess, "run", fake_run)
+
+    for bad_serial in ("", "-s", "--help", "100.1.1.1:5555 extra", "100.1.1.1:5555\x00", "100.1.1.1:5555\u202e"):
+        assert lan_ips.adb_wlan_ip(bad_serial) is None
+    for bad_bin in ("", "adb\x00", "adb\u202e", " adb"):
+        assert lan_ips.adb_wlan_ip("100.1.1.1:5555", adb=bad_bin) is None
+    for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), 86401.0, 10**400):
+        assert lan_ips.adb_wlan_ip("100.1.1.1:5555", timeout=bad_timeout) is None
+    assert calls == []
+
+    assert lan_ips.adb_wlan_ip("100.1.1.1:5555", timeout=8) == "192.168.68.62"
+    assert calls[-1][1]["stdin"] is subprocess.DEVNULL
+    assert calls[-1][1]["encoding"] == "utf-8"
+    assert calls[-1][1]["errors"] == "replace"
+
+    monkeypatch.setattr(
+        lan_ips.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=False, stdout="inet 192.168.68.62/24"),
+    )
+    assert lan_ips.adb_wlan_ip("100.1.1.1:5555") is None
+
+    def raise_overflow(*a, **kw):
+        raise OverflowError("too big")
+
+    monkeypatch.setattr(lan_ips.subprocess, "run", raise_overflow)
+    assert lan_ips.adb_wlan_ip("100.1.1.1:5555") is None
+
+
+def test_tailscale_lan_endpoints_strict_json_and_input_guards(monkeypatch):
+    calls: list[dict[str, object]] = []
+
+    def bad_bin_run(*a, **kw):
+        calls.append(kw)
+        return SimpleNamespace(returncode=0, stdout="{}")
+
+    monkeypatch.setattr(lan_ips.subprocess, "run", bad_bin_run)
+    for bad_bin in ("", "tailscale\x00", "tailscale\u202e", "tailscale "):
+        assert lan_ips.tailscale_lan_endpoints(tailscale=bad_bin) == {}
+    for bad_timeout in (True, False, 0, -5, float("inf"), float("nan"), 86401.0, 10**400):
+        assert lan_ips.tailscale_lan_endpoints(timeout=bad_timeout) == {}
+    assert calls == []
+
+    payloads = [
+        '{"Peer": {"a": {"CurAddr": "192.168.1.5:41641", "TailscaleIPs": ["100.64.0.1"]}, "x": 1e999}}',
+        '{"Peer": {}, "Peer": {"a": {"CurAddr": "192.168.1.5:41641", "TailscaleIPs": ["100.64.0.1"]}}}',
+        '{"Peer": {"a": {"CurAddr": "192.168.1.5:41641", "TailscaleIPs": ["100.64.0.1"]}}, "x": NaN}',
+        '{"Peer": []}',
+        "[]",
+    ]
+    for payload in payloads:
+        monkeypatch.setattr(
+            lan_ips.subprocess, "run", lambda *a, p=payload, **kw: SimpleNamespace(returncode=0, stdout=p)
+        )
+        assert lan_ips.tailscale_lan_endpoints() == {}
+
+    # Non-int returncode (bool False) must be rejected.
+    valid_json = json.dumps({"Peer": {"a": {"CurAddr": "192.168.1.5:41641", "TailscaleIPs": ["100.64.0.1"]}}})
+    monkeypatch.setattr(
+        lan_ips.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=False, stdout=valid_json)
+    )
+    assert lan_ips.tailscale_lan_endpoints() == {}
+
+    # Mocked RecursionError during JSON decode must fail closed.
+    monkeypatch.setattr(lan_ips.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=valid_json))
+
+    def boom(*a, **kw):
+        raise RecursionError("too deep")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lan_ips.json, "loads", boom)
+        assert lan_ips.tailscale_lan_endpoints() == {}
+
+    # Verify malformed peer entries are skipped while valid entries pass.
+    mixed = json.dumps(
+        {
+            "Peer": {
+                "bad": "not-a-dict",
+                "bad_ips": {"CurAddr": "192.168.1.6:41641", "TailscaleIPs": "100.64.0.2"},
+                "good": {
+                    "CurAddr": "192.168.1.5:41641",
+                    "TailscaleIPs": ["100.64.0.1", 123, "100.64.0.9\n", "100.64.0.8\u202e"],
+                },
+            }
+        }
+    )
+    monkeypatch.setattr(lan_ips.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=mixed))
+    assert lan_ips.tailscale_lan_endpoints() == {"100.64.0.1": "192.168.1.5"}
+
+
+def test_ssh_config_and_devices_conf_refuse_injection():
+    with pytest.raises(ValueError):
+        lan_ips.tombstone_lines("evil\nProxyCommand id")
+    with pytest.raises(ValueError):
+        lan_ips.tombstone_lines("-evil")
+    with pytest.raises(ValueError):
+        lan_ips.tombstone_lines("evil\u202e")
+
+    base_ssh = "Host t2e 100.73.253.10\n  HostName 100.73.253.10\nHost t2e-lan\n  HostName 192.168.68.63\n"
+    injected_ips = {
+        "t2e": "192.168.68.62\nProxyCommand /bin/sh",
+        "evil\nProxyCommand /bin/sh": "192.168.68.90",
+        "-bad": "192.168.68.91",
+        "bidi\u202e": "192.168.68.92",
+    }
+    ssh_out = lan_ips.rewrite_ssh_config(base_ssh, injected_ips)
+    assert "ProxyCommand /bin/sh" not in ssh_out
+    assert "192.168.68.63" in ssh_out
+    assert "-bad" not in ssh_out and "\u202e" not in ssh_out
+
+    # Invalid Host line in existing ssh config must not be rewritten into HostKeyAlias/tombstone.
+    bad_ssh = "Host -bad-lan\n  HostName 192.168.68.63\nHost bad*name 100.1.1.1\n  HostName 100.1.1.1\n"
+    assert lan_ips.rewrite_ssh_config(bad_ssh, {}) == bad_ssh
+
+    conf_out = lan_ips.rewrite_devices_conf(DEVICES_CONF, injected_ips)
+    assert "ProxyCommand" not in conf_out
+    assert "t2e TITAN20000040244 100.73.253.10 192.168.68.63 Unihertz Titan 2 -\n" in conf_out
+
+
+def test_pin_known_hosts_skips_invalid_names_hosts_and_ports(tmp_path):
+    kh = tmp_path / "known_hosts"
+    original = "[100.124.55.39]:8022 ssh-ed25519 %s\n" % _KEY_A
+    kh.write_text(original)
+    bad_ssh = (
+        "Host -evil 100.124.55.39\n  Port 8022\n"
+        "Host okbad 100.124.55.39,other\n  Port 8022\n"
+        "Host hd8 100.124.55.39\n  Port 99999\n"
+    )
+    assert lan_ips.pin_known_hosts(bad_ssh, str(kh)) == []
+    assert kh.read_text() == original
+
+
+def test_load_state_atomic_rewrite_and_refresh_refuse_symlinks_fifos_and_sym_parents(tmp_path, monkeypatch):
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"hd8": {"ip": "192.168.1.157", "source": "adb", "seen": _ago(hours=1)}}))
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(real)
+
+    fifo = tmp_path / "pipe.json"
+    os.mkfifo(fifo)
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    under_real = real_dir / "state.json"
+    under_real.write_text(json.dumps({"hd8": {"ip": "192.168.1.157", "source": "adb", "seen": _ago(hours=1)}}))
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    via_sym_dir = sym_dir / "state.json"
+
+    for bad_path in (sym, fifo, via_sym_dir):
+        assert lan_ips.load_state(str(bad_path)) == {}
+        assert lan_ips._atomic_rewrite(str(bad_path), lambda t: t + "x") is False
+
+    # load_state rejects duplicate keys and non-finite JSON constants.
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"a": {}, "a": {}}')
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text('{"a": {"x": NaN}}')
+    assert lan_ips.load_state(str(dup)) == {}
+    assert lan_ips.load_state(str(nan_file)) == {}
+
+    # refresh refuses symlink, FIFO, and symlink-parent state paths without modifying targets.
+    ssh = tmp_path / "ssh"
+    ssh.write_text(SSH_FRAGMENT)
+    conf = tmp_path / "devices.conf"
+    conf.write_text(DEVICES_CONF)
+    monkeypatch.setattr(lan_ips, "discover", lambda devices, adb="adb": {})
+
+    before_real = real.read_text()
+    before_under_real = under_real.read_text()
+    for bad_state in (sym, fifo, via_sym_dir):
+        with pytest.raises(OSError):
+            lan_ips.refresh([], state_path=str(bad_state), ssh_path=str(ssh), conf_path=str(conf))
+    assert real.read_text() == before_real
+    assert under_real.read_text() == before_under_real
+
+    # refresh refuses NaN via json.dumps(..., allow_nan=False) before writing state.
+    clean_state = tmp_path / "clean_state.json"
+    clean_state.write_text("{}\n")
+    monkeypatch.setattr(
+        lan_ips,
+        "load_state",
+        lambda path=None: {"hd8": {"ip": "192.168.1.157", "source": "adb", "seen": _ago(hours=1), "bad": float("nan")}},
+    )
+    with pytest.raises(ValueError):
+        lan_ips.refresh([], state_path=str(clean_state), ssh_path=str(ssh), conf_path=str(conf))
+    assert clean_state.read_text() == "{}\n"
+
+
+def test_prune_stale_and_seen_handle_overflow_tz_and_bidi():
+    now = datetime.datetime(2026, 12, 20, 12, 0, tzinfo=datetime.timezone.utc)
+    state = {
+        "underflow": {"ip": "192.168.1.10", "source": "adb", "seen": "0001-01-01T00:00:00+14:00"},
+        "overflow": {"ip": "192.168.1.11", "source": "adb", "seen": "9999-12-31T23:59:59-14:00"},
+        "bidi": {"ip": "192.168.1.12", "source": "adb", "seen": "2026-12-20T12:00:00+00:00\u202e"},
+        "ctrl": {"ip": "192.168.1.13", "source": "adb", "seen": "2026-12-20T12:00:00+00:00\n"},
+        "fresh": {"ip": "192.168.1.14", "source": "adb", "seen": "2026-12-20T12:00:00+02:00"},
+    }
+    epoch_min = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    assert lan_ips._seen(state["underflow"]) == epoch_min
+    assert lan_ips._seen(state["overflow"]) == epoch_min
+    assert lan_ips._seen(state["bidi"]) == epoch_min
+    assert lan_ips._seen(state["ctrl"]) == epoch_min
+    assert lan_ips._seen(state["fresh"]).utcoffset() == datetime.timedelta(0)
+
+    dropped = lan_ips.prune_stale(state, now)
+    assert set(dropped) == {"underflow", "overflow", "bidi", "ctrl"}
+    assert list(state) == ["fresh"]
+
+
+def test_cli_guards_keyboard_interrupt_and_sanitizes_stderr(tmp_path, monkeypatch, capsys):
+    kh = str(tmp_path / "kh")
+    assert lan_ips._pin_known_hosts_cli(["--ssh-config", str(tmp_path / "a\x00b"), "--known-hosts", kh]) == 2
+    err = capsys.readouterr().err
+    assert "\x00" not in err and "error:" in err
+
+    bad_ctrl = str(tmp_path / "missing-\x1b[31mbad\u202e")
+    assert lan_ips._pin_known_hosts_cli(["--ssh-config", bad_ctrl, "--known-hosts", kh]) == 2
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\u202e" not in err and "error:" in err
+
+    def fail_read(path):
+        raise OSError("boom \x1b[31m\u202e")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lan_ips, "_read_regular_text", fail_read)
+        assert lan_ips._pin_known_hosts_cli(["--ssh-config", str(tmp_path / "ssh"), "--known-hosts", kh]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\u202e" not in err and "\\x1b" in err and "\\u202e" in err
+
+    def interrupt(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(lan_ips, "refresh", interrupt)
+    assert lan_ips._main([]) == 130
+    assert "interrupted" in capsys.readouterr().err
