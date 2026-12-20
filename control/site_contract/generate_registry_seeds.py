@@ -71,6 +71,7 @@ _TOKEN_STOP_CHARS = frozenset(" \t\r\n\f\v\"'`<>()")
 _JSON_WHITESPACE = frozenset(" \t\r\n")
 _JSON_SIMPLE_ESCAPES = frozenset('"\\/bfnrt')
 _CTRL_OR_ESC_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_SURROGATE_RE = re.compile(r"[\uD800-\uDFFF]")
 _QF_DELIM_RE = re.compile(r"[?#&;]")
 _TOKEN_STOP_RE = re.compile(r"[ \t\r\n\f\v\"'`<>()\[\]]")
 _AUTH_HDR_LOW_RE = re.compile(r"(?<![a-z0-9_-])(?:proxy-)?authorization(?![a-z0-9_-])")
@@ -1156,10 +1157,13 @@ class _StrictSafeLoader(yaml.SafeLoader):
                     f"YAML nesting depth exceeds maximum ({_MAX_DEPTH}) in {_sanitize_diag(self._label)}"
                 )
         try:
-            return super().compose_node(parent, index)
+            node = super().compose_node(parent, index)
         finally:
             if is_container:
                 self._depth -= 1
+        if type(node) is yaml.ScalarNode and type(node.value) is str and _SURROGATE_RE.search(node.value) is not None:
+            raise RegistrySourceError(f"YAML contains invalid Unicode surrogate in {_sanitize_diag(self._label)}")
+        return node
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[object, object]:
         if type(node) is not yaml.MappingNode:
@@ -1249,15 +1253,17 @@ def _strict_yaml_load(text: str, *, label: str) -> object:
     if "\x00" in text:
         raise RegistrySourceError(f"YAML contains NUL byte in {_sanitize_diag(label)}")
     loader_cls = type("_BoundStrictSafeLoader", (_StrictSafeLoader,), {"_label": label})
-    loader = loader_cls(text)
+    loader: _StrictSafeLoader | None = None
     try:
+        loader = loader_cls(text)
         return loader.get_single_data()
     except RegistrySourceError:
         raise
     except (yaml.YAMLError, RecursionError, ValueError, TypeError) as exc:
         raise RegistrySourceError(f"invalid YAML in {_sanitize_diag(label)}: {_sanitize_diag(str(exc))}") from exc
     finally:
-        loader.dispose()
+        if loader is not None:
+            loader.dispose()
 
 
 def _skip_json_ws(text: str, i: int, n: int) -> int:

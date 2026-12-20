@@ -112,6 +112,33 @@ def test_yaml_rejects_oversized_depth_nodes_and_multidoc() -> None:
         seeds._strict_yaml_load("a: \ud800\n", label="surrogate.yml")
 
 
+def test_yaml_rejects_control_chars_and_escaped_surrogates() -> None:
+    for ctrl_payload in ("a: b\x07c\n", 'a: "\x07"\n', "# \x07\n", "a: \x1b[31mhi\x1b[0m\n"):
+        with pytest.raises(seeds.RegistrySourceError, match="invalid YAML") as exc_info:
+            seeds._strict_yaml_load(ctrl_payload, label="ctrl.yml")
+        assert "\x07" not in str(exc_info.value)
+        assert "\x1b" not in str(exc_info.value)
+
+    for surrogate_payload in (
+        'a: "\\uD800"\n',
+        'a: "\\uDC00"\n',
+        'a: "\\uDFFF"\n',
+        'a: "\\U0000D800"\n',
+        'a: "\\U0000DFFF"\n',
+        'a: "\\uD83D\\uDE00"\n',
+        '"\\uD800": 1\n',
+        '["\\uD800"]\n',
+        '!!null "\\uD800"\n',
+    ):
+        with pytest.raises(seeds.RegistrySourceError, match="invalid Unicode surrogate"):
+            seeds._strict_yaml_load(surrogate_payload, label="esc_surrogate.yml")
+
+    assert seeds._strict_yaml_load("a: '\\uD800'\n", label="single_lit.yml") == {"a": "\\uD800"}
+    assert seeds._strict_yaml_load("a: '\\\\uD800'\n", label="single_esc_lit.yml") == {"a": "\\\\uD800"}
+    assert seeds._strict_yaml_load('a: "\\\\uD800"\n', label="double_esc_lit.yml") == {"a": "\\uD800"}
+    assert seeds._strict_yaml_load('a: "\\U0001F600"\n', label="valid_non_bmp.yml") == {"a": "\U0001f600"}
+
+
 def test_yaml_rejects_bool_as_port_and_forbidden_tags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sample = tmp_path / "svc.yml"
     sample.write_text("port_bool: true\nport_float: 8080.0\n", encoding="utf-8")
