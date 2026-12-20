@@ -52,13 +52,24 @@ _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _C1_STRING_INTRODUCERS = frozenset({"\x90", "\x98", "\x9d", "\x9e", "\x9f"})
 _ESC_STRING_INTRODUCERS = frozenset({"P", "X", "]", "^", "_"})
 _ALL_C1_INTRODUCERS = ("\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
-_URL_DELIMITERS = frozenset({'"', "'", "`", "<", ">", "(", ")", "{", "}"})
+_URL_DELIMITERS = frozenset({'"', "'", "`", "<", ">", "(", ")", "{", "}", ",", ";"})
 _DARWIN_SYSTEM_LINKS = frozenset({"var", "tmp", "etc"})
+_FSYNC_IGNORED_ERRNOS = frozenset({errno.EINVAL, errno.EROFS, errno.ENOTSUP, errno.EOPNOTSUPP})
 
 _PACKAGE_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+\Z")
 _DEX_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _SAFE_DIR_RE = re.compile(r"\A/[A-Za-z0-9._/+-]+\Z")
 _SAFE_BASENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)"
+    r"(?:"
+    r"(?:digest|aws4-hmac-sha256)[ \t]+[^\r\n;]+"
+    r"|\"[^\r\n\"]+\""
+    r"|'[^\r\n']+'"
+    r"|\[redacted\]"
+    r"|[^\s,;\"'`<>()]+(?:[ \t]+[^\s,;\"'`<>()]+)?"
+    r")"
+)
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
@@ -136,6 +147,8 @@ def _truncate_at_url_boundary(text: str, limit: int = _MAX_SANITIZE_INPUT_LEN) -
         while cut > 0 and not _is_url_boundary_char(text[cut - 1]):
             cut -= 1
     if cut == 0:
+        if "://" in text[: min(len(text), limit + 2)]:
+            return "[redacted]"
         return text[:limit]
     return text[:cut]
 
@@ -193,7 +206,7 @@ def _strip_ansi(text: str) -> str:
                 i = _find_terminator(i + 2, allow_bel=(nxt == "]"))
             else:
                 j = i + 1
-                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                while j < n and 0x20 <= ord(text[j]) <= 0x2E:
                     j += 1
                 if j < n and 0x30 <= ord(text[j]) <= 0x7E:
                     j += 1
@@ -252,7 +265,9 @@ def _is_valid_port(port_str: str) -> bool:
         return True
     if not port_str.isascii() or not port_str.isdigit():
         return False
-    return 0 <= int(port_str) <= 65535
+    if len(port_str) > 5 or port_str[0] == "0":
+        return False
+    return 1 <= int(port_str) <= 65535
 
 
 def _is_valid_ipv6(host: str) -> bool:
@@ -344,26 +359,38 @@ def _scrub_query_like(segment: str, *, depth: int) -> str:
         if eq_idx == -1:
             if "://" in part and depth < 2:
                 out.append(_scrub_urls(part, _depth=depth + 1))
+            elif "%" in part and depth < 2:
+                decoded_part = _unquote_bounded(part)
+                if "://" in decoded_part:
+                    scrubbed_decoded = _scrub_urls(decoded_part, _depth=depth + 1)
+                    out.append(scrubbed_decoded if scrubbed_decoded != decoded_part else part)
+                else:
+                    out.append(part)
             else:
                 out.append(part)
         else:
             raw_key = part[:eq_idx]
             raw_val = part[eq_idx + 1 :]
-            norm_key = _unquote_bounded(raw_key).strip().lower().replace("-", "_")
-            if norm_key in _SENSITIVE_QUERY_KEYS and raw_val:
-                out.append(f"{raw_key}=[redacted]")
-            elif raw_val:
-                decoded_val = _unquote_bounded(raw_val)
-                if "://" in decoded_val and depth < 2:
-                    scrubbed_decoded = _scrub_urls(decoded_val, _depth=depth + 1)
-                    if scrubbed_decoded != decoded_val:
-                        out.append(f"{raw_key}={scrubbed_decoded}")
+            decoded_key = _unquote_bounded(raw_key)
+            if "://" in decoded_key and depth < 2:
+                scrubbed_src = part if "://" in raw_key else _unquote_bounded(part)
+                out.append(_scrub_urls(scrubbed_src, _depth=depth + 1))
+            else:
+                norm_key = decoded_key.strip().lower().replace("-", "_")
+                if norm_key in _SENSITIVE_QUERY_KEYS and raw_val:
+                    out.append(f"{raw_key}=[redacted]")
+                elif raw_val:
+                    decoded_val = _unquote_bounded(raw_val)
+                    if "://" in decoded_val and depth < 2:
+                        scrubbed_decoded = _scrub_urls(decoded_val, _depth=depth + 1)
+                        if scrubbed_decoded != decoded_val:
+                            out.append(f"{raw_key}={scrubbed_decoded}")
+                        else:
+                            out.append(part)
                     else:
                         out.append(part)
                 else:
                     out.append(part)
-            else:
-                out.append(part)
         if sep:
             out.append(sep)
         i = end + 1 if sep else n
@@ -377,6 +404,52 @@ def _find_authority_end(text: str, start: int, limit: int) -> int:
         if idx != -1:
             end = idx
     return end
+
+
+def _find_nested_scheme_start(text: str) -> int:
+    pos = 0
+    while True:
+        sep = text.find("://", pos)
+        if sep == -1:
+            return -1
+        start = sep
+        while start > pos and _is_scheme_char(text[start - 1]):
+            start -= 1
+        while start < sep and not _is_ascii_alpha(text[start]):
+            start += 1
+        if start < sep:
+            return start
+        pos = sep + 3
+
+
+def _find_path_cred_at(path_part: str, *, allow_leading_at: bool) -> tuple[str, int] | None:
+    """Find an authority-folding '@' index in path_part (raw or percent-decoded)."""
+    if "@" in path_part:
+        target = path_part
+    elif "%" in path_part:
+        decoded = _unquote_bounded(path_part)
+        if "@" not in decoded:
+            return None
+        target = decoded
+    else:
+        return None
+    last_nonleading = -1
+    first_leading = -1
+    i = 0
+    while True:
+        idx = target.find("@", i)
+        if idx == -1:
+            break
+        if idx > 0 and target[idx - 1] != "/":
+            last_nonleading = idx
+        elif first_leading == -1:
+            first_leading = idx
+        i = idx + 1
+    if last_nonleading != -1:
+        return target, last_nonleading
+    if allow_leading_at and first_leading != -1:
+        return target, first_leading
+    return None
 
 
 def _scrub_urls(text: str, *, _depth: int = 0) -> str:
@@ -404,7 +477,16 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
         scheme = text[scheme_start:sep]
         auth_start = sep + 3
         url_end = auth_start
-        while url_end < n and not _is_url_boundary_char(text[url_end]):
+        in_query_or_frag = False
+        while url_end < n:
+            ch = text[url_end]
+            if ch == "?" or ch == "#":
+                in_query_or_frag = True
+            elif ch == ";" and in_query_or_frag:
+                url_end += 1
+                continue
+            elif _is_url_boundary_char(ch):
+                break
             url_end += 1
         auth_end = _find_authority_end(text, auth_start, url_end)
         authority = text[auth_start:auth_end]
@@ -428,21 +510,85 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
             path_part = tail
             query_part = None
             frag_part = None
-        if "://" in path_part and _depth < 2:
-            path_part = _scrub_urls(path_part, _depth=_depth + 1)
-        rebuilt = [f"{scheme}://{scrubbed_auth}{path_part}"]
+        nested_start = _find_nested_scheme_start(path_part) if "://" in path_part else -1
+        if nested_start != -1:
+            path_head = path_part[:nested_start]
+            path_tail = (
+                _scrub_urls(path_part[nested_start:], _depth=_depth + 1) if _depth < 2 else path_part[nested_start:]
+            )
+        else:
+            path_head = path_part
+            path_tail = ""
+        allow_leading_at = scrubbed_auth == "[redacted]" or scrubbed_auth.startswith("[redacted]@")
+        fold = _find_path_cred_at(path_head, allow_leading_at=allow_leading_at)
+        if fold is not None:
+            fold_target, fold_at = fold
+            after_at = fold_target[fold_at + 1 :]
+            slash = after_at.find("/")
+            bslash = after_at.find("\\")
+            if bslash != -1 and (slash == -1 or bslash < slash):
+                slash = bslash
+            if slash == -1:
+                cand_host = after_at
+                path_head = ""
+            else:
+                cand_host = after_at[:slash]
+                path_head = after_at[slash:]
+            scrubbed_auth = _scrub_authority("x@" + cand_host) if cand_host else "[redacted]"
+        rebuilt = [f"{scheme}://{scrubbed_auth}{path_head}{path_tail}"]
         if query_part is not None:
             rebuilt.append("?")
             rebuilt.append(_scrub_query_like(query_part, depth=_depth))
         if frag_part is not None:
             rebuilt.append("#")
-            if "=" in frag_part or "://" in frag_part:
+            if "=" in frag_part or "://" in frag_part or "%" in frag_part:
                 rebuilt.append(_scrub_query_like(frag_part, depth=_depth))
             else:
                 rebuilt.append(frag_part)
         out.append("".join(rebuilt))
         pos = url_end
     return "".join(out)
+
+
+def _scrub_bare_fragments(text: str) -> str:
+    """Redact secret key/value pairs in '#' fragments independently of '://'."""
+    if "#" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    while pos < n:
+        h_idx = text.find("#", pos)
+        if h_idx == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : h_idx + 1])
+        frag_start = h_idx + 1
+        frag_end = frag_start
+        while frag_end < n:
+            ch = text[frag_end]
+            if ch == "#":
+                break
+            if ch == ";":
+                frag_end += 1
+                continue
+            if _is_url_boundary_char(ch):
+                break
+            frag_end += 1
+        frag_part = text[frag_start:frag_end]
+        if "=" in frag_part or "://" in frag_part or "%" in frag_part:
+            out.append(_scrub_query_like(frag_part, depth=0))
+        else:
+            out.append(frag_part)
+        pos = frag_end
+    return "".join(out)
+
+
+def _scrub_auth_headers(text: str) -> str:
+    """Redact Authorization and Proxy-Authorization header values in O(N) time."""
+    if "authorization" not in text.lower():
+        return text
+    return _AUTH_HEADER_RE.sub(lambda m: m.group(1) + "[redacted]", text)
 
 
 def _strip_control_chars(text: str) -> str:
@@ -467,11 +613,13 @@ def _strip_control_chars(text: str) -> str:
 
 
 def _sanitize_error_text(value: object) -> str:
-    """Cap, ANSI-strip, URL-redact, and control-scrub untrusted text in linear O(N) time."""
+    """Cap, ANSI-strip, URL/fragment/auth-redact, and control-scrub untrusted text in linear O(N) time."""
     raw = value if type(value) is str else str(value)
     capped = _truncate_at_url_boundary(raw, _MAX_SANITIZE_INPUT_LEN)
     no_ansi = _strip_ansi(capped)
     scrubbed = _scrub_urls(no_ansi)
+    scrubbed = _scrub_bare_fragments(scrubbed)
+    scrubbed = _scrub_auth_headers(scrubbed)
     return _strip_control_chars(scrubbed)
 
 
@@ -606,6 +754,14 @@ def _open_darwin_system_alias(root_fd: int, part: str) -> int:
         _safe_close(private_fd)
 
 
+def _fsync_dir_after_mkdir(dir_fd: int) -> None:
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_IGNORED_ERRNOS:
+            raise
+
+
 def _open_dir_nofollow(path: str, *, create: bool = False, dir_mode: int = 0o700) -> int:
     parts = _split_abs_path(path, "directory path")
     dir_fd = os.open("/", _DIR_OPEN_FLAGS)
@@ -623,6 +779,8 @@ def _open_dir_nofollow(path: str, *, create: bool = False, dir_mode: int = 0o700
                         os.mkdir(part, dir_mode, dir_fd=dir_fd)
                     except FileExistsError:
                         pass
+                    else:
+                        _fsync_dir_after_mkdir(dir_fd)
                     next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
                 else:
                     raise
