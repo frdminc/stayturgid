@@ -37,6 +37,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -117,7 +118,7 @@ def parse_pip_only(text: str) -> list[dict[str, str]]:
 def declared_pip_packages(path: Path = DEVICE_REQUIREMENTS) -> set[str]:
     """Normalized names in device/termux/requirements.txt (missing file: none)."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return set()
     names: set[str] = set()
@@ -139,7 +140,7 @@ def build_pip_lines(pip_by_host: dict[str, list[dict[str, str]]], declared: set[
     for host in sorted(pip_by_host):
         for pkg in sorted(pip_by_host[host], key=lambda p: normalize_pip_name(p["name"])):
             if normalize_pip_name(pkg["name"]) not in declared:
-                lines.append(f"{host}: pip-only {pkg['name']} {pkg['version']}")
+                lines.append(f"{host}: pip-only {_printable(pkg['name'])} {_printable(pkg['version'])}")
     return lines
 
 
@@ -185,6 +186,12 @@ def ssh_probe(host: str, *, refresh: bool = True) -> tuple[list[dict[str, str]],
     is best effort and read-only (``dpkg -S`` over site-packages).
     """
     ssh_host = dev.resolve_ssh_host(host) or host
+    if (
+        not ssh_host
+        or ssh_host.startswith("-")
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in ssh_host)
+    ):
+        return [], [], f"{_printable(host)}: invalid ssh host"
     refresh_cmd = "pkg update -y >/dev/null 2>&1 || true\n" if refresh else ""
     remote = (
         f"export PATH={TERMUX_PREFIX}/bin:$PATH\n"
@@ -213,16 +220,19 @@ def ssh_probe(host: str, *, refresh: bool = True) -> tuple[list[dict[str, str]],
             ["ssh", *dev.SSH_OPTS, "-o", "ConnectTimeout=10", ssh_host, remote],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SSH_TIMEOUT_SEC,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return [], [], f"{host}: ssh timed out after {SSH_TIMEOUT_SEC}s"
-    except OSError as exc:
-        return [], [], f"{host}: ssh failed: {exc}"
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError) as exc:
+        return [], [], f"{host}: ssh failed: {_printable(str(exc))}"
 
     if result.returncode != 0:
         err = (result.stderr or result.stdout or "").strip().splitlines()
-        detail = err[-1] if err else f"rc={result.returncode}"
+        detail = _printable(err[-1] if err else f"rc={result.returncode}")
         return [], [], f"{host}: ssh/apt failed ({detail})"
 
     apt_lines: list[str] = []
@@ -276,8 +286,8 @@ def build_update_lines(by_host: dict[str, list[dict[str, str]]]) -> list[str]:
 def previous_notified_updates(path: str) -> list[str] | None:
     """Return last notified update lines, or None if no usable state exists."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
+        data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -317,19 +327,35 @@ def write_state(
         "pip_only": pip_only or [],
         "errors": errors,
     }
-    tmp = f"{path}.tmp"
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    tmp: str | None = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(abs_path) + ".", suffix=".tmp", dir=parent)
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(payload, f, indent=2, ensure_ascii=True)
             f.write("\n")
-        os.replace(tmp, path)
+            f.flush()
+        os.replace(tmp, abs_path)
+        tmp = None
     except OSError as exc:
         print(f"WARN: could not write state {path}: {exc}", file=sys.stderr)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def hermes_notify(message: str) -> bool:
@@ -367,7 +393,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    hosts = list_hosts(args.limit)
+    try:
+        hosts = list_hosts(args.limit)
+    except (OSError, ValueError) as exc:
+        print(f"Failed to load hosts: {_printable(str(exc))}", file=sys.stderr)
+        return 2
     if not hosts:
         print("No hosts to check (empty devices.conf or --limit matched nothing)", file=sys.stderr)
         return 2
@@ -423,4 +453,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
