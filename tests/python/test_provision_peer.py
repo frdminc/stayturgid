@@ -499,3 +499,173 @@ def test_main_start_without_targets_uses_unquoted_safe_tokens(monkeypatch, capsy
         f"-n {provision_peer.DEFAULT_PKG}/{provision_peer.PEER_START_RECEIVER}"
     ]
     assert "peer-start triggered on USBSERIAL123" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("https://user:pa/ss@my_host.internal/x", "https://***@my_host.internal/x"),
+        ("https://u:p@a.test/x,https://u:p@b.test/y", "https://***@a.test/x,https://***@b.test/y"),
+        ("https://a.test/x;https://u:p@b.test/y", "https://a.test/x;https://***@b.test/y"),
+        (
+            "https://u:p@a.test/x,https://u2:p2@b.test/y;https://u3:p3@c.test/z",
+            "https://***@a.test/x,https://***@b.test/y;https://***@c.test/z",
+        ),
+        ("https://user:pa,ss@a.test/x", "https://***@a.test/x"),
+        (
+            "https://a.test/x?token=SECRET,https://u:p@b.test/y?access_token=TOK2",
+            "https://a.test/x?token=***,https://***@b.test/y?access_token=***",
+        ),
+        ("https://example.com/proxy/https://u:p/w@evil.com/x", "https://example.com/proxy/https://***@evil.com/x"),
+        (
+            "https://example.com:8443/proxy/https://u:p/w@evil.com/x",
+            "https://example.com:8443/proxy/https://***@evil.com/x",
+        ),
+        (
+            "https://outer:pw@example.com/proxy/https://inner:pw2@evil.com/x",
+            "https://***@example.com/proxy/https://***@evil.com/x",
+        ),
+        ("https://example.com/go_https://user:pass@evil.com/x", "https://example.com/go_https://***@evil.com/x"),
+        (
+            "https://example.com/proxy/https://u:p/w@evil.com/x?token=SECRET",
+            "https://example.com/proxy/https://***@evil.com/x?token=***",
+        ),
+        (
+            "https://example.com/?token=SECRET&next=https://u:p@evil.com/x",
+            "https://example.com/?token=***&next=https://***@evil.com/x",
+        ),
+        ("foo_https://user:pass@example.com/x", "foo_https://***@example.com/x"),
+        ("https://user:p`s@example.com/x", "https://***@example.com/x"),
+        ("https://alice.smith:1234/@evil.com/path", "https://***@evil.com/path"),
+        ("https://alice/secret@evil.com/path", "https://***@evil.com/path"),
+        ("https://alice/@evil.com/path", "https://***@evil.com/path"),
+        ("https://alice/secret@my_host.internal/path", "https://***@my_host.internal/path"),
+        ("https://user:080/@evil.com/path", "https://***@evil.com/path"),
+        ("https://alice.smith:08080/@evil.com/path", "https://***@evil.com/path"),
+        ("https://user:080/@alice/path", "https://***@alice/path"),
+        ("https://user:p/w@evil.com:080/path", "https://***@evil.com:080/path"),
+        ("https://example.com/x?token=SECRET", "https://example.com/x?token=***"),
+        ("https://example.com/x?access_token=S1&ok=1", "https://example.com/x?access_token=***&ok=1"),
+        (
+            "https://example.com/x?refresh_token=R1&client_secret=C1&api_key=K1",
+            "https://example.com/x?refresh_token=***&client_secret=***&api_key=***",
+        ),
+        (
+            "https://example.com/x#access_token=FRAGTOK&token_type=bearer",
+            "https://example.com/x#access_token=***&token_type=bearer",
+        ),
+        ("https://example.com/x?password=a,b;c", "https://example.com/x?password=***"),
+        ("https://example.com/x?my_token=keep", "https://example.com/x?my_token=keep"),
+        ("https://[::1]:8080/@alice/repo", "https://[::1]:8080/@alice/repo"),
+        ("https://intranet:8080/@alice/repo", "https://intranet:8080/@alice/repo"),
+        ("https://intranet/users/@bob", "https://intranet/users/@bob"),
+        ("https://my_host.internal/users/@bob", "https://my_host.internal/users/@bob"),
+    ],
+)
+def test_sanitize_output_url_scrubbing_regressions(raw, expected):
+    assert provision_peer._sanitize_output(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, ""),
+        (b"\x1b[31mhi\xff https://u:p@example.com/a\x1b[0m", "hi\ufffd https://***@example.com/a"),
+        (bytearray(b"ok\x1b7"), "ok"),
+        (123, "123"),
+        (ValueError("err https://u:p@example.com/x"), "err https://***@example.com/x"),
+        ("\x1b[123", ""),
+        ("\x9b123", ""),
+        ("\x1b[123\nok", "\nok"),
+        ("\x1b7", ""),
+        ("\x1b 0", ""),
+        ("\x1b 0b", "b"),
+        ("\x1b   ", ""),
+    ],
+)
+def test_sanitize_output_non_str_and_ansi_fragments(raw, expected):
+    assert provision_peer._sanitize_output(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "cleanup_exc",
+    [
+        OSError("disconnect"),
+        subprocess.SubprocessError("adb err"),
+        RuntimeError("unexpected cleanup failure"),
+    ],
+)
+def test_provision_suppresses_expected_cleanup_errors_without_primary_exception(monkeypatch, cleanup_exc):
+    cmds = []
+    monkeypatch.setattr(provision_peer, "PKG_OVERRIDE", None)
+    monkeypatch.setattr(provision_peer.adb, "package_installed", lambda _s, p: p == provision_peer.DEFAULT_PKG)
+
+    def fake_adb(_serial, *args, **_kwargs):
+        cmd = args[1]
+        cmds.append(cmd)
+        if cmd.startswith("rm -f "):
+            raise cleanup_exc
+        return Mock(returncode=0, stdout="OK", stderr="")
+
+    monkeypatch.setattr(provision_peer.adb, "adb", fake_adb)
+    assert provision_peer.provision("USBSERIAL123", ["100.124.55.39:5555"], remind=False) == 0
+    assert cmds[-1] == f"rm -f {provision_peer.STAGING}"
+
+
+def test_provision_propagates_keyboard_interrupt_in_cleanup_without_primary_exception(monkeypatch):
+    monkeypatch.setattr(provision_peer, "PKG_OVERRIDE", None)
+    monkeypatch.setattr(provision_peer.adb, "package_installed", lambda _s, p: p == provision_peer.DEFAULT_PKG)
+
+    def fake_adb(_serial, *args, **_kwargs):
+        if args[1].startswith("rm -f "):
+            raise KeyboardInterrupt()
+        return Mock(returncode=0, stdout="OK", stderr="")
+
+    monkeypatch.setattr(provision_peer.adb, "adb", fake_adb)
+    with pytest.raises(KeyboardInterrupt):
+        provision_peer.provision("USBSERIAL123", ["100.124.55.39:5555"], remind=False)
+
+
+@pytest.mark.parametrize(
+    "cleanup_exc",
+    [
+        RuntimeError("cleanup crash"),
+        subprocess.SubprocessError("cleanup subprocess crash"),
+        KeyboardInterrupt(),
+    ],
+)
+def test_provision_cleanup_never_masks_primary_exception(monkeypatch, cleanup_exc):
+    monkeypatch.setattr(provision_peer, "PKG_OVERRIDE", None)
+    monkeypatch.setattr(provision_peer.adb, "package_installed", lambda _s, p: p == provision_peer.DEFAULT_PKG)
+
+    def fake_adb(_serial, *args, **_kwargs):
+        cmd = args[1]
+        if cmd.startswith("run-as "):
+            raise RuntimeError("primary failure")
+        if cmd.startswith("rm -f "):
+            raise cleanup_exc
+        return Mock(returncode=0, stdout="OK", stderr="")
+
+    monkeypatch.setattr(provision_peer.adb, "adb", fake_adb)
+    with pytest.raises(RuntimeError, match="primary failure"):
+        provision_peer.provision("USBSERIAL123", ["100.124.55.39:5555"], remind=False)
+
+
+def test_validation_helpers_reject_str_subclasses():
+    class StrSub(str):
+        pass
+
+    for validator, sample in [
+        (provision_peer._validate_pkg, StrSub("org.stayturgid.agent")),
+        (provision_peer._validate_target, StrSub("100.124.55.39:5555")),
+        (provision_peer._validate_peer, StrSub("hd8")),
+        (provision_peer._validate_serial, StrSub("USBSERIAL123")),
+    ]:
+        with pytest.raises(ValueError, match="non-empty string"):
+            validator(sample)
+
+
+def test_sanitize_output_oversized_bytes_caps_cleanly():
+    capped = provision_peer._sanitize_output(b"x" * 300_000, max_len=128)
+    assert len(capped) == 128
+    assert capped.endswith("...[truncated]")

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "control" / "lib"))
@@ -67,24 +68,37 @@ _PORT_RE = re.compile(r"\A[0-9]{1,5}\Z", re.ASCII)
 _ANSI_RE = re.compile(
     r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?"
-    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
-    r"|\x1b[ -/]*[@-~]"
-    r"|\x1b"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    r"|\x1b[ -/]*[0-~]?"
     r"|[\x80-\x9f]"
 )
-_URL_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^\s<>\"']+)")
+_SCHEME_PATTERN = r"[A-Za-z][A-Za-z0-9+.-]*://"
+_URL_SCHEME_RE = re.compile(rf"(?<![A-Za-z0-9+.-])({_SCHEME_PATTERN})")
+_NESTED_SCHEME_RE = re.compile(rf"(?<=[/?#&=,;])({_SCHEME_PATTERN})")
+_URL_RE = re.compile(rf"(?<![A-Za-z0-9+.-])({_SCHEME_PATTERN})([^\s<>\"']+)")
 _HOST_PORT_HEAD_RE = re.compile(
-    r"\A(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})\Z",
+    r"\A(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})\Z",
     re.ASCII,
 )
 _HOST_LABEL_AFTER_AT_RE = re.compile(
-    r"\A(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)(?::([0-9]{1,5}))?\Z",
+    r"\A(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9_])?)(?::([0-9]{1,5}))?\Z",
     re.ASCII,
+)
+_SECRET_QUERY_RE = re.compile(
+    r"([?&#](?:access[-_]?token|id[-_]?token|refresh[-_]?token|auth[-_]?token|api[-_]?token|"
+    r"session[-_]?token|oauth[-_]?token|csrf[-_]?token|bearer[-_]?token|bot[-_]?token|"
+    r"gh[-_]?token|github[-_]?token|gitlab[-_]?token|token|api[-_]?key|apikey|x[-_]?api[-_]?key|"
+    r"client[-_]?secret|webhook[-_]?secret|signing[-_]?secret|private[-_]?key|secret|"
+    r"password|passwd|pwd|pass|authorization|auth|signature|sig|"
+    r"x[-_]amz[-_]signature|x[-_]amz[-_]security[-_]token|x[-_]amz[-_]credential|"
+    r"x[-_]goog[-_]signature|x[-_]goog[-_]credential|jwt|session[-_]?id|sessionid|bearer|key)=)"
+    r"([^&#\s\"'<>]+)",
+    re.IGNORECASE,
 )
 
 
 def _check_safe_string(value: object, *, label: str) -> str:
-    if not isinstance(value, str) or not value:
+    if type(value) is not str or not value:
         raise ValueError(f"invalid {label}: must be a non-empty string")
     if value.startswith("-"):
         raise ValueError(f"invalid {label}: must not start with '-'")
@@ -98,8 +112,12 @@ def _check_safe_string(value: object, *, label: str) -> str:
     return value
 
 
+def _is_numeric_port_str(port_str: str) -> bool:
+    return bool(_PORT_RE.fullmatch(port_str)) and 1 <= int(port_str) <= 65535
+
+
 def _is_valid_port_str(port_str: str) -> bool:
-    return bool(_PORT_RE.fullmatch(port_str)) and not port_str.startswith("0") and 1 <= int(port_str) <= 65535
+    return _is_numeric_port_str(port_str) and not port_str.startswith("0")
 
 
 def _validate_pkg(pkg: object, *, label: str = "package") -> str:
@@ -153,7 +171,7 @@ def _parse_target(target: object) -> tuple[str, int]:
 
 def _validate_target(target: object) -> str:
     _parse_target(target)
-    assert isinstance(target, str)
+    assert type(target) is str
     return target
 
 
@@ -186,31 +204,82 @@ def _is_qualified_host(host_candidate: str, port_group: str | None) -> bool:
     )
 
 
-def _find_slash_password_at(before_qf: str, start: int, *, skip_slash_at: bool = False) -> int | None:
+def _find_slash_password_at(
+    before_qf: str,
+    start: int,
+    *,
+    skip_slash_at: bool = False,
+    require_qualified: bool = False,
+    allow_unqualified_slash_at: bool = False,
+) -> int | None:
     pos = start
     while True:
         at = before_qf.find("@", pos)
         if at == -1:
             return None
         host_end = before_qf.find("/", at + 1)
+        next_at = before_qf.find("@", at + 1)
+        if next_at != -1 and (host_end == -1 or next_at < host_end):
+            pos = next_at
+            continue
         raw_host = before_qf[at + 1 : host_end] if host_end != -1 else before_qf[at + 1 :]
         host_candidate = raw_host.rstrip(".,;:)]")
         hm = _HOST_LABEL_AFTER_AT_RE.fullmatch(host_candidate)
-        if hm and (hm.group(1) is None or _is_valid_port_str(hm.group(1))):
+        if hm and (hm.group(1) is None or _is_numeric_port_str(hm.group(1))):
             qualified = _is_qualified_host(host_candidate, hm.group(1))
+            if require_qualified and not qualified:
+                pos = at + 1
+                continue
             if skip_slash_at and (before_qf[at - 1] == "/" or not qualified):
                 pos = at + 1
                 continue
-            if before_qf[at - 1] != "/" or qualified:
+            if before_qf[at - 1] != "/" or qualified or allow_unqualified_slash_at:
                 return at
         pos = at + 1
 
 
-def _redact_url_match(match: re.Match[str]) -> str:
-    scheme = match.group(1)
-    rest = match.group(2)
+def _split_url_segments(scheme: str, rest: str) -> list[tuple[str, str, str]]:
+    """Split a URL token into (scheme, body, trailing_sep) chunks in linear time."""
+    segments: list[tuple[str, str, str]] = []
+    cur_scheme = scheme
+    pos = 0
+    rest_len = len(rest)
+    has_scheme = "://" in rest
+    while pos <= rest_len:
+        if not has_scheme:
+            segments.append((cur_scheme, rest[pos:], ""))
+            break
+        m = _NESTED_SCHEME_RE.search(rest, pos)
+        slash = rest.find("/", pos)
+        if slash != -1 and (m is None or slash < m.start()):
+            head = rest[pos:slash]
+            if ":" not in head and "@" not in head and _is_qualified_host(head, None):
+                m2 = _URL_SCHEME_RE.search(rest, slash)
+                if m2 is not None and (m is None or m2.start() < m.start()):
+                    m = m2
+        if m is None:
+            segments.append((cur_scheme, rest[pos:], ""))
+            break
+        split_at = m.start()
+        sep = ""
+        if split_at > pos and rest[split_at - 1] in ",;":
+            sep = rest[split_at - 1]
+            split_at -= 1
+        segments.append((cur_scheme, rest[pos:split_at], sep))
+        cur_scheme = m.group(1)
+        pos = m.end()
+    return segments
+
+
+def _redact_secret_query(text: str) -> str:
+    if "=" in text and ("?" in text or "&" in text or "#" in text):
+        return _SECRET_QUERY_RE.sub(r"\1***", text)
+    return text
+
+
+def _redact_single_url(scheme: str, rest: str) -> str:
     if "@" not in rest:
-        return match.group(0)
+        return f"{scheme}{_redact_secret_query(rest)}"
 
     slash = rest.find("/")
     query = rest.find("?")
@@ -220,49 +289,73 @@ def _redact_url_match(match: re.Match[str]) -> str:
     auth_candidates = [idx for idx in (slash, query, frag) if idx != -1]
     auth_end = min(auth_candidates) if auth_candidates else len(rest)
 
-    if qf_start != -1 and "://" in rest[qf_start:]:
-        rest_out = rest[:qf_start] + _URL_RE.sub(_redact_url_match, rest[qf_start:])
-    else:
-        rest_out = rest
-
     # Standard RFC authority userinfo: scheme://userinfo@host[:port]...
     if "@" in rest[:auth_end]:
         at = rest.rfind("@", 0, auth_end)
         after_auth = rest[at + 1 : auth_end]
         hm = _HOST_LABEL_AFTER_AT_RE.fullmatch(after_auth)
-        after_qualified = bool(hm and _is_qualified_host(after_auth, hm.group(1)))
+        after_qualified = bool(
+            hm
+            and (hm.group(1) is None or _is_numeric_port_str(hm.group(1)))
+            and _is_qualified_host(after_auth, hm.group(1))
+        )
         # Handle passwords containing both '@' and '/' (e.g. user:p@ss/word@host/path).
         if not after_qualified and ":" in rest[:at] and slash != -1:
             before_qf = rest[:qf_start] if qf_start != -1 else rest
             if "@" in before_qf[slash:]:
                 slash_at = _find_slash_password_at(before_qf, slash)
                 if slash_at is not None:
-                    return f"{scheme}***@{rest_out[slash_at + 1 :]}"
-        return f"{scheme}***@{rest_out[at + 1 :]}"
+                    return f"{scheme}***@{_redact_secret_query(rest[slash_at + 1 :])}"
+        return f"{scheme}***@{_redact_secret_query(rest[at + 1 :])}"
 
     # Non-RFC userinfo with '/' in password (e.g. https://user:pa/ss@host/path).
     # Stop at '?'/'#' so query/fragment emails stay intact, and preserve '/@user' paths.
     if slash == -1:
-        return f"{scheme}{rest_out}"
+        return f"{scheme}{_redact_secret_query(rest)}"
     before_qf = rest[:qf_start] if qf_start != -1 else rest
     if "@" not in before_qf:
-        return f"{scheme}{rest_out}"
+        return f"{scheme}{_redact_secret_query(rest)}"
     head = rest[:slash]
     if ":" not in head:
-        return f"{scheme}{rest_out}"
+        if _is_qualified_host(head, None):
+            return f"{scheme}{_redact_secret_query(rest)}"
+        slash_at = _find_slash_password_at(before_qf, slash, require_qualified=True)
+        if slash_at is not None:
+            return f"{scheme}***@{_redact_secret_query(rest[slash_at + 1 :])}"
+        return f"{scheme}{_redact_secret_query(rest)}"
 
     head_port_match = _HOST_PORT_HEAD_RE.fullmatch(head)
     is_host_port_head = False
-    if head_port_match and _is_valid_port_str(head_port_match.group(1)):
-        host_only = head.rsplit(":", 1)[0]
-        is_host_port_head = host_only.startswith("[") or host_only.lower() == "localhost" or "." in host_only
+    has_invalid_head_port = False
+    if head_port_match:
+        if _is_valid_port_str(head_port_match.group(1)):
+            host_only = head.rsplit(":", 1)[0]
+            is_host_port_head = host_only.startswith("[") or host_only.lower() == "localhost" or "." in host_only
+        else:
+            has_invalid_head_port = True
     if is_host_port_head and rest[slash:].startswith("/@"):
-        return f"{scheme}{rest_out}"
+        next_slash = before_qf.find("/", slash + 2)
+        raw_after = before_qf[slash + 2 : next_slash] if next_slash != -1 else before_qf[slash + 2 :]
+        cand = raw_after.rstrip(".,;:)]")
+        hm = _HOST_LABEL_AFTER_AT_RE.fullmatch(cand)
+        if hm and (hm.group(1) is None or _is_numeric_port_str(hm.group(1))) and _is_qualified_host(cand, hm.group(1)):
+            return f"{scheme}***@{_redact_secret_query(rest[slash + 2 :])}"
+        return f"{scheme}{_redact_secret_query(rest)}"
 
-    slash_at = _find_slash_password_at(before_qf, slash, skip_slash_at=is_host_port_head)
+    slash_at = _find_slash_password_at(
+        before_qf,
+        slash,
+        skip_slash_at=is_host_port_head,
+        allow_unqualified_slash_at=has_invalid_head_port,
+    )
     if slash_at is not None:
-        return f"{scheme}***@{rest_out[slash_at + 1 :]}"
-    return f"{scheme}{rest_out}"
+        return f"{scheme}***@{_redact_secret_query(rest[slash_at + 1 :])}"
+    return f"{scheme}{_redact_secret_query(rest)}"
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    segments = _split_url_segments(match.group(1), match.group(2))
+    return "".join(f"{_redact_single_url(seg_scheme, seg_rest)}{sep}" for seg_scheme, seg_rest, sep in segments)
 
 
 def _cap_output(text: str, max_len: int) -> str:
@@ -275,8 +368,18 @@ def _cap_output(text: str, max_len: int) -> str:
     return text[: max_len - len(_TRUNCATED_MARKER)] + _TRUNCATED_MARKER
 
 
-def _sanitize_output(text: str, *, max_len: int = _MAX_OUTPUT_LEN, preserve_newlines: bool = True) -> str:
-    raw = text if len(text) <= _MAX_RAW_OUTPUT_LEN else text[:_MAX_RAW_OUTPUT_LEN]
+def _sanitize_output(text: Any, *, max_len: int = _MAX_OUTPUT_LEN, preserve_newlines: bool = True) -> str:
+    if text is None:
+        return ""
+    if isinstance(text, (bytes, bytearray)):
+        raw_limit = _MAX_RAW_OUTPUT_LEN * 4
+        chunk = text if len(text) <= raw_limit else text[:raw_limit]
+        raw_text = chunk.decode("utf-8", errors="replace")
+    elif type(text) is str:
+        raw_text = text
+    else:
+        raw_text = str(text)
+    raw = raw_text if len(raw_text) <= _MAX_RAW_OUTPUT_LEN else raw_text[:_MAX_RAW_OUTPUT_LEN]
     raw = raw.replace("\r\n", "\n")
     stripped = _ANSI_RE.sub("", raw)
     cleaned_chars: list[str] = []
@@ -335,6 +438,7 @@ def provision(serial: str, targets: list[str], remind: bool = True) -> int:
 
     ok_private = False
     ok_external = False
+    primary_exc = False
     # Stage in a world-accessible tmp dir first (adb push can't always write
     # app-scoped dirs directly on Android 11+); always clean up STAGING.
     try:
@@ -358,11 +462,17 @@ def provision(serial: str, targets: list[str], remind: bool = True) -> int:
         adb.adb(serial, "shell", f"mkdir -p {ext_dir_q}")
         ext_res = adb.adb(serial, "shell", f"cp {staging_q} {ext_q} && echo OK")
         ok_external = "OK" in (ext_res.stdout or "")
+    except BaseException:
+        primary_exc = True
+        raise
     finally:
         try:
             adb.adb(serial, "shell", f"rm -f {staging_q}")
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.SubprocessError, RuntimeError):
             pass
+        except BaseException:
+            if not primary_exc:
+                raise
 
     if not ok_private and not ok_external:
         sys.stderr.write(
