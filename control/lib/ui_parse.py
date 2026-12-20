@@ -594,22 +594,25 @@ def _scan_xml_nodes(xml: str) -> list[tuple[int, dict[str, str]]] | None:
                 if q_at == -1:
                     tag_end = gt
                     break
-                # Between cursor and stop there is no '<' and no other_q, so parity of q_ch
-                # determines whether stop lies inside a q_ch-quoted attribute value.
+                # Between cursor and stop there is no '<' and no other_q, so for wide spans
+                # parity of q_ch determines whether stop lies inside a q_ch-quoted value.
                 stop = gt
                 if next_other != -1 and next_other < stop:
                     stop = next_other
                 if next_lt != -1 and next_lt < stop:
                     stop = next_lt
-                if (count(q_ch, cursor, stop) & 1) == 0:
-                    if stop == gt:
-                        tag_end = gt
-                        break
-                    if stop == next_lt:
-                        return None
-                    q_end = find(other_q, stop + 1)
+                if stop - cursor > 32:
+                    if (count(q_ch, cursor, stop) & 1) == 0:
+                        if stop == gt:
+                            tag_end = gt
+                            break
+                        if stop == next_lt:
+                            return None
+                        q_end = find(other_q, stop + 1)
+                    else:
+                        q_end = find(q_ch, stop + 1)
                 else:
-                    q_end = find(q_ch, stop + 1)
+                    q_end = find(q_ch, q_at + 1)
                 if q_end == -1:
                     return None
                 cursor = q_end + 1
