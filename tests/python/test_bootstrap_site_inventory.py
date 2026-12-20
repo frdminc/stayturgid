@@ -8,6 +8,7 @@ so ``deploy_termux.py`` / ``bootstrap_ssh.py --ansible`` matched no host.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import bootstrap_ssh as bs
 import deploy_termux as dt
 import termux_ssh_bootstrap as boot
 from ansible_context import AnsibleConfigError, AnsibleContext
+from secretspec_exec import BoundaryUnavailable
 
 
 def _site(tmp_path: Path) -> Path:
@@ -194,3 +196,134 @@ def test_deploy_termux_bootstrap_fallback_passes_resolved_context(tmp_path, monk
     assert seen["hosts"] == ["oneui-device"]
     assert seen["context"] is not None
     assert seen["context"].config == config.resolve()
+
+
+def test_run_bootstrap_playbook_passes_timeouts_and_shallow_copies_env(tmp_path, monkeypatch, recorded) -> None:
+    config = _site(tmp_path)
+    context = _context(config)
+    source_env = {"ANSIBLE_CONFIG": str(config), "SENTINEL": "keep"}
+    monkeypatch.setattr(boot, "resolved_env", lambda repo_root, context=None: source_env)
+    assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context) == 0
+    _, galaxy_kwargs = next((c, k) for c, k in recorded if c[0] == "ansible-galaxy")
+    _, playbook_kwargs = _playbook_call(recorded)
+    assert galaxy_kwargs["timeout"] == boot.BOOTSTRAP_GALAXY_TIMEOUT_SEC
+    assert playbook_kwargs["timeout"] == boot.BOOTSTRAP_PLAYBOOK_TIMEOUT_SEC
+    assert playbook_kwargs["check"] is False
+    assert playbook_kwargs["env"] == source_env
+    assert playbook_kwargs["env"] is not source_env
+
+
+def test_run_bootstrap_playbook_galaxy_timeout_returns_124(tmp_path, monkeypatch, capsys) -> None:
+    context = _context(_site(tmp_path))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", lambda *argv: pytest.fail("must not run after galaxy timeout"))
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context) == 124
+    assert len(calls) == 1 and calls[0][0] == "ansible-galaxy"
+    assert (
+        capsys.readouterr().err == f"ERROR: ansible-galaxy did not finish within {boot.BOOTSTRAP_GALAXY_TIMEOUT_SEC}s\n"
+    )
+
+
+def test_run_bootstrap_playbook_galaxy_oserror_returns_1(tmp_path, monkeypatch, capsys) -> None:
+    context = _context(_site(tmp_path))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        raise OSError("galaxy not found")
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", lambda *argv: pytest.fail("must not run after galaxy OSError"))
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context) == 1
+    assert len(calls) == 1 and calls[0][0] == "ansible-galaxy"
+    assert capsys.readouterr().err == "ERROR: failed to run ansible-galaxy: galaxy not found\n"
+
+
+def test_run_bootstrap_playbook_galaxy_called_process_error_propagates(tmp_path, monkeypatch) -> None:
+    context = _context(_site(tmp_path))
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(2, cmd)
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", lambda *argv: pytest.fail("must not run after galaxy failure"))
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context)
+
+
+def test_run_bootstrap_playbook_playbook_timeout_returns_124(tmp_path, monkeypatch, capsys) -> None:
+    context = _context(_site(tmp_path))
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ansible-galaxy":
+            return type("R", (), {"returncode": 0})()
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", lambda *argv: list(argv))
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context) == 124
+    assert (
+        capsys.readouterr().err
+        == f"ERROR: bootstrap.yml did not finish within {boot.BOOTSTRAP_PLAYBOOK_TIMEOUT_SEC}s\n"
+    )
+
+
+def test_run_bootstrap_playbook_playbook_oserror_returns_1(tmp_path, monkeypatch, capsys) -> None:
+    context = _context(_site(tmp_path))
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ansible-galaxy":
+            return type("R", (), {"returncode": 0})()
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", lambda *argv: ["sudo-secretspec", *argv])
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context) == 1
+    assert capsys.readouterr().err == "ERROR: failed to run sudo-secretspec: permission denied\n"
+
+
+def test_run_bootstrap_playbook_playbook_oserror_empty_command_fallback(tmp_path, monkeypatch, capsys) -> None:
+    context = _context(_site(tmp_path))
+
+    def fake_run(cmd, **kwargs):
+        if cmd and cmd[0] == "ansible-galaxy":
+            return type("R", (), {"returncode": 0})()
+        cmd.clear()
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", lambda *argv: list(argv))
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context) == 1
+    assert capsys.readouterr().err == "ERROR: failed to run ansible-playbook: exec failed\n"
+
+
+@pytest.mark.parametrize("exc", [BoundaryUnavailable("broker down"), ValueError("bad selector")])
+def test_run_bootstrap_playbook_propagates_secretspec_errors(tmp_path, monkeypatch, exc) -> None:
+    context = _context(_site(tmp_path))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return type("R", (), {"returncode": 0})()
+
+    def raise_exc(*_argv):
+        raise exc
+
+    monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
+    monkeypatch.setattr(boot, "secretspec_run", raise_exc)
+    monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    with pytest.raises(type(exc), match=str(exc)):
+        boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context)
+    assert len(calls) == 1 and calls[0][0] == "ansible-galaxy"
