@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -33,10 +34,26 @@ from pathlib import Path
 
 RELEASES_REPO = "open-telemetry/opentelemetry-collector-releases"
 _VERSION = re.compile(r"^[0-9]+(?:[.][0-9]+)+$")
+_MAX_DOWNLOAD_TIMEOUT_SECONDS = 86400
+_MAX_RESOLVE_TIMEOUT_SECONDS = 3600
 
 
 class ArtifactError(RuntimeError):
     """The collector artifact failed a download, integrity, or architecture check."""
+
+
+def _validate_timeout(value: object, *, maximum: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ArtifactError(f"{label} must be an integer, got {value!r}")
+    if not 1 <= value <= maximum:
+        raise ArtifactError(f"{label} must be between 1 and {maximum} seconds, got {value}")
+    return value
+
+
+def _validate_version(version: object) -> str:
+    if not isinstance(version, str) or not _VERSION.fullmatch(version):
+        raise ArtifactError(f"version must be a dotted version string, got {version!r}")
+    return version
 
 
 def sha256_file(path: Path) -> str:
@@ -56,7 +73,15 @@ def _github_token() -> str:
     if gh is None:
         return ""
     try:
-        done = subprocess.run([gh, "auth", "token"], check=False, capture_output=True, text=True, timeout=10)
+        done = subprocess.run(
+            [gh, "auth", "token"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return done.stdout.strip() if done.returncode == 0 else ""
@@ -64,6 +89,11 @@ def _github_token() -> str:
 
 def resolve_latest_version(timeout_seconds: int = 30) -> str:
     """The newest published (non-draft, non-prerelease) collector release, without the leading v."""
+    validated_timeout = _validate_timeout(
+        timeout_seconds,
+        maximum=_MAX_RESOLVE_TIMEOUT_SECONDS,
+        label="release lookup timeout",
+    )
     url = f"https://api.github.com/repos/{RELEASES_REPO}/releases/latest"
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "stayturgid-otelcol-cache/1"}
     token = _github_token()
@@ -72,12 +102,17 @@ def resolve_latest_version(timeout_seconds: int = 30) -> str:
     request = urllib.request.Request(url, headers=headers)
     try:
         # Fixed https GitHub API URL.
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:  # nosemgrep  # nosec B310
-            tag = str(json.loads(response.read().decode("utf-8")).get("tag_name", ""))
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+        with urllib.request.urlopen(request, timeout=validated_timeout) as response:  # nosemgrep  # nosec B310
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError, urllib.error.URLError) as exc:
         raise ArtifactError(f"could not resolve the latest {RELEASES_REPO} release: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ArtifactError(f"could not resolve the latest {RELEASES_REPO} release: expected JSON object")
+    tag = payload.get("tag_name")
+    if not isinstance(tag, str):
+        raise ArtifactError(f"latest {RELEASES_REPO} tag_name must be a string, got {type(tag).__name__}")
     version = tag.removeprefix("v")
-    if not _VERSION.match(version):
+    if not _VERSION.fullmatch(version):
         raise ArtifactError(f"latest {RELEASES_REPO} tag {tag!r} is not a dotted version")
     return version
 
@@ -162,12 +197,22 @@ def _download_aria2(url: str, destination: Path, timeout_seconds: int) -> None:
         url,
     ]
     try:
-        completed = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout_seconds)
+        completed = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+        )
     except subprocess.TimeoutExpired as exc:
         raise ArtifactError(
             f"download of {destination.name} did not finish within {timeout_seconds}s. "
             f"The transfer was stopped. {_kept(destination)}"
         ) from exc
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError) as exc:
+        raise ArtifactError(f"download of {destination.name} failed. {_kept(destination)} {exc}") from exc
     sidecar = Path(str(destination) + ".aria2")
     if completed.returncode != 0 or not destination.is_file() or sidecar.exists():
         detail = (completed.stderr or completed.stdout or f"aria2c exit {completed.returncode}").strip()
@@ -262,15 +307,21 @@ def _verify_archive(archive: Path) -> None:
 
 def _download_window(timeout_seconds: int | None) -> int:
     if timeout_seconds is not None:
-        return timeout_seconds
+        return _validate_timeout(
+            timeout_seconds,
+            maximum=_MAX_DOWNLOAD_TIMEOUT_SECONDS,
+            label="download time window",
+        )
     raw = os.environ.get("STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS", "1800")
     try:
         window = int(raw)
     except ValueError as exc:
-        raise ArtifactError(f"STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS is not an integer: {raw}") from exc
-    if window <= 0:
-        raise ArtifactError(f"download time window must be positive, got {window}")
-    return window
+        raise ArtifactError(f"STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS is not an integer: {raw!r}") from exc
+    return _validate_timeout(
+        window,
+        maximum=_MAX_DOWNLOAD_TIMEOUT_SECONDS,
+        label="download time window",
+    )
 
 
 def ensure_cached(
@@ -283,13 +334,15 @@ def ensure_cached(
     if architecture != "linux_arm64":
         raise ArtifactError(f"unsupported archive architecture: {architecture!r}")
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = Path(urllib.parse.urlparse(url).path).name
+    archive_name = posixpath.basename(urllib.parse.urlparse(url).path)
     if not archive_name:
         raise ArtifactError("artifact URL has no archive filename")
+    if archive_name in {".", ".."} or "/" in archive_name or "\\" in archive_name or "\x00" in archive_name:
+        raise ArtifactError(f"artifact URL has invalid archive filename: {archive_name!r}")
+    window = _download_window(timeout_seconds)
+    cache_dir.mkdir(parents=True, exist_ok=True)
     archive = cache_dir / archive_name
     binary = cache_dir / "otelcol-contrib"
-    window = _download_window(timeout_seconds)
 
     # One writer. A deploy and anything else caching this version wait, then reuse the file.
     lock_path = cache_dir / ".fetch.lock"
@@ -327,8 +380,16 @@ def ensure_cached(
 
 def _prune_other_versions(cache_root: Path, keep: str) -> None:
     # Every release leaves ~0.5 GB (archive + unpacked binary); only the latest is ever deployed.
-    for child in cache_root.iterdir():
-        if child.is_dir() and child.name != keep and _VERSION.match(child.name):
+    try:
+        children = list(cache_root.iterdir())
+    except OSError:
+        return
+    for child in children:
+        try:
+            is_dir = not child.is_symlink() and child.is_dir()
+        except OSError:
+            continue
+        if is_dir and child.name != keep and _VERSION.fullmatch(child.name):
             shutil.rmtree(child, ignore_errors=True)
 
 
@@ -340,18 +401,18 @@ def cache_latest(
     version: str | None = None,
 ) -> dict[str, object]:
     """Cache the latest release (or ``version``, already resolved by the caller) under cache_root/<version>/."""
-    version = version or resolve_latest_version()
-    cache_dir = cache_root / version
+    resolved_version = resolve_latest_version() if version is None else _validate_version(version)
+    cache_dir = cache_root / resolved_version
     changed = ensure_cached(
-        url=archive_url(version, architecture),
+        url=archive_url(resolved_version, architecture),
         cache_dir=cache_dir,
         architecture=architecture,
         timeout_seconds=timeout_seconds,
     )
-    _prune_other_versions(cache_root, version)
+    _prune_other_versions(cache_root, resolved_version)
     return {
-        "version": version,
-        "archive": str(cache_dir / archive_name(version, architecture)),
+        "version": resolved_version,
+        "archive": str(cache_dir / archive_name(resolved_version, architecture)),
         "binary": str(cache_dir / "otelcol-contrib"),
         "changed": changed,
     }
@@ -374,6 +435,9 @@ def main(argv: list[str] | None = None) -> int:
             architecture=args.architecture,
             timeout_seconds=args.timeout,
         )
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
     except ArtifactError as exc:
         parser.error(str(exc))
     print(json.dumps(result))
