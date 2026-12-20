@@ -22,6 +22,7 @@ legacy ``OPS_ROOT/.mysite`` + ``site-*`` fallback contract are defined here once
 from __future__ import annotations
 
 import errno
+import ipaddress
 import os
 import re
 import stat
@@ -38,8 +39,15 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)")
+_ANSI_DCS_RE = re.compile(r"(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_WS_COLLAPSE_RE = re.compile(r" +")
+_ASCII_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
+_HOSTNAME_LABEL_RE = re.compile(r"\A(?!-)[A-Za-z0-9-]{1,63}(?<!-)\Z")
+_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)((?:\[[0-9A-Fa-f:.%]+\]|[^\s'\"<>\]\)])+)")
+_MACOS_ROOT_SYMLINKS = frozenset({"var", "tmp", "etc"})
 
 DEFAULT_PRIVATE_COMPANION_NAME = "site-private"
 RESERVED_PRIVATE_NAME = DEFAULT_PRIVATE_COMPANION_NAME
@@ -72,10 +80,6 @@ class _NoActiveTendcfSiteError(SiteDiscoveryError):
     """Internal marker: tendcf-ops is active without an explicit site selector."""
 
 
-class _MissingHomeError(SiteDiscoveryError):
-    """Internal marker: HOME is absent from the provided environment mapping."""
-
-
 @dataclass(frozen=True)
 class SiteSelection:
     """A selected site directory and the precedence step that selected it."""
@@ -106,6 +110,53 @@ def _is_symlink_at(target: str | Path, *, dir_fd: int | None = None) -> bool:
     return stat.S_ISLNK(st.st_mode)
 
 
+def _is_symlink_open_error(exc: OSError, part: str | Path, *, dir_fd: int | None = None) -> bool:
+    return exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)) or (
+        exc.errno == errno.ENOTDIR and _is_symlink_at(part, dir_fd=dir_fd)
+    )
+
+
+def _is_macos_system_root_symlink(part: str, st: os.stat_result, link_target: str) -> bool:
+    return (
+        sys.platform == "darwin"
+        and part in _MACOS_ROOT_SYMLINKS
+        and stat.S_ISLNK(st.st_mode)
+        and st.st_uid == 0
+        and link_target in (f"private/{part}", f"/private/{part}")
+    )
+
+
+def _open_macos_root_symlink(
+    parent_fd: int,
+    part: str,
+    *,
+    dir_flags: int,
+    label: str,
+    path: Path,
+) -> int | None:
+    if sys.platform == "darwin" and part in _MACOS_ROOT_SYMLINKS:
+        try:
+            st = os.lstat(part, dir_fd=parent_fd)
+            if not (stat.S_ISLNK(st.st_mode) and st.st_uid == 0):
+                return None
+            target = os.readlink(part, dir_fd=parent_fd)
+        except OSError:
+            return None
+        if not _is_macos_system_root_symlink(part, st, target):
+            return None
+        priv_fd = -1
+        try:
+            priv_fd = os.open("private", dir_flags, dir_fd=parent_fd)
+            return os.open(part, dir_flags, dir_fd=priv_fd)
+        except OSError as exc:
+            raise SiteDiscoveryError(
+                f"{label} must not have a symlink ancestor (cannot open /private/{part}): {path}"
+            ) from exc
+        finally:
+            _safe_close(priv_fd)
+    return None
+
+
 def _reject_forbidden_chars(text: str, *, label: str) -> None:
     if "\x00" in text:
         raise SiteDiscoveryError(f"{label} contains a NUL byte")
@@ -122,20 +173,123 @@ def _validate_entry_name(name: str, *, label: str) -> None:
         raise SiteDiscoveryError(f"Invalid {label}: {name!r}")
 
 
+def _valid_ip(address: str) -> bool:
+    if not address or address != address.strip():
+        return False
+    try:
+        ipaddress.ip_address(address)
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_hostname(name: str) -> bool:
+    if not name or len(name) > 255 or name != name.strip():
+        return False
+    trimmed = name[:-1] if name.endswith(".") else name
+    if not trimmed:
+        return False
+    return all(_HOSTNAME_LABEL_RE.fullmatch(label) for label in trimmed.split("."))
+
+
+def _split_host_port(authority: str) -> tuple[str, int | None] | None:
+    if not authority:
+        return None
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1:
+            return None
+        host = authority[1:end]
+        if not _valid_ip(host):
+            return None
+        remainder = authority[end + 1 :]
+        if not remainder:
+            return host, None
+        if not remainder.startswith(":"):
+            return None
+        port_str = remainder[1:]
+    elif ":" in authority:
+        host, _sep, port_str = authority.partition(":")
+        if ":" in port_str or not (_valid_ip(host) or _valid_hostname(host)):
+            return None
+    else:
+        if not (_valid_ip(authority) or _valid_hostname(authority)):
+            return None
+        return authority, None
+    if not _ASCII_DIGITS_RE.fullmatch(port_str) or len(port_str) > 5:
+        return None
+    port = int(port_str)
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def _looks_like_explicit_host(host: str) -> bool:
+    return "." in host or host.lower() == "localhost" or _valid_ip(host)
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    rest = match.group(2)
+    cut = len(rest)
+    for sep in ("?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < cut:
+            cut = idx
+    without_qf = rest[:cut]
+    slash_idx = without_qf.find("/")
+    if slash_idx == -1:
+        authority = without_qf
+        path = ""
+    else:
+        authority = without_qf[:slash_idx]
+        path = without_qf[slash_idx:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    elif ":" in authority and "@" in path:
+        auth_parsed = _split_host_port(authority)
+        start = 0
+        while True:
+            at_idx = path.find("@", start)
+            if at_idx == -1:
+                break
+            before_at = path[:at_idx]
+            after_at = path[at_idx + 1 :]
+            cand_slash = after_at.find("/")
+            cand_authority = after_at if cand_slash == -1 else after_at[:cand_slash]
+            cand_path = "" if cand_slash == -1 else after_at[cand_slash:]
+            cand_parsed = _split_host_port(cand_authority)
+            if cand_parsed is not None:
+                cand_host, cand_port = cand_parsed
+                if auth_parsed is None or (
+                    not _looks_like_explicit_host(auth_parsed[0])
+                    and (before_at != "/" or _looks_like_explicit_host(cand_host) or cand_port is not None)
+                ):
+                    authority = cand_authority
+                    path = cand_path
+                    break
+            start = at_idx + 1
+    return f"{scheme}{authority}{path}"
+
+
 def _sanitize_terminal_text(value: str) -> str:
-    """Strip ANSI OSC/CSI escape sequences and forbidden Unicode control/format characters."""
+    """Strip ANSI escape sequences, forbidden controls, and URL userinfo/query/fragment."""
 
     cleaned = _ANSI_OSC_RE.sub("", value)
+    cleaned = _ANSI_DCS_RE.sub("", cleaned)
     cleaned = _ANSI_CSI_RE.sub("", cleaned)
-    return "".join(ch for ch in cleaned if unicodedata.category(ch) not in _FORBIDDEN_UNICODE_CATEGORIES)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif unicodedata.category(ch) not in _FORBIDDEN_UNICODE_CATEGORIES:
+            out.append(ch)
+    cleaned = _WS_COLLAPSE_RE.sub(" ", "".join(out))
+    return _URL_RE.sub(_redact_url_match, cleaned)
 
 
-def _home_dir(env: Mapping[str, str]) -> Path:
-    if "HOME" not in env:
-        raise _MissingHomeError("HOME must be set to a non-empty absolute path")
-    raw = env.get("HOME")
-    if raw is None:
-        raise _MissingHomeError("HOME must be set to a non-empty absolute path")
+def _validate_home_raw(raw: object) -> Path:
     if not isinstance(raw, str) or not raw:
         raise SiteDiscoveryError("HOME must be set to a non-empty absolute path")
     _reject_forbidden_chars(raw, label="HOME")
@@ -145,6 +299,17 @@ def _home_dir(env: Mapping[str, str]) -> Path:
     if not candidate.is_absolute():
         raise SiteDiscoveryError(f"HOME must be an absolute path: {raw!r}")
     return candidate
+
+
+def _home_dir(env: Mapping[str, str]) -> Path:
+    if "HOME" not in env:
+        try:
+            fallback = Path.home()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SiteDiscoveryError(f"HOME must be set to a non-empty absolute path: {exc}") from exc
+        raw_fallback: object = str(fallback) if isinstance(fallback, Path) else fallback
+        return _validate_home_raw(raw_fallback)
+    return _validate_home_raw(env["HOME"])
 
 
 def _safe_resolve(path: Path, *, label: str, strict: bool = False) -> Path:
@@ -184,7 +349,7 @@ def expand_user_path(
     *,
     label: str = "path",
 ) -> Path:
-    """Expand ``~`` / ``~/...`` against ``environ['HOME']``; reject invalid characters and ``~otheruser``."""
+    """Expand ``~`` / ``~/...`` against ``environ['HOME']`` (else ``Path.home()`` when absent); reject ``..`` and ``~user``."""
 
     env = _env_map(environ)
     if not isinstance(raw, str) or not raw:
@@ -198,10 +363,15 @@ def expand_user_path(
         rest = raw[2:]
         if not rest or rest.startswith("/") or rest.startswith("\\"):
             raise SiteDiscoveryError(f"Malformed tilde path in {label}: {raw!r}")
+        if ".." in Path(rest).parts:
+            raise SiteDiscoveryError(f"{label} must not contain '..': {raw!r}")
         return _home_dir(env) / rest
     if raw.startswith("~"):
         raise SiteDiscoveryError(f"Unsupported tilde user expansion in {label}: {raw!r}")
-    return Path(raw)
+    candidate = Path(raw)
+    if ".." in candidate.parts:
+        raise SiteDiscoveryError(f"{label} must not contain '..': {raw!r}")
+    return candidate
 
 
 def _has_explicit_legacy_ops_root(env: Mapping[str, str]) -> bool:
@@ -261,7 +431,8 @@ def active_site_config_path(environ: Mapping[str, str] | None = None) -> Path:
 
     env = _env_map(environ)
     raw = env.get("XDG_CONFIG_HOME", "")
-    if raw and "\x00" not in raw:
+    if raw:
+        _reject_forbidden_chars(raw, label="XDG_CONFIG_HOME")
         candidate = Path(raw)
         if candidate.is_absolute():
             return candidate / "tendcf" / "active-site"
@@ -277,21 +448,20 @@ def _open_parent_dir_nofollow(path: Path, *, label: str, missing_ok: bool) -> in
         raise SiteDiscoveryError(f"{label} path must not contain '..': {path}")
 
     dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
-    if path.is_absolute():
+    is_absolute = path.is_absolute()
+    if is_absolute:
         anchor = path.anchor or "/"
-        ancestors = path.parts[1:-1]
+        ancestors = [part for part in path.parts[1:-1] if part and part != "."]
     else:
         anchor = "."
-        ancestors = path.parts[:-1]
+        ancestors = [part for part in path.parts[:-1] if part and part != "."]
 
     try:
         dir_fd = os.open(anchor, dir_flags)
     except OSError as exc:
         raise SiteDiscoveryError(f"Cannot open base directory for {label} {path}: {exc}") from exc
 
-    for part in ancestors:
-        if not part or part == ".":
-            continue
+    for idx, part in enumerate(ancestors):
         try:
             next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -300,12 +470,26 @@ def _open_parent_dir_nofollow(path: Path, *, label: str, missing_ok: bool) -> in
                 return None
             raise
         except OSError as exc:
-            is_symlink = exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)) or (
-                exc.errno == errno.ENOTDIR and _is_symlink_at(part, dir_fd=dir_fd)
-            )
-            _safe_close(dir_fd)
-            if is_symlink:
+            if _is_symlink_open_error(exc, part, dir_fd=dir_fd):
+                if is_absolute and idx == 0:
+                    try:
+                        mac_fd = _open_macos_root_symlink(
+                            dir_fd,
+                            part,
+                            dir_flags=dir_flags,
+                            label=label,
+                            path=path,
+                        )
+                    except BaseException:
+                        _safe_close(dir_fd)
+                        raise
+                    if mac_fd is not None:
+                        _safe_close(dir_fd)
+                        dir_fd = mac_fd
+                        continue
+                _safe_close(dir_fd)
                 raise SiteDiscoveryError(f"{label} must not have a symlink ancestor: {path}") from exc
+            _safe_close(dir_fd)
             if exc.errno == errno.ENOTDIR:
                 raise SiteDiscoveryError(f"{label} parent is not a directory: {path}") from exc
             raise SiteDiscoveryError(f"Cannot inspect {label} parent directory {path}: {exc}") from exc
@@ -787,17 +971,27 @@ def _step_or_create_dir_nofollow(
     path: Path,
     dir_flags: int,
     is_leaf: bool,
+    allow_macos_root_symlink: bool = False,
 ) -> int:
     kind = "private companion" if is_leaf else "private companion parent"
+    label = "Private companion" if is_leaf else "Private companion path"
     created = False
     try:
         return os.open(part, dir_flags, dir_fd=parent_fd)
     except FileNotFoundError:
         pass
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)) or (
-            exc.errno == errno.ENOTDIR and _is_symlink_at(part, dir_fd=parent_fd)
-        ):
+        if _is_symlink_open_error(exc, part, dir_fd=parent_fd):
+            if allow_macos_root_symlink and not is_leaf:
+                mac_fd = _open_macos_root_symlink(
+                    parent_fd,
+                    part,
+                    dir_flags=dir_flags,
+                    label=label,
+                    path=path,
+                )
+                if mac_fd is not None:
+                    return mac_fd
             if is_leaf:
                 raise SiteDiscoveryError(f"Private companion must not be a symlink: {path}") from exc
             raise SiteDiscoveryError(f"Private companion path must not have a symlink ancestor: {path}") from exc
@@ -816,9 +1010,7 @@ def _step_or_create_dir_nofollow(
     try:
         child_fd = os.open(part, dir_flags, dir_fd=parent_fd)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)) or (
-            exc.errno == errno.ENOTDIR and _is_symlink_at(part, dir_fd=parent_fd)
-        ):
+        if _is_symlink_open_error(exc, part, dir_fd=parent_fd):
             if is_leaf:
                 raise SiteDiscoveryError(f"Private companion must not be a symlink: {path}") from exc
             raise SiteDiscoveryError(f"Private companion path must not have a symlink ancestor: {path}") from exc
@@ -847,12 +1039,13 @@ def _ensure_private_dir(path: Path, *, enforce_strict: bool) -> Path:
     _validate_entry_name(path.name, label="private companion name")
 
     dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
-    if path.is_absolute():
+    is_absolute = path.is_absolute()
+    if is_absolute:
         anchor = path.anchor or "/"
-        ancestors = path.parts[1:-1]
+        ancestors = [part for part in path.parts[1:-1] if part and part != "."]
     else:
         anchor = "."
-        ancestors = path.parts[:-1]
+        ancestors = [part for part in path.parts[:-1] if part and part != "."]
 
     parent_fd = -1
     leaf_fd = -1
@@ -862,15 +1055,14 @@ def _ensure_private_dir(path: Path, *, enforce_strict: bool) -> Path:
         except OSError as exc:
             raise SiteDiscoveryError(f"Cannot open base directory for private companion {path}: {exc}") from exc
 
-        for part in ancestors:
-            if not part or part == ".":
-                continue
+        for idx, part in enumerate(ancestors):
             next_fd = _step_or_create_dir_nofollow(
                 part,
                 parent_fd=parent_fd,
                 path=path,
                 dir_flags=dir_flags,
                 is_leaf=False,
+                allow_macos_root_symlink=(is_absolute and idx == 0),
             )
             _safe_close(parent_fd)
             parent_fd = next_fd
@@ -967,17 +1159,6 @@ def reject_private_companion_overlay(
         private_dir = _safe_resolve(private_companion_path(env, site_dir=resolved), label="private companion")
     except _NoActiveTendcfSiteError:
         return
-    except _MissingHomeError:
-        raw_priv = env.get("STAYTURGID_PRIVATE_DIR", "").strip()
-        if not raw_priv:
-            return
-        configured = expand_user_path(raw_priv, env, label="STAYTURGID_PRIVATE_DIR")
-        if configured.is_absolute():
-            private_dir = _safe_resolve(configured, label="STAYTURGID_PRIVATE_DIR")
-        elif "TENDCF_OPS_ROOT" in env or _has_explicit_legacy_ops_root(env):
-            private_dir = _safe_resolve(ops_root(env) / configured, label="STAYTURGID_PRIVATE_DIR")
-        else:
-            raise
     if _paths_equal_or_samefile(resolved, private_dir):
         raise SiteDiscoveryError(
             f"Selected site overlay {resolved} is reserved for the private companion. "
