@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -192,13 +193,16 @@ _REDIRECT_KEYS = frozenset(
 _MULTIPART_AUTH_SCHEMES = frozenset({"digest", "hawk", "aws4-hmac-sha256", "oauth", "signature"})
 
 
+_FORBIDDEN_HOME_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
 def _validate_home_path(val: object) -> str:
     if type(val) is not str:
         raise ValueError("HOME must be a string")
     if not val or len(val) > _MAX_PATH_LEN:
         raise ValueError("HOME must be non-empty and within path limit")
-    if "\x00" in val or "\r" in val or "\n" in val:
-        raise ValueError("HOME contains control characters")
+    if any(unicodedata.category(ch) in _FORBIDDEN_HOME_CATEGORIES for ch in val):
+        raise ValueError("HOME contains control or format characters")
     if not os.path.isabs(val):
         raise ValueError("HOME must be absolute")
     if ".." in val.split("/"):
@@ -845,6 +849,23 @@ def _is_kv_pair_start(text: str, pos: int) -> tuple[bool, int]:
     return False, -1
 
 
+def _consume_unquoted_auth_token(text: str, pos: int) -> int:
+    """Advance through an unquoted auth token, keeping literal `[REDACTED]` intact."""
+    n = len(text)
+    j = pos
+    while j < n:
+        if text[j] == "[" and text.startswith("[REDACTED]", j):
+            j += 10
+            continue
+        if text[j] in _UNQUOTED_AUTH_STOP:
+            break
+        if text[j] == "\\" and j + 1 < n and text[j + 1] != "\n":
+            j += 2
+            continue
+        j += 1
+    return j
+
+
 def _consume_auth_value(text: str, pos: int, key_quote: str) -> int:
     n = len(text)
     j = pos
@@ -854,11 +875,7 @@ def _consume_auth_value(text: str, pos: int, key_quote: str) -> int:
         return _consume_quoted(text, j)
     # Read first token (scheme or single credential).
     tok_start = j
-    while j < n and text[j] not in _UNQUOTED_AUTH_STOP:
-        if text[j] == "\\" and j + 1 < n and text[j + 1] != "\n":
-            j += 2
-            continue
-        j += 1
+    j = _consume_unquoted_auth_token(text, j)
     first_tok = text[tok_start:j]
     if key_quote:
         # Inside JSON/dict quoted value without opening quote at value start.
@@ -886,11 +903,7 @@ def _consume_auth_value(text: str, pos: int, key_quote: str) -> int:
                 if k < n and text[k] in ('"', "'"):
                     k = _consume_quoted(text, k)
                 else:
-                    while k < n and text[k] not in _UNQUOTED_AUTH_STOP:
-                        if text[k] == "\\" and k + 1 < n and text[k + 1] != "\n":
-                            k += 2
-                            continue
-                        k += 1
+                    k = _consume_unquoted_auth_token(text, k)
                 j = k
                 nxt = k
                 while nxt < n and text[nxt] in (" ", "\t"):
@@ -909,12 +922,7 @@ def _consume_auth_value(text: str, pos: int, key_quote: str) -> int:
     if sp < n and text[sp] in ('"', "'"):
         return _consume_quoted(text, sp)
     # Stop before another header like `Proxy-Authorization:` or `Host:`.
-    k = sp
-    while k < n and text[k] not in _UNQUOTED_AUTH_STOP:
-        if text[k] == "\\" and k + 1 < n and text[k + 1] != "\n":
-            k += 2
-            continue
-        k += 1
+    k = _consume_unquoted_auth_token(text, sp)
     if k > sp and text[k - 1] == ":" and k < n and text[k] in (" ", "\t"):
         return j
     return k
@@ -1251,7 +1259,7 @@ def _scrub_plain_span(span: str, *, depth: int) -> str:
         tok = span[start:i]
         # Preserve trailing unmatched closing delimiters outside the token.
         trail = ""
-        while tok and tok[-1] in (")", "]", "}"):
+        while tok and tok[-1] in (")", "]", "}") and not tok.endswith("[REDACTED]"):
             trail = tok[-1] + trail
             tok = tok[:-1]
         out.append(_scrub_bare_token(tok, depth=depth))
@@ -1310,7 +1318,7 @@ def _scrub_urls_and_params(text: str, *, depth: int = 0) -> str:
         tail_delim = ""
         raw_body = text[s_end:url_end]
         if "?" in raw_body or "#" in raw_body:
-            while raw_body and raw_body[-1] in (")", "]", "}"):
+            while raw_body and raw_body[-1] in (")", "]", "}") and not raw_body.endswith("[REDACTED]"):
                 tail_delim = raw_body[-1] + tail_delim
                 raw_body = raw_body[:-1]
         out.append(text[s_start:s_end])

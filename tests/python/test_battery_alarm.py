@@ -609,6 +609,36 @@ def test_secret_probes_all_redacted():
         cleaned = alarm._sanitize_log_text(raw)
         for needle in forbidden:
             assert needle not in cleaned, f"leaked {needle!r} from {raw!r} -> {cleaned!r}"
+        again = alarm._sanitize_log_text(cleaned)
+        assert again == cleaned, f"non-idempotent: {cleaned!r} -> {again!r}"
+
+
+def test_sanitizer_bracket_idempotency():
+    s_tok = "T" + "OK_7kR"
+    cases = [
+        ("[" + _hdr("", "Bear" + "er ", s_tok) + "]", s_tok),
+        (_hdr("", "", "[REDACTED]"), s_tok),
+        ("[" + _hdr("", "Bear" + "er ", "[REDACTED]") + "]", s_tok),
+        (_hdr("", "", "[REDACTED] " + s_tok), s_tok),
+        (_hdr("", "Bear" + "er ", s_tok) + "]", s_tok),
+        ("[https://example.com/?token=" + s_tok + "]", s_tok),
+        ("[?token=" + s_tok + "]", s_tok),
+        ("token=" + s_tok + "]", s_tok),
+        ("token=[REDACTED])]", s_tok),
+        ("https://example.com/?token=" + s_tok + ")]", s_tok),
+        ("https://example.com/?token=secret[REDACTED]", "secret"),
+        ("https://example.com/?token=[REDACTED]secret", "secret"),
+        (_hdr("", "", s_tok + "[REDACTED]"), s_tok),
+        (_hdr("", "", "Digest user=a, resp=[REDACTED]"), s_tok),
+        ("[" + _u("https", "u", s_tok, "example.com", "/?api_key=" + s_tok) + "]", s_tok),
+    ]
+    for raw, forbidden in cases:
+        once = alarm._sanitize_log_text(raw)
+        twice = alarm._sanitize_log_text(once)
+        assert forbidden not in once, f"leaked {forbidden!r} from {raw!r} -> {once!r}"
+        assert twice == once, f"non-idempotent: {raw!r} -> {once!r} -> {twice!r}"
+    assert alarm._sanitize_log_text("[" + _hdr("", "Bear" + "er ", s_tok) + "]").endswith("]]")
+    assert alarm._sanitize_log_text("[https://example.com/?token=" + s_tok + "]").endswith("]]")
 
 
 def test_ansi_and_control_probes():
@@ -1066,7 +1096,24 @@ def test_resolve_home_fallback_and_fail_closed():
     absent = alarm._resolve_home({})
     assert _os.path.isabs(absent) and ".." not in absent.split("/")
     assert alarm._resolve_home({"HOME": "/data/data/com.termux/files/home"}) == "/data/data/com.termux/files/home"
-    for bad in ("", "relative/home", "/a/../b", "/a\x00b", "/a\nb", "/" + "x" * 5000, 123):
+    for bad in (
+        "",
+        "relative/home",
+        "/a/../b",
+        "/a\x00b",
+        "/a\x07b",
+        "/a\rb",
+        "/a\nb",
+        "/a\x1bb",
+        "/a\x7fb",
+        "/a\x85b",
+        "/a\u2028b",
+        "/a\u2029b",
+        "/a\u200bb",
+        "/a\ud800b",
+        "/" + "x" * 5000,
+        123,
+    ):
         with pytest.raises(ValueError):
             alarm._resolve_home({"HOME": bad})
 
@@ -1097,11 +1144,12 @@ def test_wallpaper_and_alert_state_reject_symlinks(tmp_path, monkeypatch):
     assert outside_png.exists() and outside_state.read_text() == "15\n"
 
     # Present-invalid HOME fails closed at script import/startup.
-    env = dict(_os.environ, HOME="")
-    proc = sp.run(
-        [_sys.executable, "device/termux/py/stayturgid_battery_alarm.py"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode != 0
+    for bad_home in ("", "/a\x07b", "/a\x1bb", "/a\x7fb", "/a\x85b", "/a\u2028b", "/a\u200bb"):
+        env = dict(_os.environ, HOME=bad_home)
+        proc = sp.run(
+            [_sys.executable, "device/termux/py/stayturgid_battery_alarm.py"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode != 0, f"expected non-zero exit for HOME={bad_home!r}"
