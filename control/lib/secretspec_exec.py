@@ -69,7 +69,7 @@ TOKEN_REASON = "stayturgid firerpa mcp bearer token"
 # One secret per phone holding Termux's device-native adb key (control/lib/termux_adbkey.py),
 # restored after a reinstall so Android accepts it without a dialog. The name is
 # a fixed prefix plus the fleet host, and only get, set and add of such a name pass.
-ADBKEY_SECRET_PATTERN = re.compile(r"^TERMUX_ADBKEY_[A-Z0-9_]+$")
+ADBKEY_SECRET_PATTERN = re.compile(r"\ATERMUX_ADBKEY_[A-Z0-9_]+\Z")
 ADBKEY_ACTIONS = ("get", "set", "add")
 ADBKEY_REASON = "stayturgid termux adb key backup"
 ADBKEY_DESCRIPTION = (
@@ -133,9 +133,27 @@ def _reject_alternate_manifest(args: tuple[str, ...]) -> None:
     """
     own = args[: args.index("--")] if "--" in args else args
     for arg in own:
-        # `-fPATH` is clap's attached short form of `-f PATH`.
-        if arg in ALTERNATE_MANIFEST_FLAGS or arg.startswith(("--file=", "-f")):
+        # `-fPATH` is clap's attached short form of `-f PATH`, and clustered
+        # short flags (for example `-qf` or `-vf/alt.toml`) may bundle `-f`.
+        if (
+            arg in ALTERNATE_MANIFEST_FLAGS
+            or arg.startswith(("--file=", "-f"))
+            or (arg.startswith("-") and not arg.startswith("--") and len(arg) > 1 and "f" in arg[1:])
+        ):
             raise ValueError(f"alternate SecretSpec manifest selector {arg!r} is not allowed")
+
+
+def _validate_args(args: tuple[str, ...]) -> None:
+    """Reject empty commands, non-string arguments, and embedded NUL bytes."""
+    if not args:
+        raise ValueError("SecretSpec command cannot be empty")
+    for arg in args:
+        if not isinstance(arg, str):
+            raise ValueError(f"SecretSpec arguments must be strings, not {type(arg).__name__}")
+        if "\x00" in arg:
+            raise ValueError("SecretSpec arguments cannot contain NUL bytes")
+    if not args[0]:
+        raise ValueError("SecretSpec command cannot be empty")
 
 
 def _approved_automation(command: tuple[str, ...]) -> bool:
@@ -148,8 +166,7 @@ def secretspec_command(*args: str) -> list[str]:
 
     Only ``run -- ansible-playbook ...`` is accepted on the brokered path.
     """
-    if not args:
-        raise ValueError("SecretSpec command cannot be empty")
+    _validate_args(args)
     _reject_alternate_manifest(args)
     brokered = boundary_available()
     if not brokered and os.environ.get(ALTERNATE_MANIFEST_ENV):
@@ -162,6 +179,8 @@ def secretspec_command(*args: str) -> list[str]:
         return ["secretspec", *args]
 
     command = tuple(args[2:])
+    if not command or not command[0]:
+        raise ValueError("SecretSpec run command cannot be empty")
     if brokered:
         if not _approved_automation(command):
             raise ValueError("only ansible-playbook is approved through the boundary")
@@ -187,7 +206,7 @@ def secretspec_token_command(name: str) -> list[str]:
     did from 2026-08-01 to 2026-08-15. The fix for that is declaring and setting
     the secret through ``sudo-secretspec``, not a change here.
     """
-    if name != APPROVED_SECRET:
+    if not isinstance(name, str) or name != APPROVED_SECRET:
         raise ValueError(f"only {APPROVED_SECRET} is available through the boundary")
     if boundary_available():
         return [BOUNDARY_BIN, "get", APPROVED_SECRET, "--reason", TOKEN_REASON]
@@ -198,8 +217,10 @@ def secretspec_token_command(name: str) -> list[str]:
 
 def adbkey_secret_name(host: str) -> str:
     """``TERMUX_ADBKEY_<HOST>`` for a fleet host name (``t2e`` -> ``TERMUX_ADBKEY_T2E``)."""
+    if not isinstance(host, str) or not host.isascii() or "\x00" in host:
+        raise ValueError(f"no adb key secret name for host {host!r}")
     name = "TERMUX_ADBKEY_" + re.sub(r"[^A-Z0-9]+", "_", host.upper()).strip("_")
-    if not ADBKEY_SECRET_PATTERN.match(name) or name == "TERMUX_ADBKEY_":
+    if not ADBKEY_SECRET_PATTERN.fullmatch(name) or name == "TERMUX_ADBKEY_":
         raise ValueError(f"no adb key secret name for host {host!r}")
     return name
 
@@ -213,9 +234,9 @@ def secretspec_adbkey_command(action: str, name: str) -> list[str]:
     become a general ``get``. Without the boundary (CI) there is no vault to use,
     and no direct-secretspec fallback is offered for these.
     """
-    if action not in ADBKEY_ACTIONS:
+    if not isinstance(action, str) or action not in ADBKEY_ACTIONS:
         raise ValueError(f"only {', '.join(ADBKEY_ACTIONS)} are available for adb key secrets")
-    if not ADBKEY_SECRET_PATTERN.match(name):
+    if not isinstance(name, str) or not ADBKEY_SECRET_PATTERN.fullmatch(name):
         raise ValueError(f"only TERMUX_ADBKEY_<HOST> secrets are available here, not {name!r}")
     if not boundary_available():
         raise ValueError(f"no {BOUNDARY_BIN} boundary on this machine; the adb key backup is unavailable")
