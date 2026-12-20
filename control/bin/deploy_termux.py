@@ -15,6 +15,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLAYBOOK = REPO_ROOT / "ansible" / "playbooks" / "fleet" / "termux-userland.yml"
 REQUIREMENTS = REPO_ROOT / "ansible" / "requirements.yml"
+VERIFY_SSH_TIMEOUT_SEC = 30
+ANSIBLE_GALAXY_TIMEOUT_SEC = 180
+DEPLOY_TERMUX_TIMEOUT_SEC = 900
 # IdentityAgent=none + IdentitiesOnly=yes: never reach the 1Password agent (Touch ID prompt
 # for unrelated keys, e.g. vps-primary, t2e 2026-10-17); bare-IP/localhost targets match no Host block.
 SSH_OPTS = [
@@ -40,7 +43,7 @@ from ansible_context import (
     resolve_ansible_context,
     resolved_env,
 )
-from secretspec_exec import secretspec_run
+from secretspec_exec import BoundaryUnavailable, secretspec_run
 
 
 def ssh_target(host: str) -> str:
@@ -48,11 +51,16 @@ def ssh_target(host: str) -> str:
 
 
 def verify_ssh(target: str) -> bool:
-    result = subprocess.run(
-        ["ssh"] + SSH_OPTS + [target, "echo termux_ssh_ok"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["ssh"] + SSH_OPTS + [target, "echo termux_ssh_ok"],
+            capture_output=True,
+            text=True,
+            timeout=VERIFY_SSH_TIMEOUT_SEC,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return result.returncode == 0 and "termux_ssh_ok" in (result.stdout or "")
 
 
@@ -76,7 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Checking SSH to {target}...")
     if not verify_ssh(target):
         print(f"SSH to {target} failed — running ansible/playbooks/fleet/bootstrap.yml...")
-        rc = boot.run_bootstrap_playbook(REPO_ROOT, [args.host], context=context)
+        try:
+            rc = boot.run_bootstrap_playbook(REPO_ROOT, [args.host], context=context)
+        except BoundaryUnavailable as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
         if rc != 0:
             print(f"ERROR: bootstrap playbook failed (exit {rc})", file=sys.stderr)
             return rc
@@ -88,31 +100,60 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-    subprocess.run(
-        [
-            "ansible-galaxy",
-            "collection",
-            "install",
-            "-r",
-            str(REQUIREMENTS),
-            "-p",
-            str(context.collections_path),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        cwd=REPO_ROOT,
-    )
+    try:
+        subprocess.run(
+            [
+                "ansible-galaxy",
+                "collection",
+                "install",
+                "-r",
+                str(REQUIREMENTS),
+                "-p",
+                str(context.collections_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            cwd=REPO_ROOT,
+            timeout=ANSIBLE_GALAXY_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"ERROR: ansible-galaxy did not finish within {ANSIBLE_GALAXY_TIMEOUT_SEC}s",
+            file=sys.stderr,
+        )
+        return 124
+    except OSError as exc:
+        print(f"ERROR: failed to run ansible-galaxy: {exc}", file=sys.stderr)
+        return 1
 
-    rc = subprocess.run(
-        secretspec_run(
+    try:
+        command = secretspec_run(
             "ansible-playbook",
             str(PLAYBOOK),
             "--limit",
             args.host,
-        ),
-        env=resolved_env(REPO_ROOT),
-        cwd=REPO_ROOT,
-    ).returncode
+        )
+    except BoundaryUnavailable as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        rc = subprocess.run(
+            command,
+            env=dict(resolved_env(REPO_ROOT)),
+            cwd=REPO_ROOT,
+            timeout=DEPLOY_TERMUX_TIMEOUT_SEC,
+            check=False,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        print(
+            f"ERROR: {PLAYBOOK.name} did not finish within {DEPLOY_TERMUX_TIMEOUT_SEC}s",
+            file=sys.stderr,
+        )
+        return 124
+    except OSError as exc:
+        print(f"ERROR: failed to run {command[0]}: {exc}", file=sys.stderr)
+        return 1
     if rc == 0:
         print(f"Done. Verify: ssh {target} '~/.stayturgid/bin/stayturgid_repair.py'")
     return rc
@@ -125,6 +166,9 @@ if __name__ == "__main__":
         print("interrupted", file=sys.stderr)
         sys.exit(130)
     except AnsibleConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except BoundaryUnavailable as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     except subprocess.CalledProcessError as exc:
