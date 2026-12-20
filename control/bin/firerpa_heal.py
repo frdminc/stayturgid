@@ -18,6 +18,7 @@ import argparse
 import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -146,7 +147,14 @@ def shizuku_start_withheld(reply: str) -> bool:
 
 def note_shizuku_auth(host: str, unanswered: bool) -> None:
     """Log the withheld-start warning once per state change, not every run."""
-    path = os.path.join(LOG_ROOT, "state", "firerpa-heal", host + ".shizuku-auth")
+    if not host or "/" in host or "\\" in host or "\x00" in host or ".." in host or host == ".":
+        _log(WARNING, "Refusing shizuku-auth state update for invalid host: %r" % (host,))
+        return
+    state_dir = os.path.join(LOG_ROOT, "state", "firerpa-heal")
+    path = os.path.join(state_dir, host + ".shizuku-auth")
+    if os.path.dirname(os.path.realpath(path)) != os.path.realpath(state_dir):
+        _log(WARNING, "Refusing shizuku-auth state update outside state dir for host: %r" % (host,))
+        return
     state = "unanswered" if unanswered else "ok"
     try:
         with open(path) as f:
@@ -155,10 +163,27 @@ def note_shizuku_auth(host: str, unanswered: bool) -> None:
         previous = "ok"
     if state == previous:
         return
+    tmp_path: str | None = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            f.write(state)
+        os.makedirs(state_dir, exist_ok=True)
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=state_dir,
+                prefix=".shizuku-auth-",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
+                f.write(state)
+                f.flush()
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
     except OSError:
         pass
     if unanswered:
@@ -197,12 +222,12 @@ def heal_device(host: str, port: int = 65000) -> dict[str, str]:
     results = {}
     try:
         d = Device(host, port=port, certificate=certificate_path())
+        server_info = d.server_info()
     except Exception as e:
         err = str(e)[:80]
         _log(ERR, "Cannot connect to FIRERPA on %s:%s: %s" % (host, port, err))
         return {"firerpa": "unreachable", "error": err}
 
-    server_info = d.server_info()
     _log(INFO, "%s: FIRERPA v%s uptime=%ss" % (host, server_info.version, server_info.uptime))
 
     sshd_alive = is_sshd_alive(d)
