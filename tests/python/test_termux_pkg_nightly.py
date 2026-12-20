@@ -609,3 +609,192 @@ def test_no_temp_dir_still_runs_the_upgrade(monkeypatch, tmp_path):
     assert code == 0 and "command" in seen, "ansible-playbook still ran"
     assert not any("stayturgid_termux_pkg_result_dir" in a for a in seen["command"])
     assert rows["result"] == [] and rows["run"] == []
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    import json
+
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_end_to_end_jsonl_emission_and_human_log_preserved(monkeypatch, tmp_path):
+    """Unmocked stats writers emit result/error/run JSONL on ok/changed/failed/unreachable
+    while keeping the human-readable .log intact (#310)."""
+    import json
+
+    from control.lib import stats as stats_pkg
+
+    stdout = (
+        'fatal: [hd8]: UNREACHABLE! => {"msg": "timed out", "unreachable": true}\n'
+        "...ignoring\n"
+        'fatal: [s24]: FAILED! => {"msg": "dpkg interrupted"}\n'
+        "PLAY RECAP ***\n"
+        "hd8 : ok=4 changed=0 unreachable=0 failed=0 ignored=4\n"
+        "p7a : ok=7 changed=1 unreachable=0 failed=0\n"
+        "s24 : ok=2 changed=0 unreachable=0 failed=1\n"
+        "t2e : ok=7 changed=0 unreachable=0 failed=0\n"
+    )
+    files = {
+        "p7a": {
+            "changed": True,
+            "upgraded_packages": ["openssh 10.2p1-1", "curl 8.12.1"],
+            "index_update_failed": False,
+            "started": "2026-10-09T08:15:00Z",
+            "finished": "2026-10-09T08:16:30Z",
+        },
+        "t2e": {
+            "changed": False,
+            "upgraded_packages": [],
+            "index_update_failed": False,
+            "started": "2026-10-09T08:16:31Z",
+            "finished": "2026-10-09T08:16:40Z",
+        },
+    }
+
+    def fake_run(command, **kwargs):
+        extra = [json.loads(a) for a in command if a.startswith("{") and "stayturgid_termux_pkg_result_dir" in a]
+        result_dir = Path(extra[0]["stayturgid_termux_pkg_result_dir"])
+        for host, data in files.items():
+            (result_dir / f"{host}.json").write_text(json.dumps({"host": host, **data}), encoding="utf-8")
+        return _Result(2, stdout=stdout)
+
+    context = AnsibleContext(
+        config=tmp_path / "site" / "ansible.cfg",
+        inventory=tmp_path / "site" / "inventory" / "hosts.yml",
+        collections_path=tmp_path / "collections",
+        source="site overlay",
+    )
+    notices: list[str] = []
+    log_path = tmp_path / "logs" / "termux-pkg-nightly.log"
+    monkeypatch.setattr(nightly, "resolve_ansible_context", lambda repo: context)
+    monkeypatch.setattr(nightly, "resolved_env", lambda repo: {"PATH": "/usr/bin:/bin"})
+    monkeypatch.setattr(nightly, "require_inventory", lambda selected: None)
+    monkeypatch.setattr(nightly, "LOG_DIR", log_path.parent)
+    monkeypatch.setattr(nightly, "LOG", log_path)
+    monkeypatch.setattr(nightly, "STATE_PATH", tmp_path / "state" / "termux-pkg-nightly.json")
+    monkeypatch.setattr(nightly, "trim_log", lambda: None)
+    monkeypatch.setattr(nightly, "CHECK_UPDATES", Path("/nonexistent/check_termux_pkg_updates.py"))
+    monkeypatch.setattr(nightly.subprocess, "run", fake_run)
+    monkeypatch.setattr(nightly.hermes_notify, "notify", lambda title, msg: notices.append(msg) or True)
+
+    assert nightly.main([]) == 1
+
+    jsonl_path = stats_pkg.termux_pkg_path()
+    rows = _read_jsonl(jsonl_path)
+    assert all(str(r.get("ts", "")).endswith("Z") for r in rows)
+
+    errors = {r["host"]: r for r in rows if r["type"] == "termux_pkg_error"}
+    assert set(errors) == {"hd8", "s24"}
+    assert errors["hd8"]["phase"] == "unreachable" and "timed out" in errors["hd8"]["error"]
+    assert errors["s24"]["phase"] == "upgrade" and "dpkg interrupted" in errors["s24"]["error"]
+    assert errors["hd8"]["rc"] == 2 and errors["s24"]["rc"] == 2
+
+    results = {r["host"]: r for r in rows if r["type"] == "termux_pkg_result"}
+    assert {h: r["status"] for h, r in results.items()} == {
+        "hd8": "unreachable",
+        "p7a": "changed",
+        "s24": "failed",
+        "t2e": "ok",
+    }
+    assert results["p7a"]["changed"] is True
+    assert results["p7a"]["upgraded_packages"] == ["openssh 10.2p1-1", "curl 8.12.1"]
+    assert results["p7a"]["package_count"] == 2
+    assert results["p7a"]["duration_s"] == 90.0
+    assert results["t2e"]["changed"] is False and results["t2e"]["package_count"] == 0
+    assert results["s24"]["error"] == "dpkg interrupted"
+
+    (run_row,) = [r for r in rows if r["type"] == "termux_pkg_run"]
+    assert run_row["rc"] == 2
+    assert run_row["hosts"] == 4
+    assert run_row["statuses"] == {"changed": 1, "failed": 1, "ok": 1, "unreachable": 1}
+    assert len({r["run_id"] for r in results.values()} | {run_row["run_id"]}) == 1
+
+    human_log = log_path.read_text(encoding="utf-8")
+    assert "start:" in human_log and "done rc=2" in human_log and "results: run " in human_log
+    assert len(notices) == 1 and "hd8 unreachable" in notices[0] and "s24 failed" in notices[0]
+
+
+def test_hermes_exception_never_masks_rc_or_blocks_logging_and_telemetry(monkeypatch, tmp_path):
+    """A raising Hermes transport must not mask exit codes, block logs, or drop JSONL rows."""
+    from control.lib import stats as stats_pkg
+
+    def boom(title, msg):
+        raise RuntimeError("hermes gateway crashed")
+
+    log_path = tmp_path / "logs" / "termux-pkg-nightly.log"
+    state_path = tmp_path / "state" / "termux-pkg-nightly.json"
+    context = AnsibleContext(
+        config=tmp_path / "site" / "ansible.cfg",
+        inventory=tmp_path / "site" / "inventory" / "hosts.yml",
+        collections_path=tmp_path / "collections",
+        source="site overlay",
+    )
+    monkeypatch.setattr(nightly, "resolve_ansible_context", lambda repo: context)
+    monkeypatch.setattr(nightly, "resolved_env", lambda repo: {"PATH": "/usr/bin:/bin"})
+    monkeypatch.setattr(nightly, "require_inventory", lambda selected: None)
+    monkeypatch.setattr(nightly, "LOG_DIR", log_path.parent)
+    monkeypatch.setattr(nightly, "LOG", log_path)
+    monkeypatch.setattr(nightly, "STATE_PATH", state_path)
+    monkeypatch.setattr(nightly, "trim_log", lambda: None)
+    monkeypatch.setattr(nightly, "CHECK_UPDATES", Path("/nonexistent/check_termux_pkg_updates.py"))
+    monkeypatch.setattr(nightly.hermes_notify, "notify", boom)
+
+    # Unreachable-only stays rc=0; host failure stays rc=1.
+    monkeypatch.setattr(nightly.subprocess, "run", lambda command, **kwargs: _Result(0, stdout=_HD8_DOWN))
+    assert nightly.main([]) == 0
+    assert not state_path.exists()
+    assert "WARN: hermes notify failed: hermes gateway crashed" in log_path.read_text(encoding="utf-8")
+    rows = _read_jsonl(stats_pkg.termux_pkg_path())
+    assert any(r["type"] == "termux_pkg_error" and r["host"] == "hd8" for r in rows)
+    assert any(r["type"] == "termux_pkg_run" and r["rc"] == 0 for r in rows)
+
+    monkeypatch.setattr(nightly.subprocess, "run", lambda command, **kwargs: _Result(2, stdout=_UNREACHABLE_AND_FAILED))
+    assert nightly.main([]) == 1
+    assert not state_path.exists()
+
+
+def test_vector_termux_pkg_templates_render_and_match_writer_path():
+    """Vector site-contract templates render cleanly and mirror soft_health conventions (#310)."""
+    import jinja2
+    import yaml
+
+    from control.lib import stats as stats_pkg
+
+    tpl_dir = nightly.REPO_ROOT / "control" / "site_contract" / "sync_templates" / "fragments" / "vector"
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(tpl_dir)), undefined=jinja2.StrictUndefined)
+    ports = {"vector-otlp-grpc": 4317, "vector-otlp-http": 4318, "openobserve-http": 5080}
+
+    sources = yaml.safe_load(
+        env.get_template("stayturgid_sources.yaml.j2").render(product_version="1.2.3", ports=ports)
+    )
+    src = sources["sources"]["stayturgid_termux_pkg_file"]
+    soft_src = sources["sources"]["stayturgid_soft_health_file"]
+    assert src["type"] == "file"
+    assert src["include"] == [f"${{HOME}}/.config/stayturgid/stats/{stats_pkg.TERMUX_PKG_JSONL}"]
+    for key in ("read_from", "ignore_not_found", "ignore_checkpoints", "oldest_first", "fingerprint"):
+        assert src[key] == soft_src[key]
+
+    xform = sources["transforms"]["stayturgid_termux_pkg_parse"]
+    assert xform["type"] == "remap"
+    assert xform["inputs"] == ["stayturgid_termux_pkg_file"]
+    assert xform["drop_on_error"] is True and xform["drop_on_abort"] is True
+    assert '.stream_name = "termux_pkg"' in xform["source"]
+    assert '.service = "stayturgid-termux-pkg"' in xform["source"]
+    for alias_target in (".host", ".package", ".error"):
+        assert alias_target in xform["source"]
+
+    for prefix in ("", "/oo"):
+        sinks = yaml.safe_load(
+            env.get_template("stayturgid_sinks.yaml.j2").render(
+                product_version="1.2.3", ports=ports, openobserve_http_prefix=prefix
+            )
+        )
+        sink = sinks["sinks"]["stayturgid_termux_pkg_oo_sink"]
+        soft_sink = sinks["sinks"]["stayturgid_soft_health_oo_sink"]
+        assert sink["type"] == "http"
+        assert sink["inputs"] == ["stayturgid_termux_pkg_parse"]
+        assert sink["uri"] == f"http://127.0.0.1:5080{prefix}/api/default/termux_pkg/_json"
+        assert sink["buffer"]["type"] == "disk" and sink["buffer"]["when_full"] == "block"
+        assert sink["acknowledgements"] == {"enabled": True}
+        assert sink["auth"] == soft_sink["auth"]
+        assert sink["healthcheck"] == soft_sink["healthcheck"]
