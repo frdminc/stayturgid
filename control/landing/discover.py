@@ -10,6 +10,7 @@ expire after consecutive unreachable probes.
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import os
 import re
 import socket
@@ -22,7 +23,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Literal, overload
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -236,23 +237,32 @@ def _probe_url(url: str, public_host: str | None) -> str:
     return f"http://127.0.0.1:{m.group(1)}{m.group(2)}" if m else url
 
 
+def _normalize_bind_host(bind_host: str | None) -> str | None:
+    """Return a canonical non-loopback, non-wildcard IP literal, or None."""
+    if not isinstance(bind_host, str):
+        return None
+    raw = bind_host.strip()
+    if not raw:
+        return None
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return None
+    return str(ip)
+
+
 def _probe_urls(url: str, public_host: str | None, bind_host: str | None = None) -> list[str]:
     """Ordered HTTP probe URLs so tailnet-only local listeners stay reachable."""
-    loopback_url = _probe_url(url, public_host)
-    candidates: list[str] = []
-    if (
-        bind_host
-        and public_host
-        and url.startswith("http://")
-        and bind_host not in LOOPBACK_HOSTS
-        and bind_host not in ("*", "0.0.0.0", "::", "")
-    ):
-        m = re.match(r"http://" + re.escape(public_host) + r":(\d+)(.*)", url)
+    normalized_bind = _normalize_bind_host(bind_host)
+    if normalized_bind and public_host and url.startswith("http://"):
+        m = re.match(r"http://" + re.escape(public_host) + r":(\d+)((?:/|\?|#|$).*)", url, flags=re.IGNORECASE)
         if m:
-            host = f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host
-            candidates.append(f"http://{host}:{m.group(1)}{m.group(2)}")
-    if loopback_url not in candidates:
-        candidates.append(loopback_url)
+            host = f"[{normalized_bind}]" if ":" in normalized_bind else normalized_bind
+            return [f"http://{host}:{m.group(1)}{m.group(2)}"]
+    loopback_url = _probe_url(url, public_host)
+    candidates: list[str] = [loopback_url]
     if url not in candidates:
         candidates.append(url)
     return candidates
@@ -262,9 +272,10 @@ def _tcp_probe_hosts(host: str, public_host: str | None, bind_host: str | None =
     """Ordered TCP probe hosts so tailnet-only local listeners stay reachable."""
     if not public_host or host.lower() != public_host.lower():
         return [host]
+    normalized_bind = _normalize_bind_host(bind_host)
+    if normalized_bind is not None:
+        return [normalized_bind]
     candidates: list[str] = []
-    if bind_host and bind_host not in LOOPBACK_HOSTS and bind_host not in ("*", "0.0.0.0", "::", ""):
-        candidates.append(bind_host)
     for item in ("127.0.0.1", host):
         if item not in candidates:
             candidates.append(item)
@@ -404,13 +415,31 @@ def _validate_html_content(
         problems.append("response HTML could not be parsed")
         return problems
 
+    page_host, page_port = _url_host_port(url)
+    try:
+        page_scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        page_scheme = ""
     for asset in dict.fromkeys(parser.urls):
         asset_url = urljoin(url, asset)
         if asset_url.startswith(("data:", "javascript:", "mailto:", "tel:")):
             continue
         extra: dict[str, Any] = {"timeout": timeout, "public_host": public_host}
         if bind_host is not None:
-            extra["bind_host"] = bind_host
+            asset_host, asset_port = _url_host_port(asset_url)
+            try:
+                asset_scheme = urlsplit(asset_url).scheme.lower()
+            except ValueError:
+                asset_scheme = ""
+            if (
+                bool(page_scheme)
+                and asset_scheme == page_scheme
+                and asset_host is not None
+                and page_host is not None
+                and asset_host.lower() == page_host.lower()
+                and asset_port == page_port
+            ):
+                extra["bind_host"] = bind_host
         result = _http_response(asset_url, **extra)
         if result is None or result[0] != 200:
             status = "unreachable" if result is None else f"HTTP {result[0]}"
@@ -1241,16 +1270,22 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
                 if s.get("unregistered") or url.startswith("http://localhost:"):
                     # Prune unreachable dynamic/ephemeral ports immediately
                     continue
-                raw_misses = s.get("consecutive_misses", 0)
-                prev_misses = (
-                    raw_misses
-                    if isinstance(raw_misses, int) and not isinstance(raw_misses, bool) and raw_misses >= 0
-                    else 0
-                )
-                misses = prev_misses + 1
-                if misses >= STALE_MISS_THRESHOLD:
-                    continue
-                s["consecutive_misses"] = misses
+                if s.get("group") in EXPECTED_OFFLINE_GROUPS:
+                    # Sleeping phones/devices are expected to go offline across
+                    # many consecutive scans; do not expire them on the short
+                    # undeclared threshold.
+                    s.pop("consecutive_misses", None)
+                else:
+                    raw_misses = s.get("consecutive_misses", 0)
+                    prev_misses = (
+                        raw_misses
+                        if isinstance(raw_misses, int) and not isinstance(raw_misses, bool) and raw_misses >= 0
+                        else 0
+                    )
+                    misses = prev_misses + 1
+                    if misses >= STALE_MISS_THRESHOLD:
+                        continue
+                    s["consecutive_misses"] = misses
 
             if url not in hidden:
                 services.append(s)
@@ -1280,14 +1315,12 @@ EXPECTED_OFFLINE_GROUPS = {"devices", "android"}
 def _url_host_port(url: str) -> tuple[str | None, int | None]:
     if "://" not in url:
         return None, None
-    part = url.split("://", 1)[1].split("/", 1)[0]
-    if ":" not in part:
-        return part.strip("[]"), None
-    host, port_str = part.rsplit(":", 1)
     try:
-        return host.strip("[]"), int(port_str)
+        parsed = urlsplit(url)
+        port = parsed.port
     except ValueError:
-        return host.strip("[]"), None
+        return None, None
+    return parsed.hostname, port
 
 
 def _load_local_bind_hosts(registry_path: Path | None = None, *, site_dir: Path | None = None) -> dict[int, str]:
@@ -1298,11 +1331,14 @@ def _load_local_bind_hosts(registry_path: Path | None = None, *, site_dir: Path 
     entries = host.get("ports") if isinstance(host, dict) else None
     out: dict[int, str] = {}
     for e in entries if isinstance(entries, list) else []:
-        if not isinstance(e, dict) or not isinstance(e.get("port"), int):
+        if not isinstance(e, dict):
             continue
-        bind = str(e.get("bind") or "").strip()
-        if bind and bind not in LOOPBACK_HOSTS and bind not in ("*", "0.0.0.0", "::"):
-            out[e["port"]] = bind
+        port = e.get("port")
+        if type(port) is not int or not (1 <= port <= 65535):
+            continue
+        bind = _normalize_bind_host(e.get("bind"))
+        if bind is not None:
+            out[port] = bind
     return out
 
 

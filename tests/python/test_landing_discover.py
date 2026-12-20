@@ -966,7 +966,7 @@ def test_carried_over_recovery_resets_consecutive_misses(mock_env, mock_known_se
     assert "consecutive_misses" not in entry
 
 
-def test_retired_device_and_synthesized_urls_expire_together(mock_env, mock_known_services, monkeypatch):
+def test_expected_offline_groups_are_retained_past_stale_miss_threshold(mock_env, mock_known_services, monkeypatch):
     monkeypatch.setattr(discover, "_site_caddy_public_hostname", lambda _site_dir: "mac.greyhound-sidemirror.ts.net")
     monkeypatch.setattr(discover, "_scan_localhost", lambda **kwargs: [])
     monkeypatch.setattr(discover, "_http_probe", lambda url, **kwargs: None)
@@ -975,20 +975,39 @@ def test_retired_device_and_synthesized_urls_expire_together(mock_env, mock_know
     saved: dict = {
         "services": [
             {
-                "url": "http://oldphone.greyhound-sidemirror.ts.net:65000",
-                "label": "oldphone FIRERPA",
+                "url": "http://sleepingphone.greyhound-sidemirror.ts.net:65000",
+                "label": "sleepingphone FIRERPA",
                 "group": "devices",
                 "reachable": False,
-            }
+                "consecutive_misses": discover.STALE_MISS_THRESHOLD - 1,
+            },
+            {
+                "url": "http://sleepingtablet.greyhound-sidemirror.ts.net:65000",
+                "label": "sleepingtablet FIRERPA",
+                "group": "android",
+                "reachable": False,
+            },
+            {
+                "url": "http://stale-box.greyhound-sidemirror.ts.net:9999",
+                "label": "Stale Box",
+                "group": "linux",
+                "reachable": False,
+            },
         ],
         "hidden": [],
     }
     monkeypatch.setattr(state, "load_state", lambda: saved)
     monkeypatch.setattr(state, "write_state", lambda d: saved.update(d))
 
-    for _ in range(discover.STALE_MISS_THRESHOLD):
+    for _ in range(discover.STALE_MISS_THRESHOLD + 1):
         res = discover.discover({})
-    assert res["services"] == []
+    by_url = {s["url"]: s for s in res["services"]}
+    assert "http://sleepingphone.greyhound-sidemirror.ts.net:65000" in by_url
+    assert "http://sleepingtablet.greyhound-sidemirror.ts.net:65000" in by_url
+    assert "ssh://sleepingphone.greyhound-sidemirror.ts.net:8022" in by_url
+    assert "adb://sleepingphone.greyhound-sidemirror.ts.net:5555" in by_url
+    assert "consecutive_misses" not in by_url["http://sleepingphone.greyhound-sidemirror.ts.net:65000"]
+    assert "http://stale-box.greyhound-sidemirror.ts.net:9999" not in by_url
 
 
 def test_scan_localhost_probes_specific_tailnet_bind_address(monkeypatch):
@@ -1095,3 +1114,117 @@ hosts:
     entry = by_url["http://mac.greyhound-sidemirror.ts.net:9092"]
     assert entry["reachable"] is True
     assert entry["health"] == "healthy"
+
+
+def test_load_local_bind_hosts_rejects_ssrf_and_bool_ports(tmp_path):
+    reg = tmp_path / "ports.yml"
+    reg.write_text(
+        """
+hosts:
+  mac:
+    ports:
+      - {port: true, bind: "100.113.53.87"}
+      - {port: false, bind: "100.113.53.88"}
+      - {port: 0, bind: "100.113.53.89"}
+      - {port: 65536, bind: "100.113.53.90"}
+      - {port: 8001, bind: "169.254.169.254/latest/meta-data/#"}
+      - {port: 8002, bind: "169.254.169.254"}
+      - {port: 8003, bind: "evil.example.com"}
+      - {port: 8004, bind: "user@100.113.53.87"}
+      - {port: 8005, bind: "127.0.0.1"}
+      - {port: 8006, bind: "::1"}
+      - {port: 8007, bind: "0.0.0.0"}
+      - {port: 8008, bind: "::"}
+      - {port: 8009, bind: "224.0.0.1"}
+      - {port: 8010, bind: "fe80::1"}
+      - {port: 9092, bind: "100.113.53.87"}
+      - {port: 9093, bind: "fd7a:115c:a1e0::1"}
+"""
+    )
+    assert discover._load_local_bind_hosts(reg) == {
+        9092: "100.113.53.87",
+        9093: "fd7a:115c:a1e0::1",
+    }
+
+
+def test_probe_urls_and_tcp_hosts_validate_bind_format_ipv6_and_skip_loopback_fallback():
+    # Valid explicit tailnet IPv4: probe ONLY that bind_host (no loopback/public fallback).
+    assert discover._probe_urls(
+        "http://mac.example.ts.net:9092/health", "mac.example.ts.net", bind_host="100.113.53.87"
+    ) == ["http://100.113.53.87:9092/health"]
+    assert discover._tcp_probe_hosts("mac.example.ts.net", "mac.example.ts.net", bind_host="100.113.53.87") == [
+        "100.113.53.87"
+    ]
+
+    # Valid explicit IPv6: wrap literal in brackets in HTTP URL.
+    assert discover._probe_urls(
+        "http://mac.example.ts.net:9093/", "mac.example.ts.net", bind_host="fd7a:115c:a1e0::1"
+    ) == ["http://[fd7a:115c:a1e0::1]:9093/"]
+    assert discover._tcp_probe_hosts("mac.example.ts.net", "mac.example.ts.net", bind_host="fd7a:115c:a1e0::1") == [
+        "fd7a:115c:a1e0::1"
+    ]
+
+    # Invalid / SSRF bind_host passed directly is ignored defensively.
+    for bad in ("169.254.169.254/latest/meta-data/#", "169.254.169.254", "evil.example.com", "user@100.113.53.87"):
+        assert discover._probe_urls("http://mac.example.ts.net:9092/", "mac.example.ts.net", bind_host=bad) == [
+            "http://127.0.0.1:9092/",
+            "http://mac.example.ts.net:9092/",
+        ]
+        assert discover._tcp_probe_hosts("mac.example.ts.net", "mac.example.ts.net", bind_host=bad) == [
+            "127.0.0.1",
+            "mac.example.ts.net",
+        ]
+
+
+def test_explicit_bind_host_does_not_probe_loopback_listener_when_down(monkeypatch):
+    seen_curl: list[str] = []
+
+    def fake_curl(cmd, **kwargs):
+        url = cmd[-1]
+        seen_curl.append(url)
+        # Unrelated loopback service returns 200; tailnet listener is down.
+        code = "200" if "127.0.0.1" in url else "000"
+        return type("R", (), {"returncode": 0, "stdout": code, "stderr": ""})()
+
+    monkeypatch.setattr(discover.subprocess, "run", fake_curl)
+    assert (
+        discover._http_probe(
+            "http://mac.example.ts.net:9092/",
+            public_host="mac.example.ts.net",
+            bind_host="100.113.53.87",
+        )
+        is None
+    )
+    assert seen_curl == ["http://100.113.53.87:9092/"]
+
+
+def test_validate_html_content_scopes_bind_host_to_matching_host_and_port(monkeypatch):
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_response(url, timeout=3.0, public_host=None, bind_host=None):
+        seen.append((url, bind_host))
+        return 200, "text/javascript", "ok"
+
+    monkeypatch.setattr(discover, "_http_response", fake_response)
+    body = (
+        '<script src="/local.js"></script>'
+        '<script src="http://mac.example.ts.net:9092/same.js"></script>'
+        '<script src="http://mac.example.ts.net:8080/other-port.js"></script>'
+        '<script src="http://other.example.ts.net:9092/other-host.js"></script>'
+        '<script src="https://mac.example.ts.net:9092/other-scheme.js"></script>'
+    )
+    problems = discover._validate_html_content(
+        "http://mac.example.ts.net:9092/",
+        body,
+        {},
+        public_host="mac.example.ts.net",
+        bind_host="100.113.53.87",
+    )
+    assert problems == []
+    assert seen == [
+        ("http://mac.example.ts.net:9092/local.js", "100.113.53.87"),
+        ("http://mac.example.ts.net:9092/same.js", "100.113.53.87"),
+        ("http://mac.example.ts.net:8080/other-port.js", None),
+        ("http://other.example.ts.net:9092/other-host.js", None),
+        ("https://mac.example.ts.net:9092/other-scheme.js", None),
+    ]
