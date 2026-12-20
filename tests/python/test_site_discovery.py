@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import os
 import stat
 import sys
 from pathlib import Path
@@ -381,7 +383,10 @@ def test_tendcf_ops_never_globs_sole_directory_without_selector(tmp_path: Path) 
     _site(tendcf_ops, "tendcf-public-alice", ansible=True)
 
     with pytest.raises(sd.SiteDiscoveryError, match="never globs a sole directory"):
-        sd.resolve_site_selection({"TENDCF_OPS_ROOT": str(tendcf_ops)}, require_ansible_config=True)
+        sd.resolve_site_selection(
+            {"HOME": str(tmp_path), "TENDCF_OPS_ROOT": str(tendcf_ops)},
+            require_ansible_config=True,
+        )
 
     assert not (tendcf_ops / "site-private").exists()
 
@@ -689,3 +694,361 @@ def test_partial_rename_without_selector_reuses_legacy_site_private(tmp_path: Pa
     )
     assert paired == priv.resolve()
     assert not (ops / "tendcf-private-alice").exists()
+
+
+# --- Hardening: strict HOME/tilde, dir_fd/nofollow/CLOEXEC, sanitization ---
+
+
+def _forbid_path_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom() -> Path:
+        raise AssertionError("Path.home() fallback must never be called")
+
+    monkeypatch.setattr(Path, "home", staticmethod(_boom))
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {},
+        {"HOME": ""},
+        {"HOME": "   "},
+        {"HOME": " /abs/home"},
+        {"HOME": "/abs/home "},
+        {"HOME": "relative/home"},
+        {"HOME": "~/home"},
+        {"HOME": "/abs/a\x00b"},
+        {"HOME": "/abs/a\x1bb"},
+        {"HOME": "/abs/a\x7fb"},
+        {"HOME": "/abs/a\nb"},
+        {"HOME": "/abs/a\u202eb"},
+        {"HOME": "/abs/a\u200bb"},
+        {"HOME": "/abs/a\ud800b"},
+        {"HOME": "/abs/a\u2028b"},
+        {"HOME": "/abs/a\u2029b"},
+    ],
+)
+def test_home_dir_rejects_missing_or_invalid_without_fallback(
+    bad_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_path_home(monkeypatch)
+    with pytest.raises(sd.SiteDiscoveryError, match="HOME"):
+        sd._home_dir(bad_env)
+
+
+def test_missing_home_fails_closed_for_implicit_entry_points(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_path_home(monkeypatch)
+    for fn in (
+        lambda: sd.expand_user_path("~", {}),
+        lambda: sd.expand_user_path("~/ops", {}),
+        lambda: sd.active_site_config_path({}),
+        lambda: sd.ops_root({}),
+        lambda: sd.resolve_site_selection({}),
+    ):
+        with pytest.raises(sd.SiteDiscoveryError, match="HOME"):
+            fn()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "   ",
+        " ~/ops",
+        "~/ops ",
+        " /abs/path",
+        "/abs/path ",
+        "~otheruser",
+        "~otheruser/ops",
+        "~/",
+        "~//ops",
+        "~/\\ops",
+        "~\\ops",
+        "/abs/a\x00b",
+        "/abs/a\x1bb",
+        "/abs/a\u202eb",
+        "/abs/a\ud800b",
+        "/abs/a\u2028b",
+        "/abs/a\u2029b",
+    ],
+)
+def test_expand_user_path_rejects_malformed_and_forbidden_chars(
+    bad_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_path_home(monkeypatch)
+    with pytest.raises(sd.SiteDiscoveryError):
+        sd.expand_user_path(bad_path, {"HOME": str(tmp_path)})
+
+
+def test_path_helpers_expand_using_env_home_not_expanduser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_path_home(monkeypatch)
+    monkeypatch.setattr(Path, "expanduser", lambda self: (_ for _ in ()).throw(AssertionError("expanduser called")))
+    home = tmp_path / "env-home"
+    ops = home / "ops"
+    pub = _site(ops, "site-public-alice", ansible=True)
+    priv = _site(ops, "site-private-alice")
+
+    env = {"HOME": str(home), "OPS_ROOT": str(ops), "TENDCF_SITE": "alice"}
+    assert sd.private_companion_path(env, site_dir=Path("~/ops/site-public-alice")) == priv.resolve()
+    sd.reject_private_companion_overlay(Path("~/ops/site-public-alice"), env)
+
+    with pytest.raises(sd.SiteDiscoveryError, match="Unsupported tilde"):
+        sd.private_companion_path(env, site_dir=Path("~other/site-public-alice"))
+    with pytest.raises(sd.SiteDiscoveryError, match="Unsupported tilde"):
+        sd.reject_private_companion_overlay(Path("~other/site-public-alice"), env)
+    with pytest.raises(sd.SiteDiscoveryError, match="HOME"):
+        sd.reject_private_companion_overlay(Path("~/ops/site-public-alice"), {})
+    assert pub.is_dir()
+
+
+def test_reject_private_overlay_with_absent_home_still_enforces_explicit_private_and_bad_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_path_home(monkeypatch)
+    ops = tmp_path / "ops"
+    priv = _site(ops, "custom-priv")
+
+    with pytest.raises(sd.SiteDiscoveryError, match="reserved for the private companion"):
+        sd.reject_private_companion_overlay(priv, {"STAYTURGID_PRIVATE_DIR": str(priv)})
+    with pytest.raises(sd.SiteDiscoveryError, match="HOME"):
+        sd.reject_private_companion_overlay(priv, {"STAYTURGID_PRIVATE_DIR": "custom-priv"})
+    with pytest.raises(sd.SiteDiscoveryError, match="HOME"):
+        sd.reject_private_companion_overlay(priv, {"HOME": ""})
+
+
+def test_read_active_site_file_rejects_symlink_ancestors_and_special_files(tmp_path: Path) -> None:
+    real_xdg = tmp_path / "real-xdg"
+    cfg = real_xdg / "tendcf" / "active-site"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("alice\n", encoding="utf-8")
+
+    link_xdg = tmp_path / "link-xdg"
+    link_xdg.symlink_to(real_xdg, target_is_directory=True)
+    with pytest.raises(sd.SiteDiscoveryError, match="symlink ancestor"):
+        sd.read_active_site_file(link_xdg / "tendcf" / "active-site")
+
+    dangling_xdg = tmp_path / "dangling-xdg"
+    dangling_xdg.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+    with pytest.raises(sd.SiteDiscoveryError, match="symlink ancestor"):
+        sd.read_active_site_file(dangling_xdg / "tendcf" / "active-site")
+
+    fifo_path = real_xdg / "tendcf" / "active-site-fifo"
+    os.mkfifo(fifo_path)
+    with pytest.raises(sd.SiteDiscoveryError, match="regular file"):
+        sd.read_active_site_file(fifo_path)
+
+    with pytest.raises(sd.SiteDiscoveryError, match="regular file"):
+        sd.read_active_site_file(cfg.parent)
+
+    oversized = real_xdg / "tendcf" / "active-site-big"
+    oversized.write_text("a" * (sd.MAX_ACTIVE_SITE_BYTES + 1), encoding="utf-8")
+    with pytest.raises(sd.SiteDiscoveryError, match="exceeds"):
+        sd.read_active_site_file(oversized)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"# \x1b[31mred\x1b[0m\nalice\n",
+        b"alice\x7f\n",
+        b"alice\x0b\n",
+        b"alice\x0c\n",
+        "alice\u202e\n".encode("utf-8"),
+        "\ufeffalice\n".encode("utf-8"),
+        "alice\u2028bob\n".encode("utf-8"),
+        "alice\u2029\n".encode("utf-8"),
+    ],
+)
+def test_read_active_site_file_rejects_forbidden_unicode_controls(tmp_path: Path, payload: bytes) -> None:
+    cfg = tmp_path / "active-site"
+    cfg.write_bytes(payload)
+    with pytest.raises(sd.SiteDiscoveryError, match="forbidden control or format character"):
+        sd.read_active_site_file(cfg)
+
+
+def test_read_active_site_file_allows_crlf_and_tabs(tmp_path: Path) -> None:
+    cfg = tmp_path / "active-site"
+    cfg.write_bytes(b"# comment\r\n\talice\t\r\n")
+    assert sd.read_active_site_file(cfg) == "alice"
+
+
+def test_read_active_site_file_uses_cloexec_and_closes_fd_on_fdopen_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "active-site"
+    cfg.write_text("alice\n", encoding="utf-8")
+
+    opened: list[tuple[int, int | None]] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def _spy_open(
+        path: str | bytes | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        opened.append((flags, dir_fd))
+        return fd
+
+    def _spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def _fail_fdopen(fd: int, *args: object, **kwargs: object) -> object:
+        raise ValueError(f"injected fdopen failure for {fd}")
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    monkeypatch.setattr(os, "close", _spy_close)
+    monkeypatch.setattr(os, "fdopen", _fail_fdopen)
+
+    with pytest.raises(ValueError, match="injected fdopen failure"):
+        sd.read_active_site_file(cfg)
+
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    assert opened
+    assert all((flags & cloexec) == cloexec for flags, _ in opened)
+    assert any(isinstance(dir_fd, int) and dir_fd >= 0 for _, dir_fd in opened)
+    assert len(closed) >= len(opened)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        ".",
+        "..",
+        "foo..bar",
+        "foo/bar",
+        "foo\\bar",
+        "foo\x00bar",
+        "foo\x1bbar",
+        "foo\u202ebar",
+        "foo\ud800bar",
+        "foo\u2028bar",
+        "foo\u2029bar",
+    ],
+)
+def test_check_exact_site_dir_rejects_invalid_names(tmp_path: Path, bad_name: str) -> None:
+    root = tmp_path / "tendcf-ops"
+    root.mkdir()
+    with pytest.raises(sd.SiteDiscoveryError):
+        sd._check_exact_site_dir(root, bad_name, required=True)
+
+
+def test_check_exact_site_dir_pins_root_with_cloexec_and_dir_fd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_root = tmp_path / "tendcf-ops"
+    pub = _site(real_root, "tendcf-public-alice", ansible=True)
+    link_root = tmp_path / "link-root"
+    link_root.symlink_to(real_root, target_is_directory=True)
+
+    with pytest.raises(sd.SiteDiscoveryError, match="must not be a symlink"):
+        sd._check_exact_site_dir(link_root, "tendcf-public-alice", required=True)
+
+    calls: list[tuple[str | bytes | os.PathLike[str], int, int | None]] = []
+    real_open = os.open
+
+    def _spy_open(
+        path: str | bytes | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        calls.append((path, flags, dir_fd))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    resolved = sd._check_exact_site_dir(real_root, "tendcf-public-alice", required=True)
+
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    assert resolved == pub.resolve()
+    assert len(calls) == 2
+    assert (calls[0][1] & cloexec) == cloexec
+    assert calls[1][0] == "tendcf-public-alice"
+    assert (calls[1][1] & cloexec) == cloexec
+    assert calls[1][2] is not None and calls[1][2] >= 0
+
+
+def test_ensure_private_dir_refuses_symlink_ancestor_before_mkdir_and_enforces_0700(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_parent = tmp_path / "real-ops"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link-ops"
+    link_parent.symlink_to(real_parent, target_is_directory=True)
+
+    mkdir_calls: list[str | bytes | os.PathLike[str]] = []
+    real_mkdir = os.mkdir
+
+    def _spy_mkdir(
+        path: str | bytes | os.PathLike[str],
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        mkdir_calls.append(path)
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", _spy_mkdir)
+    with pytest.raises(sd.SiteDiscoveryError, match="symlink ancestor"):
+        sd._ensure_private_dir(link_parent / "nested" / "site-private", enforce_strict=False)
+    assert mkdir_calls == []
+    assert not (real_parent / "nested").exists()
+
+    existing = tmp_path / "existing-private"
+    existing.mkdir(mode=0o755)
+    os.chmod(existing, 0o755)
+    sd._ensure_private_dir(existing, enforce_strict=False)
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o755
+
+    old_umask = os.umask(0o177)
+    try:
+        created = sd._ensure_private_dir(tmp_path / "fresh-ops" / "site-private", enforce_strict=False)
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(created.stat().st_mode) == 0o700
+
+    leaf_link = tmp_path / "leaf-link"
+    leaf_link.symlink_to(existing, target_is_directory=True)
+    with pytest.raises(sd.SiteDiscoveryError, match="must not be a symlink"):
+        sd._ensure_private_dir(leaf_link, enforce_strict=False)
+
+
+def test_safe_resolve_maps_symlink_loop_to_site_discovery_error(tmp_path: Path) -> None:
+    loop_a = tmp_path / "loop-a"
+    loop_b = tmp_path / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    with pytest.raises(sd.SiteDiscoveryError, match="symlink loop"):
+        sd._safe_resolve(loop_a, label="loop path", strict=True)
+    with pytest.raises(sd.SiteDiscoveryError, match="symlink loop"):
+        sd._safe_resolve(loop_a, label="loop path", strict=False)
+
+
+def test_announce_site_selection_strips_ansi_and_unicode_controls() -> None:
+    buf = io.StringIO()
+    selection = sd.SiteSelection(
+        path=Path("/safe/\x1b]0;title\x07\x1b[31mred\x1b[0m\u202e\u2028\u2029\x7f\nsite"),
+        source="src\x1b]52;c;abc\x1b\\\x9b2J\x9d0;x\x9c\t\r\n\x07ok",
+    )
+
+    sd.announce_site_selection(selection, stream=buf, command="cmd\x1b[1m\x1b]0;unterminated")
+
+    output = buf.getvalue()
+    assert output == "cmd: site directory /safe/redsite (source: srcok)\n"
