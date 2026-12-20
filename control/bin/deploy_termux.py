@@ -59,7 +59,8 @@ def verify_ssh(target: str) -> bool:
             timeout=VERIFY_SSH_TIMEOUT_SEC,
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"WARNING: SSH probe to {target} failed: {exc}", file=sys.stderr)
         return False
     return result.returncode == 0 and "termux_ssh_ok" in (result.stdout or "")
 
@@ -71,6 +72,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not shutil.which("ansible-playbook"):
         print("ERROR: ansible-playbook not found (brew install ansible)", file=sys.stderr)
+        return 1
+    if not shutil.which("ansible-galaxy"):
+        print("ERROR: ansible-galaxy not found (brew install ansible)", file=sys.stderr)
         return 1
     if not shutil.which("secretspec"):
         print("ERROR: secretspec not found (brew install secretspec)", file=sys.stderr)
@@ -86,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SSH to {target} failed — running ansible/playbooks/fleet/bootstrap.yml...")
         try:
             rc = boot.run_bootstrap_playbook(REPO_ROOT, [args.host], context=context)
-        except BoundaryUnavailable as exc:
+        except (BoundaryUnavailable, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         if rc != 0:
@@ -133,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
             "--limit",
             args.host,
         )
-    except BoundaryUnavailable as exc:
+    except (BoundaryUnavailable, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -152,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 124
     except OSError as exc:
-        print(f"ERROR: failed to run {command[0]}: {exc}", file=sys.stderr)
+        prog = command[0] if command else "ansible-playbook"
+        print(f"ERROR: failed to run {prog}: {exc}", file=sys.stderr)
         return 1
     if rc == 0:
         print(f"Done. Verify: ssh {target} '~/.stayturgid/bin/stayturgid_repair.py'")
@@ -168,7 +173,7 @@ if __name__ == "__main__":
     except AnsibleConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
-    except BoundaryUnavailable as exc:
+    except (BoundaryUnavailable, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     except subprocess.CalledProcessError as exc:
