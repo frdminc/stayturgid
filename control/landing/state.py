@@ -13,6 +13,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -43,9 +44,10 @@ _DARWIN_ROOT_SYMLINKS: dict[str, tuple[str, ...]] = {
 }
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _ASCII_DIGIT_SPLIT_RE = re.compile(r"([0-9]+)")
-_JSON_TOKEN_RE = re.compile(r'"|\\.|[{}[\]]', re.DOTALL)
+_JSON_TOKEN_RE = re.compile(r'"|[{}[\]:]|[-0-9.eE+]+|[A-Za-z_]+')
+_JSON_STRING_ESC_RE = re.compile(r'["\\]')
 _GENERIC_GROUPS = frozenset({"mac", "devices", "android", "computers", "computer", "linux", "other", ""})
 
 SortKeyPart = tuple[int, int, str]
@@ -53,7 +55,21 @@ ServiceSortKey = tuple[int, list[SortKeyPart], list[SortKeyPart]]
 
 
 def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+    return any(unicodedata.category(ch) in _UNSAFE_UNICODE_CATEGORIES for ch in value)
+
+
+def _replace_control_chars(value: str) -> str:
+    out: list[str] = []
+    in_ctrl = False
+    for ch in value:
+        if unicodedata.category(ch) in _UNSAFE_UNICODE_CATEGORIES:
+            if not in_ctrl:
+                out.append(" ")
+                in_ctrl = True
+        else:
+            out.append(ch)
+            in_ctrl = False
+    return "".join(out).strip()
 
 
 def _reject_lone_surrogates(value: str) -> None:
@@ -67,12 +83,12 @@ def _clean_text(value: Any) -> str:
         return ""
     if _LONE_SURROGATE_RE.search(value):
         return ""
-    return _CONTROL_CHARS_RE.sub(" ", value).strip()
+    return _replace_control_chars(value)
 
 
 def _sanitize_diagnostic(value: object, *, max_len: int = 160) -> str:
     text = str(value)
-    cleaned = _CONTROL_CHARS_RE.sub(" ", text).strip()
+    cleaned = _replace_control_chars(text)
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3] + "..."
     return cleaned
@@ -155,7 +171,9 @@ _INITIAL_STATE_FILE: Path | None = STATE_FILE
 
 def _active_state_file() -> Path:
     configured = STATE_FILE
-    if configured is not None and configured is not _INITIAL_STATE_FILE:
+    if configured is not _INITIAL_STATE_FILE:
+        if configured is None:
+            raise ValueError("STATE_FILE must be a filesystem path")
         return _validate_state_path(configured, label="STATE_FILE")
     return _resolve_default_state_file()
 
@@ -175,7 +193,7 @@ def _open_darwin_root_symlink(root_fd: int, part: str) -> int:
     link_st = os.lstat(part, dir_fd=root_fd)
     if not stat.S_ISLNK(link_st.st_mode) or link_st.st_uid != 0:
         raise OSError(errno.ELOOP, f"Refusing untrusted root symlink: /{part}")
-    if os.readlink(part, dir_fd=root_fd) != expected_target:
+    if os.readlink(part, dir_fd=root_fd) not in (expected_target, f"/{expected_target}"):
         raise OSError(errno.ELOOP, f"Refusing unexpected root symlink target: /{part}")
     cur_fd = os.open(expected_parts[0], _DIR_OPEN_FLAGS, dir_fd=root_fd)
     try:
@@ -226,6 +244,7 @@ def _open_parent_dir_fd(parent: Path, *, create: bool = False, mode: int = _STAT
                 if created:
                     try:
                         os.fchmod(next_fd, mode)
+                        os.fsync(dir_fd)
                     except BaseException:
                         _safe_close(next_fd)
                         raise
@@ -285,28 +304,75 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _check_json_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+def _check_json_depth(
+    text: str,
+    max_depth: int | None = None,
+    max_nodes: int | None = None,
+    max_number_chars: int | None = None,
+) -> None:
+    limit_depth = _MAX_JSON_DEPTH if max_depth is None else max_depth
+    limit_nodes = _MAX_JSON_NODES if max_nodes is None else max_nodes
+    limit_number_chars = _MAX_JSON_NUMBER_CHARS if max_number_chars is None else max_number_chars
     depth = 0
-    in_string = False
-    for match in _JSON_TOKEN_RE.finditer(text):
+    nodes = 0
+    pending_string = False
+    pos = 0
+    text_len = len(text)
+
+    while pos < text_len:
+        match = _JSON_TOKEN_RE.search(text, pos)
+        if match is None:
+            break
         token = match.group(0)
-        if in_string:
-            if token == '"':
-                in_string = False
-            continue
+        pos = match.end()
+
+        if pending_string:
+            if token != ":":
+                nodes += 1
+                if nodes > limit_nodes:
+                    raise ValueError(f"JSON exceeds maximum node count of {limit_nodes}")
+            pending_string = False
+
         if token == '"':
-            in_string = True
+            while pos < text_len:
+                esc_match = _JSON_STRING_ESC_RE.search(text, pos)
+                if esc_match is None:
+                    pos = text_len
+                    break
+                if esc_match.group(0) == "\\":
+                    pos = esc_match.end() + 1
+                    continue
+                pos = esc_match.end()
+                pending_string = True
+                break
+        elif token == ":":
+            continue
         elif token == "{" or token == "[":
             depth += 1
-            if depth > max_depth:
-                raise ValueError(f"JSON nesting exceeds maximum depth of {max_depth}")
+            if depth > limit_depth:
+                raise ValueError(f"JSON nesting exceeds maximum depth of {limit_depth}")
+            nodes += 1
+            if nodes > limit_nodes:
+                raise ValueError(f"JSON exceeds maximum node count of {limit_nodes}")
         elif token == "}" or token == "]":
             if depth > 0:
                 depth -= 1
+        else:
+            first = token[0]
+            if first in "-0123456789.eE+" and len(token) > limit_number_chars:
+                raise ValueError("JSON number exceeds maximum length")
+            nodes += 1
+            if nodes > limit_nodes:
+                raise ValueError(f"JSON exceeds maximum node count of {limit_nodes}")
+
+    if pending_string:
+        nodes += 1
+        if nodes > limit_nodes:
+            raise ValueError(f"JSON exceeds maximum node count of {limit_nodes}")
 
 
 def _validate_json_tree(value: Any, *, require_dict_root: bool = True) -> None:
-    if require_dict_root and not isinstance(value, dict):
+    if require_dict_root and type(value) is not dict:
         raise ValueError("JSON root must be an object")
 
     nodes = 0
@@ -323,20 +389,20 @@ def _validate_json_tree(value: Any, *, require_dict_root: bool = True) -> None:
         if nodes > _MAX_JSON_NODES:
             raise ValueError(f"JSON exceeds maximum node count of {_MAX_JSON_NODES}")
 
-        if current is None or isinstance(current, bool):
+        if current is None or type(current) is bool:
             continue
-        if isinstance(current, int):
+        if type(current) is int:
             if current.bit_length() > _MAX_JSON_INT_BITS:
                 raise ValueError("JSON integer exceeds maximum supported size")
             continue
-        if isinstance(current, float):
+        if type(current) is float:
             if not math.isfinite(current):
                 raise ValueError("Non-finite JSON float is not allowed")
             continue
-        if isinstance(current, str):
+        if type(current) is str:
             _reject_lone_surrogates(current)
             continue
-        if isinstance(current, dict):
+        if type(current) is dict:
             next_depth = depth + 1
             if next_depth > _MAX_JSON_DEPTH:
                 raise ValueError(f"JSON nesting exceeds maximum depth of {_MAX_JSON_DEPTH}")
@@ -348,12 +414,12 @@ def _validate_json_tree(value: Any, *, require_dict_root: bool = True) -> None:
             active_containers.add(obj_id)
             stack.append((None, depth, obj_id))
             for key, item in current.items():
-                if not isinstance(key, str):
+                if type(key) is not str:
                     raise ValueError("JSON object keys must be strings")
                 _reject_lone_surrogates(key)
                 stack.append((item, next_depth, None))
             continue
-        if isinstance(current, (list, tuple)):
+        if type(current) is list:
             next_depth = depth + 1
             if next_depth > _MAX_JSON_DEPTH:
                 raise ValueError(f"JSON nesting exceeds maximum depth of {_MAX_JSON_DEPTH}")
@@ -371,7 +437,7 @@ def _validate_json_tree(value: Any, *, require_dict_root: bool = True) -> None:
 
 
 def _strict_json_loads(text: str) -> dict[str, Any]:
-    if not isinstance(text, str):
+    if type(text) is not str:
         raise ValueError("JSON input must be text")
     _reject_lone_surrogates(text)
     _check_json_depth(text)
@@ -383,7 +449,7 @@ def _strict_json_loads(text: str) -> dict[str, Any]:
         object_pairs_hook=_strict_object_pairs_hook,
     )
     _validate_json_tree(value, require_dict_root=True)
-    if not isinstance(value, dict):
+    if type(value) is not dict:
         raise ValueError("JSON root must be an object")
     return value
 
@@ -602,9 +668,12 @@ _KNOWN_ANDROID_DEVICES_FALLBACK: frozenset[str] = frozenset({"hd8", "p7a", "s24"
 
 
 def _validate_timeout(timeout: object) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+    if type(timeout) is not int and type(timeout) is not float:
         raise ValueError("Inventory timeout must be a positive finite number")
-    value = float(timeout)
+    try:
+        value = float(timeout)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ValueError("Inventory timeout must be a positive finite number") from exc
     if not math.isfinite(value) or value <= 0:
         raise ValueError("Inventory timeout must be a positive finite number")
     return value
@@ -629,6 +698,7 @@ def _run_inventory_list(repo_root: Path, *, timeout: float) -> dict[str, Any]:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace",
         check=True,
         env=resolved_env(repo_root),

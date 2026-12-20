@@ -250,7 +250,19 @@ def test_import_safe_when_home_unset_or_malformed(monkeypatch) -> None:
     import pytest
 
     monkeypatch.delenv("STAYTURGID_LANDING_STATE", raising=False)
-    for bad_home in ("", "relative/dir", "/cfg/../escape", "/cfg\nbad", "/cfg\x00bad", "/", " /cfg "):
+    for bad_home in (
+        "",
+        "relative/dir",
+        "/cfg/../escape",
+        "/cfg\nbad",
+        "/cfg\x00bad",
+        "/cfg/\u202ebad",
+        "/cfg/\u200bbad",
+        "/cfg/\u2028bad",
+        "/cfg/\u2029bad",
+        "/",
+        " /cfg ",
+    ):
         with monkeypatch.context() as mp:
             if "\x00" in bad_home:
                 fake_env = dict(os.environ)
@@ -310,7 +322,19 @@ def test_stayturgid_landing_state_env_validation(tmp_path: Path, monkeypatch) ->
     assert fresh.load_state() == {"services": [{"label": "ok"}], "hidden": []}
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    for bad in ("", "rel/state.json", "/cfg/../state.json", "/cfg/state.json/", "/", "/cfg/\x00state.json", "/cfg/\n"):
+    for bad in (
+        "",
+        "rel/state.json",
+        "/cfg/../state.json",
+        "/cfg/state.json/",
+        "/",
+        "/cfg/\x00state.json",
+        "/cfg/\n",
+        "/cfg/\u202estate.json",
+        "/cfg/\u200bstate.json",
+        "/cfg/\u2028state.json",
+        "/cfg/\u2029state.json",
+    ):
         with monkeypatch.context() as mp:
             if "\x00" in bad:
                 fake_env = dict(os.environ)
@@ -327,7 +351,7 @@ def test_stayturgid_landing_state_env_validation(tmp_path: Path, monkeypatch) ->
 def test_monkeypatched_unsafe_state_and_catalog_paths_fail_closed(monkeypatch) -> None:
     import pytest
 
-    for bad_path in (Path("relative/services.json"), Path("/cfg/../services.json"), Path("/")):
+    for bad_path in (None, Path("relative/services.json"), Path("/cfg/../services.json"), Path("/")):
         monkeypatch.setattr(state, "STATE_FILE", bad_path)
         with pytest.raises(ValueError):
             state.load_state()
@@ -424,7 +448,34 @@ def test_read_strict_json_rejects_malicious_payloads(tmp_path: Path, monkeypatch
     with pytest.raises(ValueError):
         state._strict_json_loads('{"a": "\ud800"}')
 
-    # Node count cap
+    # Pre-parse node cap, depth cap, and huge numbers reject BEFORE json.loads runs
+    def _must_not_call_loads(*_args, **_kwargs):
+        raise AssertionError("json.loads must not be called")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(state.json, "loads", _must_not_call_loads)
+        for pre_bad in (
+            "[" + "[]," * 100_005 + "[]]",
+            "{" + '"k":1,' * 50_005 + '"z":1}',
+            "[" * 80 + "]" * 80,
+            '{"n": ' + ("9" * 5000) + "}",
+            '{"n": 1.' + ("0" * 1200) + "}",
+        ):
+            with pytest.raises(ValueError):
+                state._strict_json_loads(pre_bad)
+
+    # Strings containing container tokens and escaped quotes/backslashes count accurately
+    quoted_noise = '{"s": "' + "[]," * 100_005 + '", "k\\\\": "x\\"y"}'
+    parsed_noise = state._strict_json_loads(quoted_noise)
+    assert parsed_noise["k\\"] == 'x"y'
+
+    # Object keys are excluded from node count (1 root dict + 3 values == 4 nodes)
+    monkeypatch.setattr(state, "_MAX_JSON_NODES", 4)
+    assert state._strict_json_loads('{"a": "x", "b": "y", "c": "z"}') == {"a": "x", "b": "y", "c": "z"}
+    with pytest.raises(ValueError):
+        state._strict_json_loads('{"a": "x", "b": "y", "c": "z", "d": "w"}')
+
+    # Node count cap via _read
     monkeypatch.setattr(state, "_MAX_JSON_NODES", 10)
     many = tmp_path / "many.json"
     many.write_text('{"items": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}', encoding="utf-8")
@@ -485,6 +536,9 @@ def test_darwin_root_symlink_exception(monkeypatch) -> None:
         mp.setattr(state.os, "readlink", lambda path, dir_fd=None: "private/var")
         assert state._open_parent_dir_fd(Path("/var/folders")) == 10040
 
+        mp.setattr(state.os, "readlink", lambda path, dir_fd=None: "/private/var")
+        assert state._open_parent_dir_fd(Path("/var/folders")) == 10040
+
         # Rejected on non-darwin
         mp.setattr(state.sys, "platform", "linux")
         with pytest.raises(OSError) as exc_info:
@@ -500,14 +554,15 @@ def test_darwin_root_symlink_exception(monkeypatch) -> None:
             state._open_parent_dir_fd(Path("/var/folders"))
         assert exc_info.value.errno == errno.ELOOP
 
-        # Rejected on darwin when target does not match private/var
+        # Rejected on darwin when target does not match private/var or /private/var
         mp.setattr(
             state.os, "lstat", lambda path, dir_fd=None: SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=0)
         )
-        mp.setattr(state.os, "readlink", lambda path, dir_fd=None: "private/other")
-        with pytest.raises(OSError) as exc_info:
-            state._open_parent_dir_fd(Path("/var/folders"))
-        assert exc_info.value.errno == errno.ELOOP
+        for bad_target in ("private/other", "/private/other"):
+            mp.setattr(state.os, "readlink", lambda path, dir_fd=None, _t=bad_target: _t)
+            with pytest.raises(OSError) as exc_info:
+                state._open_parent_dir_fd(Path("/var/folders"))
+            assert exc_info.value.errno == errno.ELOOP
 
         # Rejected on darwin when private directory is not owned by uid 0
         fake_open_bad, fake_fstat_bad = _make_open(0, 501, 0)
@@ -524,6 +579,21 @@ def test_write_state_pre_disk_validation(tmp_path: Path, monkeypatch) -> None:
 
     import pytest
 
+    class _SubDict(dict):
+        pass
+
+    class _SubList(list):
+        pass
+
+    class _SubStr(str):
+        pass
+
+    class _SubInt(int):
+        pass
+
+    class _SubFloat(float):
+        pass
+
     target = tmp_path / "never-created" / "services.json"
     monkeypatch.setattr(state, "STATE_FILE", target)
 
@@ -539,6 +609,8 @@ def test_write_state_pre_disk_validation(tmp_path: Path, monkeypatch) -> None:
         {"x": 10**5000},
         cyclic,
         {1: "non-str-key"},
+        {_SubStr("k"): "subclass-key"},
+        _SubDict({"k": "v"}),
         ["not-a-dict"],
     ]
     for bad in bad_inputs:
@@ -546,8 +618,18 @@ def test_write_state_pre_disk_validation(tmp_path: Path, monkeypatch) -> None:
             state.write_state(bad)
         assert not target.parent.exists()
 
-    with pytest.raises(TypeError):
-        state.write_state({"x": {1, 2}})
+    for bad_typed in (
+        {"x": {1, 2}},
+        {"x": (1, 2)},
+        {"x": _SubDict({"k": "v"})},
+        {"x": _SubList([1])},
+        {"x": _SubStr("s")},
+        {"x": _SubInt(1)},
+        {"x": _SubFloat(1.5)},
+    ):
+        with pytest.raises(TypeError):
+            state.write_state(bad_typed)
+        assert not target.parent.exists()
 
     monkeypatch.setattr(state, "_MAX_STATE_BYTES", 16)
     with pytest.raises(ValueError):
@@ -570,7 +652,23 @@ def test_write_state_modes_symlinks_short_writes_and_cleanup(tmp_path: Path, mon
     target = nested_dir / "services.json"
     monkeypatch.setattr(state, "STATE_FILE", target)
 
-    state.write_state({"services": [{"label": "ok"}], "hidden": []})
+    real_mkdir = os.mkdir
+    real_fsync = os.fsync
+    init_events: list[str] = []
+
+    def track_mkdir(path, mode=0o777, *, dir_fd=None):
+        init_events.append(f"mkdir:{path}")
+        return real_mkdir(path, mode=mode, dir_fd=dir_fd)
+
+    def track_init_fsync(fd):
+        init_events.append("fsync")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(state.os, "mkdir", track_mkdir)
+        mp.setattr(state.os, "fsync", track_init_fsync)
+        state.write_state({"services": [{"label": "ok"}], "hidden": []})
+    assert init_events == ["mkdir:sub", "fsync", "mkdir:landing", "fsync", "fsync", "fsync"]
     assert stat_mod.S_IMODE(pre_existing.stat().st_mode) == 0o755
     assert stat_mod.S_IMODE((pre_existing / "sub").stat().st_mode) == 0o700
     assert stat_mod.S_IMODE(nested_dir.stat().st_mode) == 0o700
@@ -675,7 +773,13 @@ def test_run_inventory_list_subprocess_hardening_and_diagnostics(caplog, monkeyp
 
     import pytest
 
-    bad_timeouts: list[Any] = [0, -1, float("nan"), float("inf"), True, "30"]
+    class _SubInt(int):
+        pass
+
+    class _SubFloat(float):
+        pass
+
+    bad_timeouts: list[Any] = [0, -1, float("nan"), float("inf"), True, "30", 10**400, _SubInt(5), _SubFloat(5.0)]
     for bad_timeout in bad_timeouts:
         with pytest.raises(ValueError):
             state._validate_timeout(bad_timeout)
@@ -693,13 +797,19 @@ def test_run_inventory_list_subprocess_hardening_and_diagnostics(caplog, monkeyp
     def fake_run(cmd, **kwargs):
         captured["cmd"] = cmd
         captured.update(kwargs)
-        return SimpleNamespace(stdout='{"stayturgid": {"hosts": ["dev1", "bad\\nhost", "", " pad ", 123]}}')
+        return SimpleNamespace(
+            stdout=(
+                '{"stayturgid": {"hosts": ["dev1", "bad\\nhost", "dev\\u202ebad", '
+                '"dev\\u200bbad", "dev\\u2028bad", "dev\\u2029bad", "", " pad ", 123]}}'
+            )
+        )
 
     monkeypatch.setattr(state.subprocess, "run", fake_run)
     state._known_android_devices.cache_clear()
     try:
         assert state._known_android_devices() == frozenset({"dev1"})
         assert captured["stdin"] is subprocess.DEVNULL
+        assert captured["encoding"] == "utf-8"
         assert captured["errors"] == "replace"
         assert captured["check"] is True
         assert isinstance(captured["timeout"], float) and captured["timeout"] > 0
@@ -772,6 +882,8 @@ def test_natural_sort_and_helpers_handle_huge_digits_shapes_and_controls(monkeyp
     assert state.natural_sort_key("007") == state.natural_sort_key("7")
     assert state.natural_sort_key(None) == []
     assert state.natural_sort_key("a\x1b[31m\nb") == state.natural_sort_key("a [31m b")
+    assert state._clean_text("a\u202eb\u200bc\u2028d\u2029e") == "a b c d e"
+    assert state._sanitize_diagnostic("x\u202ey\u200bz\u2028w\u2029v") == "x y z w v"
 
     # Non-dict / non-list / non-str / control-char guards
     non_dict: Any = "not-a-dict"
