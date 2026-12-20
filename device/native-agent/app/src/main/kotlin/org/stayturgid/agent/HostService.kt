@@ -167,7 +167,7 @@ class HostService : Service() {
         // Peer-start (issue #61): screen-independent, app-process (no local
         // Shizuku needed). No-op unless this device has assigned Fire targets.
         startPeerStartLoop()
-        if (screenOn) onScreenOn() else ensureBound()
+        if (screenOn) onScreenOn(stopLocate = false) else ensureBound()
         Log.i(TAG, "HostService created screenOn=$screenOn")
     }
 
@@ -241,9 +241,10 @@ class HostService : Service() {
         super.onDestroy()
     }
 
-    private fun onScreenOn() {
+    private fun onScreenOn(stopLocate: Boolean = true) {
         screenOn = true
         Log.i(TAG, "SCREEN_ON")
+        if (stopLocate) LocateSound.stopOnScreenOn()
         ensureBound()
         if (bound) startPingLoop()
     }

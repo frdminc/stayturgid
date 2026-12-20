@@ -25,11 +25,13 @@ import android.util.Log
  * ```
  *
  * `secs` > 0 plays (or keeps playing) until that many seconds after the last renewal, so a dead
- * Termux can't leave it on; `secs` 0 stops at once. While [QuietMode] lasts it refuses to play
- * unless `--ez force true` (an explicit ring). The agent plays it rather than termux-media-player
- * because only an app can pin the output to the built-in speaker (never a connected Bluetooth
- * device) and vibrate alongside. Exported like [PeerStartReceiver]: the worst a stranger can do is
- * ring the phone for [MAX_LEASE_SEC].
+ * Termux can't leave it on; `secs` 0 stops at once. [HostService] also stops active `force=true`
+ * ring playback and vibration on `Intent.ACTION_SCREEN_ON` (matching Termux's `ring`), while
+ * leaving `force=false` battery alarms playing so Termux does not restart them in a 4 s loop.
+ * While [QuietMode] lasts it refuses to play unless `--ez force true` (an explicit ring). The agent
+ * plays it rather than termux-media-player because only an app can pin the output to the built-in
+ * speaker (never a connected Bluetooth device) and vibrate alongside. Exported like
+ * [PeerStartReceiver]: the worst a stranger can do is ring the phone for [MAX_LEASE_SEC].
  *
  * [ACTION_TORCH_OFF] (2026-10-17) is the end of every flashlight alarm: [Torch.off].
  */
@@ -58,6 +60,57 @@ class LocateSoundReceiver : BroadcastReceiver() {
     }
 }
 
+/**
+ * Tracks one active locate-sound session (lease timer, player, vibrator, volume restore) so
+ * screen-on stopping and teardown run in plain JVM unit tests with no Android types.
+ */
+class LocateSoundSession(
+    private val cancelLease: () -> Unit,
+    private val stopPlayer: () -> Unit,
+    private val cancelVibrator: () -> Unit,
+    private val restoreVolume: () -> Unit,
+) {
+    private var playing = false
+    private var activeForce = false
+
+    fun markPlaying(force: Boolean) {
+        playing = true
+        activeForce = force
+    }
+
+    fun isPlaying(): Boolean = playing
+
+    /** Tears down lease, player, vibration, and volume unconditionally. */
+    fun stop() {
+        playing = false
+        activeForce = false
+        try {
+            cancelLease()
+        } finally {
+            stopAfterLease()
+        }
+    }
+
+    private fun stopAfterLease() {
+        try {
+            stopPlayer()
+        } finally {
+            try {
+                cancelVibrator()
+            } finally {
+                restoreVolume()
+            }
+        }
+    }
+
+    /** Stops an active `force=true` session when the screen turns on; returns true if stopped. */
+    fun stopOnScreenOn(): Boolean {
+        if (!playing || !activeForce) return false
+        stop()
+        return true
+    }
+}
+
 /** The player: alarm usage at full alarm volume, on the built-in speaker, vibrating throughout. */
 object LocateSound {
     private const val TAG = "StayTurgidLocate"
@@ -75,6 +128,31 @@ object LocateSound {
     private var player: MediaPlayer? = null
     private var vibrator: Vibrator? = null
     private var restore: (() -> Unit)? = null
+    private val session =
+        LocateSoundSession(
+            cancelLease = { handler.removeCallbacks(stopRunnable) },
+            stopPlayer = {
+                val mp = player
+                player = null
+                if (mp != null) {
+                    try {
+                        mp.stop()
+                    } catch (e: IllegalStateException) {
+                        Log.w(TAG, "player already stopped or invalid during stop: ${e.message}")
+                    } finally {
+                        mp.release()
+                    }
+                }
+            },
+            cancelVibrator = {
+                vibrator?.cancel()
+                vibrator = null
+            },
+            restoreVolume = {
+                restore?.invoke()
+                restore = null
+            },
+        )
 
     fun play(context: Context, secs: Int, force: Boolean = false) {
         if (!force && QuietMode.isQuiet(context)) {
@@ -84,7 +162,10 @@ object LocateSound {
         }
         handler.removeCallbacks(stopRunnable)
         handler.postDelayed(stopRunnable, secs * MS_PER_SEC)
-        if (player != null) return
+        if (player != null) {
+            session.markPlaying(force)
+            return
+        }
         val audio = context.getSystemService(AudioManager::class.java)
         val before = audio.getStreamVolume(AudioManager.STREAM_ALARM)
         audio.setStreamVolume(
@@ -110,21 +191,20 @@ object LocateSound {
         mp.isLooping = true
         mp.start()
         player = mp
+        session.markPlaying(force)
         vibrator = vibrator(context).also { vibrate(it) }
-        Log.i(TAG, "playing for ${secs}s (speaker=${speaker != null})")
+        Log.i(TAG, "playing for ${secs}s (speaker=${speaker != null}, force=$force)")
     }
 
     fun stop() {
-        handler.removeCallbacks(stopRunnable)
-        player?.run {
-            stop()
-            release()
-        }
-        player = null
-        vibrator?.cancel()
-        vibrator = null
-        restore?.invoke()
-        restore = null
+        session.stop()
+    }
+
+    /** Stops active `force=true` ring playback and vibration on `Intent.ACTION_SCREEN_ON`. */
+    fun stopOnScreenOn(): Boolean {
+        val stopped = session.stopOnScreenOn()
+        if (stopped) Log.i(TAG, "screen on: stopped locate sound")
+        return stopped
     }
 
     private fun vibrator(context: Context): Vibrator =
