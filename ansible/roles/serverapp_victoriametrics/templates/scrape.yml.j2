@@ -18,6 +18,7 @@ scrape_configs:
 {% for module, targets in (serverapp_victoriametrics_blackbox_targets | default({})).items() %}
 {% if targets | length > 0 %}
   - job_name: "blackbox-{{ module }}"
+    scrape_interval: {{ serverapp_victoriametrics_blackbox_scrape_interval }}
     metrics_path: /probe
     params:
       module: ["{{ module }}"]
