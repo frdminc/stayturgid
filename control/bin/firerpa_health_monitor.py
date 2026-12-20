@@ -53,6 +53,17 @@ RECOVERY_MODE_CONTROL_NODE_ADB = "control-node-adb"
 # takes about five minutes before FIRERPA's gRPC endpoint is usable.
 RECOVERY_READY_ATTEMPTS = 30
 RECOVERY_READY_INTERVAL_SECONDS = 10
+# Upper bound for `firerpa_lifecycle.py start` at its default --timeout=30.0.
+# Phase breakdown: validate() 4*15 (60s) + pre-checks active sha256, _port_open,
+# flapping-port driver_pids, _port_open (15+5+10+5=35s; 25s cold start) +
+# _launch_signed_server() signed _copy_atomic, launch, _wait_for (15+12+30=57s)
+# + _activate_coexistence_driver() original-helpers wait, patched _copy_atomic,
+# kill, replacement wait, remaining driver_pids, kill -9, retry wait, final
+# _port_open (30+15+15+30+10+15+30+5=150s) = 302s (292s cold start). 320s gives
+# margin above the sequential worst case while staying aligned with start_adb.py.
+# Note: _wait_for invokes its predicate once more after deadline, so theoretical
+# worst-case probe overrun is +70s (372s) if every probe stalls.
+FIRERPA_LIFECYCLE_TIMEOUT_SECONDS = 320
 
 
 def check_device(alias: str, ip: str, port: int = 65000) -> dict:
@@ -152,7 +163,7 @@ def recover_device(target: FirerpaTarget) -> tuple[bool, str]:
             ],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=FIRERPA_LIFECYCLE_TIMEOUT_SECONDS,
             check=False,
         )
     except subprocess.TimeoutExpired:
