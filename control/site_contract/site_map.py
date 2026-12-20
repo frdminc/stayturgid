@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import string
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,8 @@ ALLOWED_SERVERAPP_MODES = frozenset({"own", "inject", "off"})
 _MACOS_PRIVATE_ROOT_LINKS = frozenset({"var", "tmp", "etc"})
 _ASCII_LOWER_TRANS = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+_.-")
+_HOST_CHARS = frozenset(string.ascii_letters + string.digits + ".-")
+_IPV6_CHARS = frozenset(string.hexdigits + ":.%")
 _PEM_LABEL_CHARS = frozenset(string.ascii_letters + string.digits + " _-")
 _URL_STOP_CHARS = frozenset(" \n\"'<>)]}`")
 _AUTH_DELIM_CHARS = frozenset(" \n,;)]}\"'")
@@ -73,6 +76,67 @@ _ANSI_STRING_STARTERS = frozenset("]PX^_")
 _C1_STRING_STARTERS = frozenset("\x9d\x90\x98\x9e\x9f")
 _MULTI_TOKEN_AUTH_SCHEMES = frozenset({"digest", "aws4-hmac-sha256"})
 _URL_SPLIT_PREDECESSORS = frozenset(",;=&")
+_SECRET_KV_KEYS = frozenset(
+    {
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "auth_token",
+        "session_token",
+        "bearer_token",
+        "csrf_token",
+        "xsrf_token",
+        "token",
+        "api_key",
+        "apikey",
+        "x_api_key",
+        "access_key",
+        "secret_key",
+        "private_key",
+        "client_secret",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "passphrase",
+        "auth",
+        "authorization",
+        "proxy_authorization",
+        "bearer",
+        "credential",
+        "credentials",
+        "jwt",
+        "session",
+        "sessionid",
+        "jsessionid",
+        "phpsessid",
+        "sig",
+        "signature",
+        "x_amz_signature",
+        "x_amz_security_token",
+        "x_amz_credential",
+        "code",
+        "key",
+    }
+)
+_SECRET_KV_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_apikey",
+    "_api_key",
+    "_access_key",
+    "_private_key",
+    "_secret_key",
+    "_signing_key",
+    "_auth_key",
+    "_session_key",
+    "_jsessionid",
+    "_sessionid",
+    "_signature",
+)
 _CONTROL_OR_ESC_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
@@ -331,8 +395,81 @@ def _should_split_url_before(before: str) -> bool:
     return tail.isdigit()
 
 
+def _is_clean_host_port(host_port: str) -> bool:
+    """Return True if ``host_port`` is a valid host or ``[ipv6]`` with optional port 1..65535."""
+    if not host_port:
+        return False
+    if host_port.startswith("["):
+        rb = host_port.find("]")
+        if rb == -1:
+            return False
+        ipv6 = host_port[1:rb]
+        if not ipv6 or ":" not in ipv6 or any(ch not in _IPV6_CHARS for ch in ipv6):
+            return False
+        rest = host_port[rb + 1 :]
+        if not rest:
+            return True
+        if not rest.startswith(":"):
+            return False
+        port = rest[1:]
+        return (
+            bool(port)
+            and port.isascii()
+            and port.isdigit()
+            and not port.startswith("0")
+            and len(port) <= 5
+            and 1 <= int(port) <= 65535
+        )
+    if ":" in host_port:
+        if host_port.count(":") != 1:
+            return False
+        host, port = host_port.split(":", 1)
+        if (
+            not port
+            or not port.isascii()
+            or not port.isdigit()
+            or port.startswith("0")
+            or len(port) > 5
+            or not (1 <= int(port) <= 65535)
+        ):
+            return False
+    else:
+        host = host_port
+    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    if any(ch not in _HOST_CHARS for ch in host):
+        return False
+    return all(label and not label.startswith("-") and not label.endswith("-") for label in host.split("."))
+
+
+def _is_secret_kv_key(norm_key: str) -> bool:
+    return norm_key in _SECRET_KV_KEYS or norm_key.endswith(_SECRET_KV_SUFFIXES)
+
+
+def _has_secret_kv(text: str, lower: str, start: int, end: int) -> bool:
+    """Return True if ``text[start:end]`` contains a secret-like ``key=value`` parameter in O(N)."""
+    pos = start
+    while pos < end:
+        eq = text.find("=", pos, end)
+        if eq == -1:
+            return False
+        key_start = pos
+        for sep in ("&", ";", "?", "#"):
+            idx = text.rfind(sep, key_start, eq)
+            if idx != -1 and idx + 1 > key_start:
+                key_start = idx + 1
+        if eq > key_start:
+            raw_key = lower[key_start:eq]
+            if "%" in raw_key and len(raw_key) <= 128:
+                raw_key = _multi_unquote(raw_key).translate(_ASCII_LOWER_TRANS)
+            if _is_secret_kv_key(raw_key.replace("-", "_")):
+                return True
+        pos = eq + 1
+    return False
+
+
 def _scrub_urls_and_fragments(text: str) -> str:
-    """Scrub URL userinfo/path-params/query/fragment and bare ``#id_token=`` in O(N)."""
+    """Scrub URL userinfo/path-params/query/fragment and bare ``?``/``#`` secret parameters in O(N)."""
     n = len(text)
     out: list[str] = []
     i = 0
@@ -391,10 +528,23 @@ def _scrub_urls_and_fragments(text: str) -> str:
         has_fragment = rel_h != -1
 
         if "@" in authority_and_path:
-            first_slash = authority_and_path.find("/")
-            last_at = authority_and_path.rfind("@")
-            if first_slash == -1 or last_at < first_slash or ":" in authority_and_path[:last_at]:
-                authority_and_path = "<redacted>" + authority_and_path[last_at:]
+            last_nonslash_at = -1
+            search_end = len(authority_and_path)
+            while True:
+                cand = authority_and_path.rfind("@", 0, search_end)
+                if cand == -1:
+                    break
+                if cand == 0 or authority_and_path[cand - 1] != "/":
+                    last_nonslash_at = cand
+                    break
+                search_end = cand
+            if last_nonslash_at != -1:
+                authority_and_path = "<redacted>" + authority_and_path[last_nonslash_at:]
+            else:
+                first_slash = authority_and_path.find("/")
+                if first_slash == -1 or not _is_clean_host_port(authority_and_path[:first_slash]):
+                    last_at = authority_and_path.rfind("@")
+                    authority_and_path = "<redacted>" + authority_and_path[last_at:]
 
         path_start = authority_and_path.find("/")
         if path_start != -1:
@@ -411,20 +561,39 @@ def _scrub_urls_and_fragments(text: str) -> str:
         i = url_end
 
     joined = "".join(out)
+    if "?" not in joined and "#" not in joined:
+        return joined
     lower = joined.translate(_ASCII_LOWER_TRANS)
     m = len(joined)
     frag_out: list[str] = []
     j = 0
+    next_q = joined.find("?", 0)
+    next_h = joined.find("#", 0)
     while j < m:
-        pos = lower.find("#id_token=", j)
+        if next_q != -1 and next_q < j:
+            next_q = joined.find("?", j)
+        if next_h != -1 and next_h < j:
+            next_h = joined.find("#", j)
+        if next_q == -1:
+            pos = next_h
+        elif next_h == -1:
+            pos = next_q
+        else:
+            pos = min(next_q, next_h)
         if pos == -1:
             frag_out.append(joined[j:])
             break
-        frag_out.append(joined[j:pos])
-        end_pos = pos + len("#id_token=")
+        marker = joined[pos]
+        end_pos = pos + 1
         while end_pos < m and joined[end_pos] not in _URL_STOP_CHARS:
+            if marker == "?" and joined[end_pos] == "#":
+                break
             end_pos += 1
-        frag_out.append("#<redacted>")
+        if end_pos > pos + 1 and _has_secret_kv(joined, lower, pos + 1, end_pos):
+            frag_out.append(joined[j:pos])
+            frag_out.append(marker + "<redacted>")
+        else:
+            frag_out.append(joined[j:end_pos])
         j = end_pos
     return "".join(frag_out)
 
@@ -747,12 +916,20 @@ def _open_macos_private_dir(root_fd: int, part: str, dir_flags: int, source: Pat
     priv_fd = os.open("private", dir_flags, dir_fd=root_fd)
     try:
         priv_stat = os.fstat(priv_fd)
-        if not stat.S_ISDIR(priv_stat.st_mode) or priv_stat.st_uid != 0:
+        if (
+            not stat.S_ISDIR(priv_stat.st_mode)
+            or priv_stat.st_uid != 0
+            or ((priv_stat.st_mode & 0o022) != 0 and not (priv_stat.st_mode & stat.S_ISVTX))
+        ):
             raise SiteMapError(f"site map path traverses unsafe /private directory: {source}")
         next_fd = os.open(part, dir_flags, dir_fd=priv_fd)
         try:
             next_stat = os.fstat(next_fd)
-            if not stat.S_ISDIR(next_stat.st_mode) or next_stat.st_uid != 0:
+            if (
+                not stat.S_ISDIR(next_stat.st_mode)
+                or next_stat.st_uid != 0
+                or ((next_stat.st_mode & 0o022) != 0 and not (next_stat.st_mode & stat.S_ISVTX))
+            ):
                 raise SiteMapError(f"site map path traverses unsafe /private/{part} directory: {source}")
             return next_fd
         except BaseException:
@@ -793,7 +970,12 @@ def _read_bounded_regular_file(source: Path, *, missing_ok: bool) -> tuple[str, 
             except OSError as exc:
                 if missing_ok and exc.errno in (errno.ENOENT, errno.ENOTDIR):
                     return None
-                if idx == 0 and exc.errno == errno.ELOOP and part in _MACOS_PRIVATE_ROOT_LINKS:
+                if (
+                    sys.platform == "darwin"
+                    and idx == 0
+                    and exc.errno == errno.ELOOP
+                    and part in _MACOS_PRIVATE_ROOT_LINKS
+                ):
                     next_fd = _open_macos_private_dir(dir_fd, part, dir_flags, source)
                     canonical_parts = ["private", part]
                 else:

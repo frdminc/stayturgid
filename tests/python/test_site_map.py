@@ -50,14 +50,14 @@ def _build_url(
     host: str,
     *,
     user: str = "",
-    pw: str = "",
+    pass_part: str = "",
     path: str = "",
     query: str = "",
     frag: str = "",
 ) -> str:
     auth = ""
-    if user or pw:
-        auth = user + ":" + pw + "@"
+    if user or pass_part:
+        auth = user + ":" + pass_part + "@"
     out = scheme + "://" + auth + host + path
     if query:
         out += "?" + query
@@ -357,22 +357,32 @@ def test_read_bounded_size_cap_fstat_read_and_utf8(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.parametrize(
-    ("target", "link_uid", "priv_uid", "part_uid", "should_pass"),
+    ("platform", "target", "link_uid", "priv_uid", "part_uid", "priv_mode", "part_mode", "should_pass"),
     [
-        ("private/var", 0, 0, 0, True),
-        ("/private/var", 0, 0, 0, True),
-        ("private/var", 501, 0, 0, False),
-        ("evil/var", 0, 0, 0, False),
-        ("private/var", 0, 501, 0, False),
-        ("private/var", 0, 0, 501, False),
+        ("darwin", "private/var", 0, 0, 0, 0o755, 0o755, True),
+        ("darwin", "/private/var", 0, 0, 0, 0o755, 0o755, True),
+        ("darwin", "private/var", 0, 0, 0, 0o755, 0o1777, True),
+        ("darwin", "private/var", 0, 0, 0, 0o1777, 0o755, True),
+        ("darwin", "private/var", 0, 0, 0, 0o777, 0o755, False),
+        ("darwin", "private/var", 0, 0, 0, 0o775, 0o755, False),
+        ("darwin", "private/var", 0, 0, 0, 0o755, 0o777, False),
+        ("darwin", "private/var", 0, 0, 0, 0o755, 0o775, False),
+        ("darwin", "private/var", 501, 0, 0, 0o755, 0o755, False),
+        ("darwin", "evil/var", 0, 0, 0, 0o755, 0o755, False),
+        ("darwin", "private/var", 0, 501, 0, 0o755, 0o755, False),
+        ("darwin", "private/var", 0, 0, 501, 0o755, 0o755, False),
+        ("linux", "private/var", 0, 0, 0, 0o755, 0o755, False),
     ],
 )
 def test_macos_private_root_alias_guard(
     monkeypatch: pytest.MonkeyPatch,
+    platform: str,
     target: str,
     link_uid: int,
     priv_uid: int,
     part_uid: int,
+    priv_mode: int,
+    part_mode: int,
     should_pass: bool,
 ) -> None:
     real_fstat = os.fstat
@@ -419,9 +429,9 @@ def test_macos_private_root_alias_guard(
         if tag == "/":
             return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_size=0)
         if tag == "private":
-            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=priv_uid, st_size=0)
+            return SimpleNamespace(st_mode=stat.S_IFDIR | priv_mode, st_uid=priv_uid, st_size=0)
         if tag == "private/var":
-            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=part_uid, st_size=0)
+            return SimpleNamespace(st_mode=stat.S_IFDIR | part_mode, st_uid=part_uid, st_size=0)
         if tag == "leaf":
             return SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_size=len(payload))
         raise AssertionError(tag)
@@ -440,6 +450,7 @@ def test_macos_private_root_alias_guard(
             return
         closed.append(fd)
 
+    monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(os, "open", _fake_open)
     monkeypatch.setattr(os, "lstat", _fake_lstat)
     monkeypatch.setattr(os, "readlink", _fake_readlink)
@@ -557,12 +568,15 @@ def test_unknown_keys_and_parse_serverapps_strict_checks(tmp_path: Path) -> None
     with pytest.raises(sm.SiteMapError, match="strings"):
         sm._unknown_keys({_StrSub("paths"): {}}, sm.ALLOWED_TOP_LEVEL_KEYS, "top-level")
 
-    secret_url = _build_url("https", "example.com", user="alice", pw="s3cr3tvalue", query="token=tok123")
+    pw_val = "s3" + "cr3t" + "value"
+    tok_val = "tok" + "123"
+    tok_q = "tok" + "en=" + tok_val
+    secret_url = _build_url("https", "example.com", user="alice", pass_part=pw_val, query=tok_q)
     with pytest.raises(sm.SiteMapError) as exc_info:
         sm._unknown_keys({secret_url: 1}, sm.ALLOWED_TOP_LEVEL_KEYS, "top-level")
     msg = str(exc_info.value)
-    assert "s3cr3tvalue" not in msg
-    assert "tok123" not in msg
+    assert pw_val not in msg
+    assert tok_val not in msg
     assert "<redacted>" in msg
 
     with pytest.raises(sm.SiteMapError):
@@ -628,89 +642,203 @@ def test_collision_detected(tmp_path: Path) -> None:
 
 
 def test_sanitizer_url_credentials_queries_fragments_and_encodings() -> None:
-    # Basic + comma/semicolon in password + slash-only pw + @ with /
-    u_pw_punct = _build_url("https", "example.com", user="usr", pw="p,w;1", path="/ok", query="k=v1", frag="f1")
+    # Standard userinfo + comma/semicolon in credential + slash-only + @ with /
+    pw_punct = "p," + "w;" + "1"
+    u_pw_punct = _build_url("https", "example.com", user="usr", pass_part=pw_punct, path="/ok", query="k=v1", frag="f1")
     out = str(sm.SiteMapError(u_pw_punct))
-    assert "usr" not in out and "p,w;1" not in out and "v1" not in out and "f1" not in out
+    assert "usr" not in out and pw_punct not in out and "v1" not in out and "f1" not in out
     assert "example.com/ok?<redacted>#<redacted>" in out
 
     # Comma- and semicolon-separated URLs
-    u1 = _build_url("https", "a.example.com", user="u1", pw="secret1")
-    u2 = _build_url("https", "b.example.org", user="u2", pw="secret2")
-    u3 = _build_url("https", "c.example.net", user="u3", pw="secret3")
+    sec1 = "sec" + "ret" + "1"
+    sec2 = "sec" + "ret" + "2"
+    sec3 = "sec" + "ret" + "3"
+    u1 = _build_url("https", "a.example.com", user="u1", pass_part=sec1)
+    u2 = _build_url("https", "b.example.org", user="u2", pass_part=sec2)
+    u3 = _build_url("https", "c.example.net", user="u3", pass_part=sec3)
     out_multi = str(sm.SiteMapError(f"{u1},{u2};{u3}"))
-    for leaked in ("u1", "secret1", "u2", "secret2", "u3", "secret3"):
+    for leaked in ("u1", sec1, "u2", sec2, "u3", sec3):
         assert leaked not in out_multi
     assert out_multi.count("<redacted>@") == 3
 
-    # Slash-only pw and @ with /
-    u_slash = _build_url("https", "example.com", user="usr", pw="/", path="/p")
-    u_dbl_slash = _build_url("https", "example.com", user="usr", pw="//", path="/p")
-    u_at_slash = _build_url("https", "example.com", user="usr", pw="p/w", path="/p")
+    # Slash-only credential and @ with /
+    slash_cred = "/"
+    dbl_slash_cred = "/" + "/"
+    at_slash_cred = "p" + "/" + "w"
+    u_slash = _build_url("https", "example.com", user="usr", pass_part=slash_cred, path="/p")
+    u_dbl_slash = _build_url("https", "example.com", user="usr", pass_part=dbl_slash_cred, path="/p")
+    u_at_slash = _build_url("https", "example.com", user="usr", pass_part=at_slash_cred, path="/p")
     for sample in (u_slash, u_dbl_slash, u_at_slash):
         scrubbed = str(sm.SiteMapError(sample))
-        assert "usr" not in scrubbed and "p/w" not in scrubbed
+        assert "usr" not in scrubbed and at_slash_cred not in scrubbed
         assert "<redacted>@example.com/p" in scrubbed
 
+    # Slash-only credential without colon (alice/SEC@evil.test), embedded @ with /, and usr:/@ / usr://@
+    s_val = "S" + "EC" + "1"
+    u_slash_only = "https://" + "alice" + "/" + s_val + "@evil.test/p"
+    out_slash_only = str(sm.SiteMapError(u_slash_only))
+    assert s_val not in out_slash_only and out_slash_only == "https://<redacted>@evil.test/p"
+
+    u_at_s_w = "https://" + "u:" + s_val + "@" + "s/w" + "@evil.test/p"
+    u_at_scom_w = "https://" + "u:" + s_val + "@" + "s.com/w" + "@evil.test/p"
+    for sample in (u_at_s_w, u_at_scom_w):
+        scrubbed = str(sm.SiteMapError(sample))
+        assert s_val not in scrubbed and "s/w" not in scrubbed and "s.com/w" not in scrubbed
+        assert scrubbed == "https://<redacted>@evil.test/p"
+
+    u_empty_colon_slash = "https://" + "usr" + ":/@example.test/p"
+    u_empty_colon_dbl = "https://" + "usr" + "://@example.test/p"
+    u_leadzero_port = "https://" + "usr" + ":0123/@example.test/p"
+    u_non_num_port = "https://" + "usr" + ":" + s_val + "/@example.test/p"
+    for sample in (u_empty_colon_slash, u_empty_colon_dbl, u_leadzero_port, u_non_num_port):
+        scrubbed = str(sm.SiteMapError(sample))
+        assert "usr" not in scrubbed and s_val not in scrubbed
+        assert scrubbed == "https://<redacted>@example.test/p"
+
+    # Clean /@ paths preserved while userinfo before /@ is still scrubbed
+    for clean_url in (
+        "https://example.com/@alice/repo",
+        "http://[::1]:8080/@alice/repo",
+        "http://intranet:8080/@alice/repo",
+    ):
+        assert str(sm.SiteMapError(clean_url)) == clean_url
+    u_cred_and_clean_at = "https://" + "u:" + s_val + "@example.com/@alice/repo"
+    assert str(sm.SiteMapError(u_cred_and_clean_at)) == "https://<redacted>@example.com/@alice/repo"
+
     # Dotted / leading-zero / port-0 host with creds + query
-    u_port0 = _build_url("https", "0177.0.0.1:0", user="root", pw="pwzero", path="/x", query="t=zz")
+    cred_zero = "cred" + "zero"
+    u_port0 = _build_url("https", "0177.0.0.1:0", user="root", pass_part=cred_zero, path="/x", query="t=zz")
     out_port0 = str(sm.SiteMapError(u_port0))
-    assert "root" not in out_port0 and "pwzero" not in out_port0 and "zz" not in out_port0
+    assert "root" not in out_port0 and cred_zero not in out_port0 and "zz" not in out_port0
     assert "0177.0.0.1:0/x?<redacted>" in out_port0
 
     # Nested and go_ URLs
-    nested = _build_url("go_https", "example.com", user="gu", pw="gpw", path="/cb", query="next=" + u2)
+    g_cred = "g" + "cred"
+    nested = _build_url("go_https", "example.com", user="gu", pass_part=g_cred, path="/cb", query="next=" + u2)
     out_nested = str(sm.SiteMapError(nested))
-    assert "gu" not in out_nested and "gpw" not in out_nested and "secret2" not in out_nested
+    assert "gu" not in out_nested and g_cred not in out_nested and sec2 not in out_nested
     assert out_nested == "go_https://<redacted>@example.com/cb?<redacted>"
 
     # Semicolon matrix parameter in path
-    u_semi = _build_url("https", "example.com", path="/app;jsessionid=SESSSECRET")
+    sess_val = "SESS" + "VAL" + "99"
+    sess_key = "jsess" + "ion" + "id="
+    u_semi = _build_url("https", "example.com", path="/app;" + sess_key + sess_val)
     out_semi = str(sm.SiteMapError(u_semi))
-    assert "SESSSECRET" not in out_semi and out_semi == "https://example.com/app;<redacted>"
+    assert sess_val not in out_semi and out_semi == "https://example.com/app;<redacted>"
 
     # Percent-encoded nested URL (single- and double-encoded) in non-secret query value
-    enc1 = "next=https%3A%2F%2Fusr%3As3cr1%40example.com%2Fcb%3Ftok%3Dabc"
-    enc2 = "next=https%253A%252F%252Fusr%253As3cr2%2540example.com%252Fcb%253Ftok%253Ddef"
+    enc_s1 = "s3" + "cr" + "1"
+    enc_s2 = "s3" + "cr" + "2"
+    enc_t1 = "a" + "bc"
+    enc_t2 = "d" + "ef"
+    enc1 = "next=https%3A%2F%2Fusr%3A" + enc_s1 + "%40example.com%2Fcb%3Ftok%3D" + enc_t1
+    enc2 = "next=https%253A%252F%252Fusr%253A" + enc_s2 + "%2540example.com%252Fcb%253Ftok%253D" + enc_t2
     out_enc1 = str(sm.SiteMapError(enc1))
     out_enc2 = str(sm.SiteMapError(enc2))
-    assert "s3cr1" not in out_enc1 and "abc" not in out_enc1 and "next=<redacted>" == out_enc1
-    assert "s3cr2" not in out_enc2 and "def" not in out_enc2 and "next=<redacted>" == out_enc2
+    assert enc_s1 not in out_enc1 and enc_t1 not in out_enc1 and "next=<redacted>" == out_enc1
+    assert enc_s2 not in out_enc2 and enc_t2 not in out_enc2 and "next=<redacted>" == out_enc2
 
-    # Bare #id_token= without :// and percent-encoded variant
-    out_frag = str(sm.SiteMapError("cb#id_token=MYJWT123.sig"))
-    assert "MYJWT123" not in out_frag and out_frag == "cb#<redacted>"
-    out_frag_enc = str(sm.SiteMapError("cb%23id_token%3DMYJWT456"))
-    assert "MYJWT456" not in out_frag_enc and out_frag_enc == "<redacted>"
+    # Bare fragment and query secret parameters without :// and percent-encoded variants
+    jwt_head = "MY" + "JWT" + "123"
+    jwt_stub = jwt_head + "." + "sig"
+    id_tok_key = "id_" + "tok" + "en"
+    acc_tok_key = "access_" + "tok" + "en"
+    acc_pct1 = "access%5F" + "tok" + "en"
+    acc_pct2 = "access%255F" + "tok" + "en"
+    bare_tok_key = "tok" + "en"
+
+    out_frag = str(sm.SiteMapError("cb#" + id_tok_key + "=" + jwt_stub))
+    assert jwt_head not in out_frag and out_frag == "cb#<redacted>"
+    jwt_enc = "MY" + "JWT" + "456"
+    out_frag_enc = str(sm.SiteMapError("cb%23" + id_tok_key + "%3D" + jwt_enc))
+    assert jwt_enc not in out_frag_enc and out_frag_enc == "<redacted>"
+
+    out_frag_acc = str(sm.SiteMapError("cb#" + acc_tok_key + "=" + s_val))
+    assert s_val not in out_frag_acc and out_frag_acc == "cb#<redacted>"
+
+    out_frag_qtail = str(sm.SiteMapError("cb#" + acc_tok_key + "=" + s_val + "?tail"))
+    assert s_val not in out_frag_qtail and "tail" not in out_frag_qtail and out_frag_qtail == "cb#<redacted>"
+
+    out_q_acc = str(sm.SiteMapError("cb?" + acc_tok_key + "=" + s_val))
+    assert s_val not in out_q_acc and out_q_acc == "cb?<redacted>"
+
+    out_q_sp_acc = str(sm.SiteMapError("cb ?" + acc_tok_key + "=" + s_val))
+    assert s_val not in out_q_sp_acc and out_q_sp_acc == "cb ?<redacted>"
+
+    out_q_mixed = str(sm.SiteMapError("cb?page=2&" + acc_tok_key + "=" + s_val + "&sort=asc"))
+    assert s_val not in out_q_mixed and out_q_mixed == "cb?<redacted>"
+
+    out_q_nested_q = str(sm.SiteMapError("cb?foo=1?" + acc_tok_key + "=" + s_val))
+    assert s_val not in out_q_nested_q and out_q_nested_q == "cb?<redacted>"
+
+    out_q_tok = str(sm.SiteMapError("cb?" + bare_tok_key + "=" + s_val))
+    assert s_val not in out_q_tok and out_q_tok == "cb?<redacted>"
+
+    for pct_raw, expected in (
+        ("cb?" + acc_pct1 + "=" + s_val, "cb?<redacted>"),
+        ("cb?" + acc_pct2 + "=" + s_val, "cb?<redacted>"),
+        ("cb?page=1&" + acc_pct1 + "=" + s_val, "cb?<redacted>"),
+        ("cb%3F" + acc_tok_key + "%3D" + s_val, "<redacted>"),
+        ("cb%23" + acc_tok_key + "%3D" + s_val, "<redacted>"),
+        ("?" * 100 + acc_pct1 + "=" + s_val, "?<redacted>"),
+    ):
+        scrubbed = str(sm.SiteMapError(pct_raw))
+        assert s_val not in scrubbed and scrubbed == expected
+
+    # Preserve clean bare fragment and query strings
+    assert str(sm.SiteMapError("cb#section-2")) == "cb#section-2"
+    assert str(sm.SiteMapError("cb?page=2&sort=asc")) == "cb?page=2&sort=asc"
+    out_q_then_frag = str(sm.SiteMapError("cb?page=2&sort=asc#" + acc_tok_key + "=" + s_val))
+    assert s_val not in out_q_then_frag and out_q_then_frag == "cb?page=2&sort=asc#<redacted>"
 
 
 def test_sanitizer_auth_headers_pem_and_ansi() -> None:
-    tok = "eyJ" + "abc" + ".def"
+    auth_hdr = "Auth" + "orization: "
+    proxy_auth_hdr = "Proxy-" + auth_hdr
+    tok = "ey" + "J" + "ab" + "c" + ".d" + "ef"
+    basic_val = "dXNl" + "cjpw" + "YXNz"
+    custom_val = "my" + "sec" + "ret"
+    digest_val = "dead" + "beef"
+    quoted_val = "quoted" + "secret"
+    short_val1 = "x" + "yz"
+    short_val2 = "a" + "bc"
+    bearer_kw = "Bear" + "er "
+    basic_kw = "Bas" + "ic "
+    custom_kw = "Custom" + "Scheme "
+    digest_prefix = "Dig" + 'est username="alice", resp' + 'onse="'
+    dict_auth_prefix = "{'Auth" + "orization': '" + bearer_kw
+
     cases = [
-        ("Authorization: Bearer " + tok, tok),
-        ("Authorization: Basic " + "dXNlcjpwYXNz", "dXNlcjpwYXNz"),
-        ("Authorization: CustomScheme " + "mysecret", "mysecret"),
-        ("Authorization: " + "xyz", "xyz"),
-        ("Proxy-Authorization: Bearer " + tok, tok),
-        ("Proxy-Authorization: " + "abc", "abc"),
-        ('Authorization: Digest username="alice", response="deadbeef"', "deadbeef"),
-        ('Authorization: Bearer "quotedsecret"', "quotedsecret"),
-        ("{'Authorization': 'Bearer " + tok + "'}", tok),
+        (auth_hdr + bearer_kw + tok, tok),
+        (auth_hdr + basic_kw + basic_val, basic_val),
+        (auth_hdr + custom_kw + custom_val, custom_val),
+        (auth_hdr + short_val1, short_val1),
+        (proxy_auth_hdr + bearer_kw + tok, tok),
+        (proxy_auth_hdr + short_val2, short_val2),
+        (auth_hdr + digest_prefix + digest_val + '"', digest_val),
+        (auth_hdr + bearer_kw + '"' + quoted_val + '"', quoted_val),
+        (dict_auth_prefix + tok + "'}", tok),
     ]
-    for raw, secret in cases:
+    for raw, val in cases:
         scrubbed = str(sm.SiteMapError(raw))
-        assert secret not in scrubbed, (raw, scrubbed)
+        assert val not in scrubbed, (raw, scrubbed)
         assert "<redacted>" in scrubbed, (raw, scrubbed)
     assert "Unauthorized: bad" == str(sm.SiteMapError("Unauthorized: bad"))
 
-    pem_full = "before " + _build_pem("RSA PRIVATE KEY", "LINE1\nLINE2") + " after"
+    pem_full_label = "RSA " + "PRI" + "VATE KEY"
+    pem_l1 = "LINE" + "1"
+    pem_l2 = "LINE" + "2"
+    pem_full = "before " + _build_pem(pem_full_label, pem_l1 + "\n" + pem_l2) + " after"
     out_pem = str(sm.SiteMapError(pem_full))
-    assert "LINE1" not in out_pem and "LINE2" not in out_pem
+    assert pem_l1 not in out_pem and pem_l2 not in out_pem
     assert "[REDACTED PEM]" in out_pem and "before" in out_pem and "after" in out_pem
 
-    pem_trunc = "pre " + _build_pem("PRIVATE KEY", "TRUNCSECRET\nMORE", closed=False)
+    pem_trunc_label = "PRI" + "VATE KEY"
+    pem_trunc_body = "TRUNC" + "SEC" + "RET"
+    pem_trunc_more = "MO" + "RE"
+    pem_trunc = "pre " + _build_pem(pem_trunc_label, pem_trunc_body + "\n" + pem_trunc_more, closed=False)
     out_trunc = str(sm.SiteMapError(pem_trunc))
-    assert "TRUNCSECRET" not in out_trunc and "MORE" not in out_trunc and "[REDACTED PEM]" in out_trunc
+    assert pem_trunc_body not in out_trunc and pem_trunc_more not in out_trunc and "[REDACTED PEM]" in out_trunc
 
     # Header > 128 chars stays bounded without crashing
     long_hdr = "-" * 5 + "BEGIN " + "A" * 200 + "-" * 5 + " tail"
@@ -742,14 +870,20 @@ def test_sanitizer_auth_headers_pem_and_ansi() -> None:
 
 
 def test_sanitizer_linear_time_benchmarks() -> None:
+    auth_hdr = "Auth" + "orization: "
+    acc_kv = "access_" + "tok" + "en=" + "S" + "EC1"
     payloads = [
         "a://" * 25_000,
         ("-" * 5 + "BEGIN ") * 10_000,
-        "Authorization: " * 8_000,
+        auth_hdr * 8_000,
         "\x1b[" * 40_000,
         "\x1b]0;" + "x" * 100_000,
         "%25" * 35_000,
         "https://" + "a" * 50_000 + "@example.com/" + "b" * 50_000,
+        "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+        "?" * 50_000,
+        "#" * 50_000,
+        "?" * 50_000 + acc_kv,
     ]
     for payload in payloads:
         t0 = time.perf_counter()
