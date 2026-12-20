@@ -35,6 +35,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from dataclasses import asdict, dataclass
@@ -67,7 +68,10 @@ _PHONE_RE = re.compile(r"\A\+[1-9]\d{1,14}\Z")
 _HOSTNAME_LABEL_RE = re.compile(r"\A(?!-)[A-Za-z0-9-]{1,63}(?<!-)\Z")
 _ASCII_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
 _ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)")
+_ANSI_DCS_RE = re.compile(r"(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_MACOS_ROOT_SYMLINKS = frozenset({"var", "tmp", "etc"})
 _URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)((?:\[[0-9A-Fa-f:.%]+\]|[^\s'\"<>\]\)])+)")
 
 _ALLOWED_CACHE_KEYS = frozenset(
@@ -123,6 +127,42 @@ def _strip_unsafe_chars(value: str) -> str:
     return "".join(out)
 
 
+def _split_host_port(authority: str) -> tuple[str, int | None] | None:
+    if not authority:
+        return None
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1:
+            return None
+        host = authority[1:end]
+        if not _valid_ip(host):
+            return None
+        remainder = authority[end + 1 :]
+        if not remainder:
+            return host, None
+        if not remainder.startswith(":"):
+            return None
+        port_str = remainder[1:]
+    elif ":" in authority:
+        host, _sep, port_str = authority.partition(":")
+        if ":" in port_str or not (_valid_ip(host) or _valid_hostname(host)):
+            return None
+    else:
+        if not (_valid_ip(authority) or _valid_hostname(authority)):
+            return None
+        return authority, None
+    if not _ASCII_DIGITS_RE.fullmatch(port_str) or len(port_str) > 5:
+        return None
+    port = int(port_str)
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def _looks_like_explicit_host(host: str) -> bool:
+    return "." in host or host.lower() == "localhost" or _valid_ip(host)
+
+
 def _redact_url_match(match: re.Match[str]) -> str:
     scheme = match.group(1)
     rest = match.group(2)
@@ -141,6 +181,23 @@ def _redact_url_match(match: re.Match[str]) -> str:
         path = without_qf[slash_idx:]
     if "@" in authority:
         authority = authority.rsplit("@", 1)[1]
+    elif ":" in authority and "@" in path:
+        at_idx = path.rfind("@")
+        before_at = path[:at_idx]
+        after_at = path[at_idx + 1 :]
+        cand_slash = after_at.find("/")
+        cand_authority = after_at if cand_slash == -1 else after_at[:cand_slash]
+        cand_path = "" if cand_slash == -1 else after_at[cand_slash:]
+        cand_parsed = _split_host_port(cand_authority)
+        if cand_parsed is not None:
+            auth_parsed = _split_host_port(authority)
+            cand_host, cand_port = cand_parsed
+            if auth_parsed is None or (
+                not _looks_like_explicit_host(auth_parsed[0])
+                and (before_at != "/" or _looks_like_explicit_host(cand_host) or cand_port is not None)
+            ):
+                authority = cand_authority
+                path = cand_path
     return f"{scheme}{authority}{path}"
 
 
@@ -154,7 +211,9 @@ def _sanitize_output(value: object, max_len: int = 500) -> str:
     if len(text) > _MAX_SANITIZE_INPUT_CHARS:
         text = text[:_MAX_SANITIZE_INPUT_CHARS]
     text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_DCS_RE.sub("", text)
     text = _ANSI_CSI_RE.sub("", text)
+    text = _ANSI_ESC_RE.sub("", text)
     text = _strip_unsafe_chars(text)
     text = _URL_RE.sub(_redact_url_match, text)
     return text[:max_len]
@@ -179,35 +238,38 @@ def _safe_home() -> Path | None:
     return Path(raw)
 
 
+def _is_macos_system_root_symlink(part: str, st: os.stat_result, link_target: str) -> bool:
+    return (
+        sys.platform == "darwin"
+        and part in _MACOS_ROOT_SYMLINKS
+        and stat.S_ISLNK(st.st_mode)
+        and st.st_uid == 0
+        and link_target in (f"private/{part}", f"/private/{part}")
+    )
+
+
 def _open_dir_secure(directory: Path, *, create: bool) -> int:
-    """Open *directory* anchored by dir_fd, refusing symlinked ancestors."""
+    """Open *directory* anchored by dir_fd, refusing symlinked ancestors.
+
+    On macOS (``darwin``), permits only the root-owned OS symlinks
+    ``/var``, ``/tmp``, and ``/etc`` when they point to ``private/<name>``,
+    then opens ``private`` and ``<name>`` with ``O_NOFOLLOW``.
+    """
     if not directory.is_absolute() or ".." in directory.parts:
         raise OSError(f"Refusing non-canonical directory path: {directory}")
     if _has_unsafe_chars(str(directory)):
         raise OSError(f"Refusing unsafe directory path: {directory}")
 
-    # Validate every existing ancestor before creating any missing component.
-    current = Path(directory.anchor)
-    for part in directory.parts[1:]:
-        current = current / part
-        try:
-            st = os.lstat(current)
-        except FileNotFoundError:
-            if not create:
-                raise
-            break
-        if stat.S_ISLNK(st.st_mode):
-            raise OSError(f"Refusing symlinked path component: {current}")
-        if not stat.S_ISDIR(st.st_mode):
-            raise OSError(f"Refusing non-directory path component: {current}")
-
-    dir_fd = os.open(directory.anchor, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    parts = [part for part in directory.parts[1:] if part not in ("", ".")]
+    anchor = directory.anchor
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    dir_fd = os.open(anchor, dir_flags)
+    current = Path(anchor)
     try:
-        for part in directory.parts[1:]:
-            if part in ("", "."):
-                continue
+        for idx, part in enumerate(parts):
+            current = current / part
             try:
-                next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+                st = os.lstat(part, dir_fd=dir_fd)
             except FileNotFoundError:
                 if not create:
                     raise
@@ -215,7 +277,28 @@ def _open_dir_secure(directory: Path, *, create: bool) -> int:
                     os.mkdir(part, mode=0o700, dir_fd=dir_fd)
                 except FileExistsError:
                     pass
-                next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    if idx == 0 and sys.platform == "darwin" and part in _MACOS_ROOT_SYMLINKS:
+                        target = os.readlink(part, dir_fd=dir_fd)
+                        if _is_macos_system_root_symlink(part, st, target):
+                            priv_fd = os.open("private", dir_flags, dir_fd=dir_fd)
+                            try:
+                                next_fd = os.open(part, dir_flags, dir_fd=priv_fd)
+                            except BaseException:
+                                _safe_close(priv_fd)
+                                raise
+                            _safe_close(priv_fd)
+                            old_fd = dir_fd
+                            dir_fd = next_fd
+                            _safe_close(old_fd)
+                            current = Path(anchor) / "private" / part
+                            continue
+                    raise OSError(f"Refusing symlinked path component: {current}")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError(f"Refusing non-directory path component: {current}")
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
             old_fd = dir_fd
             dir_fd = next_fd
             _safe_close(old_fd)
@@ -683,10 +766,18 @@ def _parse_inventory(data: dict) -> Site:
                 "Check 'stayturgid_mac_peer' in group_vars/stayturgid.yml."
             )
 
+    ssh_user = _require_safe_str(raw_ssh_user, "control_node.ssh_user")
+    lan_ip_ctrl = _require_safe_str(raw_lan_ctrl, "control_node.lan_ip")
+    if not (_valid_ip(lan_ip_ctrl) or _valid_hostname(lan_ip_ctrl)):
+        raise ValueError(f"Control node has invalid 'lan_ip' value: '{lan_ip_ctrl}'")
+    tailscale_ip_ctrl = _require_safe_str(raw_ts_ctrl, "control_node.tailscale_ip")
+    if not (_valid_ip(tailscale_ip_ctrl) or _valid_hostname(tailscale_ip_ctrl)):
+        raise ValueError(f"Control node has invalid 'tailscale_ip' value: '{tailscale_ip_ctrl}'")
+
     control_node = ControlNode(
-        ssh_user=_require_safe_str(raw_ssh_user, "control_node.ssh_user"),
-        lan_ip=_require_safe_str(raw_lan_ctrl, "control_node.lan_ip"),
-        tailscale_ip=_require_safe_str(raw_ts_ctrl, "control_node.tailscale_ip"),
+        ssh_user=ssh_user,
+        lan_ip=lan_ip_ctrl,
+        tailscale_ip=tailscale_ip_ctrl,
     )
 
     # Site-level variables (telegram, etc.)
@@ -826,7 +917,9 @@ def _validate_cached_site(payload: object, expected_inventories: tuple[Path, ...
     ssh_user = _require_safe_str(raw_cn["ssh_user"], "control_node.ssh_user")
     lan_ip_ctrl = _require_safe_str(raw_cn["lan_ip"], "control_node.lan_ip")
     tailscale_ip_ctrl = _require_safe_str(raw_cn["tailscale_ip"], "control_node.tailscale_ip")
-    if not _valid_ip(lan_ip_ctrl) or not _valid_ip(tailscale_ip_ctrl):
+    if not (_valid_ip(lan_ip_ctrl) or _valid_hostname(lan_ip_ctrl)):
+        return None
+    if not (_valid_ip(tailscale_ip_ctrl) or _valid_hostname(tailscale_ip_ctrl)):
         return None
 
     return Site(
@@ -1111,9 +1204,11 @@ def _materialize_ansible_listable_path(inventory_path: Path, tmp_dir: Path | Non
             target_dir = tmp_dir
             target_dir_fd = _open_dir_secure(target_dir, create=True)
         else:
-            target_dir = Path(tempfile.mkdtemp(prefix="stayturgid-inv-"))
-            created_dir = target_dir
+            raw_created_dir = Path(tempfile.mkdtemp(prefix="stayturgid-inv-"))
+            created_dir = raw_created_dir
             try:
+                target_dir = raw_created_dir.resolve(strict=True)
+                created_dir = target_dir
                 target_dir_fd = _open_dir_secure(target_dir, create=False)
             except BaseException:
                 shutil.rmtree(created_dir, ignore_errors=True)

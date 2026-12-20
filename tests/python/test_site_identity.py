@@ -780,8 +780,8 @@ def test_read_cache_rejects_symlink_and_oversized_file(tmp_path: Path, monkeypat
         lambda p: p["devices"]["oneui-device"].__setitem__("extra", "nope"),
         lambda p: p["devices"]["oneui-device"].pop("ansible_user"),
         lambda p: p.__setitem__("devices", {}),
-        lambda p: p["control_node"].__setitem__("lan_ip", "not-an-ip"),
-        lambda p: p["control_node"].__setitem__("tailscale_ip", "bad"),
+        lambda p: p["control_node"].__setitem__("lan_ip", "not an ip"),
+        lambda p: p["control_node"].__setitem__("tailscale_ip", "bad..host"),
         lambda p: p["control_node"].__setitem__("ssh_user", "op\x1b"),
         lambda p: p["control_node"].__setitem__("extra", "nope"),
         lambda p: p.__setitem__("telegram_allowed_users", "alice"),
@@ -1075,3 +1075,195 @@ def test_load_site_identity_wraps_subprocess_errors(tmp_path: Path, monkeypatch:
         monkeypatch.setattr(subprocess, "run", _boom)
         with pytest.raises(RuntimeError, match="failed to execute"):
             si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+
+
+def test_open_dir_secure_macos_root_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import stat
+    import sys
+
+    fake_root = tmp_path / "macroot"
+    for name in ("var", "tmp", "etc", "custom"):
+        target = fake_root / "private" / name / "folders" / "ab"
+        target.mkdir(parents=True)
+        (fake_root / name).symlink_to(f"private/{name}")
+
+    # Non-root-level var symlink inside /sub must still be refused.
+    sub_dir = fake_root / "sub"
+    (sub_dir / "private" / "var").mkdir(parents=True)
+    (sub_dir / "var").symlink_to("private/var")
+
+    # Wrong-target root symlink and symlinked private/var target must be refused.
+    (fake_root / "private" / "other").mkdir(parents=True)
+    bad_root = tmp_path / "badroot"
+    (bad_root / "private" / "other").mkdir(parents=True)
+    (bad_root / "var").symlink_to("private/other")
+
+    sym_priv_root = tmp_path / "symprivroot"
+    (sym_priv_root / "private").mkdir(parents=True)
+    (sym_priv_root / "real_var").mkdir(parents=True)
+    (sym_priv_root / "private" / "var").symlink_to("../real_var")
+    (sym_priv_root / "var").symlink_to("private/var")
+
+    abs_target_root = tmp_path / "absroot"
+    (abs_target_root / "private" / "var" / "folders" / "ab").mkdir(parents=True)
+    (abs_target_root / "var").symlink_to("/private/var")
+
+    real_open = os.open
+    real_lstat = os.lstat
+
+    def install_root(root_path: Path, *, platform: str, uid: int) -> None:
+        monkeypatch.setattr(sys, "platform", platform)
+
+        def fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if dir_fd is None and path == "/":
+                return real_open(str(root_path), flags, mode)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is not None and stat.S_ISLNK(st.st_mode):
+                vals = list(st)
+                vals[4] = uid
+                return os.stat_result(vals)
+            return st
+
+        monkeypatch.setattr(os, "open", fake_open)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    install_root(fake_root, platform="darwin", uid=0)
+    for name in ("var", "tmp", "etc"):
+        fd = si._open_dir_secure(Path(f"/{name}/folders/ab"), create=False)
+        try:
+            expected_st = os.stat(fake_root / "private" / name / "folders" / "ab")
+            got_st = os.fstat(fd)
+            assert (got_st.st_dev, got_st.st_ino) == (expected_st.st_dev, expected_st.st_ino)
+        finally:
+            os.close(fd)
+
+    created_fd = si._open_dir_secure(Path("/var/folders/ab/newchild"), create=True)
+    os.close(created_fd)
+    assert (fake_root / "private" / "var" / "folders" / "ab" / "newchild").is_dir()
+
+    # Non-system root symlink, nested var symlink, non-root uid, and non-darwin must fail.
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/custom/folders/ab"), create=False)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/sub/var"), create=False)
+
+    install_root(fake_root, platform="darwin", uid=1000)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/var/folders/ab"), create=False)
+
+    install_root(fake_root, platform="linux", uid=0)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/var/folders/ab"), create=False)
+
+    install_root(bad_root, platform="darwin", uid=0)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/var"), create=False)
+
+    install_root(sym_priv_root, platform="darwin", uid=0)
+    with pytest.raises(OSError):
+        si._open_dir_secure(Path("/var"), create=False)
+
+    install_root(abs_target_root, platform="darwin", uid=0)
+    abs_fd = si._open_dir_secure(Path("/var/folders/ab"), create=False)
+    try:
+        expected_st = os.stat(abs_target_root / "private" / "var" / "folders" / "ab")
+        got_st = os.fstat(abs_fd)
+        assert (got_st.st_dev, got_st.st_ino) == (expected_st.st_dev, expected_st.st_ino)
+    finally:
+        os.close(abs_fd)
+
+
+def test_materialize_ansible_listable_path_resolves_mkdtemp_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import tempfile
+
+    example = tmp_path / "hosts.yml.example"
+    example.write_text("all: {}\n", encoding="utf-8")
+
+    private_var = tmp_path / "private" / "var"
+    private_var.mkdir(parents=True)
+    fake_var = tmp_path / "var"
+    fake_var.symlink_to(private_var)
+
+    def fake_mkdtemp(prefix: str = "") -> str:
+        created = private_var / f"{prefix}sim"
+        created.mkdir()
+        return str(fake_var / created.name)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", fake_mkdtemp)
+    listable, created_dir = si._materialize_ansible_listable_path(example)
+    try:
+        assert created_dir == (private_var / "stayturgid-inv-sim").resolve(strict=True)
+        assert listable == created_dir / "hosts.yml"
+        assert listable.is_file()
+    finally:
+        if created_dir is not None:
+            shutil.rmtree(created_dir, ignore_errors=True)
+
+    # User-supplied symlinked tmp_dir must still be rejected.
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._materialize_ansible_listable_path(example, tmp_dir=fake_var / "user-mat")
+
+
+def test_control_node_hostname_cache_roundtrip_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inv = tmp_path / "hosts.yml"
+    inv.write_text("# inv\n", encoding="utf-8")
+    data = json.loads(json.dumps(_GOOD_INVENTORY))
+    for host_vars in data["_meta"]["hostvars"].values():
+        host_vars["stayturgid_mac_peer"] = {
+            "user": "op",
+            "lan": "mac.local",
+            "tailscale": "mac.ts.net",
+        }
+        host_vars["stayturgid_control_ssh_user"] = "op"
+
+    site = si._parse_inventory(data)
+    assert site.control_node == si.ControlNode(ssh_user="op", lan_ip="mac.local", tailscale_ip="mac.ts.net")
+
+    cache_dir = tmp_path / "cache"
+    cache_file = cache_dir / ".identity_cache.json"
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    si._write_cache(site, (inv,))
+    cached = si._read_cache((inv,))
+    assert cached is not None
+    assert cached.control_node == site.control_node
+
+    for field, bad_val in (
+        ("lan", "not an ip"),
+        ("lan", "bad..host"),
+        ("tailscale", "bad host"),
+        ("tailscale", "-bad"),
+    ):
+        bad_data = json.loads(json.dumps(data))
+        bad_data["_meta"]["hostvars"]["oneui-device"]["stayturgid_mac_peer"][field] = bad_val
+        with pytest.raises(ValueError, match="Control node has invalid"):
+            si._parse_inventory(bad_data)
+
+
+def test_sanitize_output_dcs_bare_esc_and_non_rfc_urls() -> None:
+    assert si._sanitize_output("a\x1bP1;2qdata\x1b\\b") == "ab"
+    assert si._sanitize_output("a\x1bP1;2qdata\x07b") == "ab"
+    assert si._sanitize_output("a\x1bP1;2qdata") == "a"
+    assert si._sanitize_output("a\x1bMb") == "ab"
+    assert si._sanitize_output("a\x90qdata\x9cb") == "ab"
+    assert si._sanitize_output("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://u:123/@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://u:123/@localhost/p?t=1#f") == "https://localhost/p"
+    assert si._sanitize_output("https://u:123/@127.0.0.1:8080/p?t=1#f") == "https://127.0.0.1:8080/p"
+    assert si._sanitize_output("https://u:123/a/b@intranet/p?t=1#f") == "https://intranet/p"
+    assert si._sanitize_output("https://u:p/w@[2001:db8::1]:8443/p?t=1#f") == "https://[2001:db8::1]:8443/p"
+    assert si._sanitize_output("https://u:" + "9" * 5000 + "/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://host:8080/@alice/r?t=1#f") == "https://host:8080/@alice/r"
+    assert (
+        si._sanitize_output("https://example.com:8080/@example.org/x?t=1#f")
+        == "https://example.com:8080/@example.org/x"
+    )
+    assert si._sanitize_output("https://medium.com/@alice/post?t=1#f") == "https://medium.com/@alice/post"
