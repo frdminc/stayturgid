@@ -48,7 +48,6 @@
         "ansible_collections/stayturgid/android_common/roles/tailscale_vpn/tasks/main.yml",
         "ansible_collections/stayturgid/android_common/roles/bootstrap_apks/tasks/install_apk.yml",
         "ansible_collections/stayturgid/android_common/roles/bootstrap_apks/tasks/native_agent.yml",
-        "ansible_collections/stayturgid/obtainium/plugins/modules/obtainium_app.py",
         "ansible_collections/stayturgid/android_common/plugins/modules/shizuku_start.py",
         "ansible_collections/stayturgid/firerpa/roles/firerpa/tasks/configure.yml",
         "ansible_collections/stayturgid/firerpa/roles/firerpa/tasks/service.yml",
