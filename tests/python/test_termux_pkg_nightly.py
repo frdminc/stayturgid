@@ -681,6 +681,7 @@ def test_end_to_end_jsonl_emission_and_human_log_preserved(monkeypatch, tmp_path
 
     jsonl_path = stats_pkg.termux_pkg_path()
     rows = _read_jsonl(jsonl_path)
+    assert rows
     assert all(str(r.get("ts", "")).endswith("Z") for r in rows)
 
     errors = {r["host"]: r for r in rows if r["type"] == "termux_pkg_error"}
@@ -751,6 +752,11 @@ def test_hermes_exception_never_masks_rc_or_blocks_logging_and_telemetry(monkeyp
     monkeypatch.setattr(nightly.subprocess, "run", lambda command, **kwargs: _Result(2, stdout=_UNREACHABLE_AND_FAILED))
     assert nightly.main([]) == 1
     assert not state_path.exists()
+    assert log_path.read_text(encoding="utf-8").count("WARN: hermes notify failed: hermes gateway crashed") == 2
+    rows = _read_jsonl(stats_pkg.termux_pkg_path())
+    assert any(r["type"] == "termux_pkg_error" and r["host"] == "hd8" and r["rc"] == 2 for r in rows)
+    assert any(r["type"] == "termux_pkg_error" and r["host"] == "s24" and r["rc"] == 2 for r in rows)
+    assert any(r["type"] == "termux_pkg_run" and r["rc"] == 2 for r in rows)
 
 
 def test_vector_termux_pkg_templates_render_and_match_writer_path():
@@ -778,10 +784,13 @@ def test_vector_termux_pkg_templates_render_and_match_writer_path():
     assert xform["type"] == "remap"
     assert xform["inputs"] == ["stayturgid_termux_pkg_file"]
     assert xform["drop_on_error"] is True and xform["drop_on_abort"] is True
-    assert '.stream_name = "termux_pkg"' in xform["source"]
-    assert '.service = "stayturgid-termux-pkg"' in xform["source"]
-    for alias_target in (".host", ".package", ".error"):
-        assert alias_target in xform["source"]
+    vrl_lines = [
+        line.strip() for line in xform["source"].splitlines() if line.strip() and not line.strip().startswith("#")
+    ]
+    assert '.stream_name = "termux_pkg"' in vrl_lines
+    assert '.service = "stayturgid-termux-pkg"' in vrl_lines
+    for assignment in (".host = .device", ".package = .pkg", ".error = .msg"):
+        assert assignment in vrl_lines
 
     for prefix in ("", "/oo"):
         sinks = yaml.safe_load(
