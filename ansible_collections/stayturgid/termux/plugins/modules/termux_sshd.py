@@ -38,8 +38,8 @@ options:
   restart_stale:
     description: >-
       Restart the runit-supervised sshd listener when it outlived its binary: its
-      C(/proc/PID/exe) is C((deleted)), or it started before C(bin/sshd) or
-      C(libexec/sshd-session) last changed. An C(openssh) package upgrade under a
+      C(/proc/PID/exe) is C((deleted)) or its C(dev:inode) differs from
+      C(bin/sshd). An C(openssh) package upgrade under a
       running listener leaves it resetting every login (C(kex_exchange_identification),
       p7a 2026-11-21). Established sessions survive the restart. A listener not
       under runit is reported, not restarted (the role's runit fix-up retires it).
@@ -91,6 +91,7 @@ stale_restarted:
 
 import os
 import re
+import shlex
 import time
 
 from ansible.module_utils.basic import AnsibleModule
@@ -99,6 +100,7 @@ from ansible_collections.stayturgid.android_common.plugins.module_utils.plain_ru
 from ansible_collections.stayturgid.termux.plugins.module_utils.sshd_stale import (
     parse_verdict,
     restart_script,
+    sshd_listener_pattern,
     stale_check_script,
 )
 
@@ -212,14 +214,25 @@ def main():
         # process; a bare pkill+sshd would race its automatic restart for
         # port 8022), falling back to the historical pkill+start.
         bash = os.path.join(prefix, "bin", "bash")
+        sv = os.path.join(prefix, "bin", "sv")
         svdir = os.path.join(prefix, "var", "service")
+        sshd_bin = os.path.join(prefix, "bin", "sshd")
+        pkill = os.path.join(prefix, "bin", "pkill")
+        pattern = sshd_listener_pattern(prefix)
         restart = (
             "sleep 5; "
-            "if [ -x %(prefix)s/bin/sv ] && SVDIR=%(svdir)s %(prefix)s/bin/sv status sshd >/dev/null 2>&1; "
-            "then SVDIR=%(svdir)s %(prefix)s/bin/sv restart sshd; "
-            "else pkill -x sshd; sleep 1; sshd; fi"
-        ) % {"prefix": prefix, "svdir": svdir}
-        module.run_command([bash, "-c", "nohup bash -c '%s' >/dev/null 2>&1 &" % restart])
+            "if [ -x %(sv)s ] && SVDIR=%(svdir)s %(sv)s status sshd >/dev/null 2>&1; "
+            "then SVDIR=%(svdir)s %(sv)s restart sshd; "
+            "else if [ -x %(pkill)s ]; then %(pkill)s -f %(pattern)s; else pkill -f %(pattern)s; fi; "
+            "sleep 1; %(sshd)s; fi"
+        ) % {
+            "sv": shlex.quote(sv),
+            "svdir": shlex.quote(svdir),
+            "pkill": shlex.quote(pkill),
+            "pattern": shlex.quote(pattern),
+            "sshd": shlex.quote(sshd_bin),
+        }
+        module.run_command([bash, "-c", "nohup %s -c %s >/dev/null 2>&1 &" % (shlex.quote(bash), shlex.quote(restart))])
 
     stale_listener = ""
     stale_restarted = False

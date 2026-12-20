@@ -73,5 +73,10 @@
 # sshd-session children, and misses a listener that already re-exec'd once (its
 # name becomes the full path, "/data/data/com.").
 - name: reload sshd
-  ansible.builtin.command: "{{ termux_prefix }}/bin/sv hup {{ termux_prefix }}/var/service/sshd"
+  ansible.builtin.shell: |
+    set -e
+    {{ (termux_prefix ~ '/bin/sshd') | quote }} -t -f {{ (termux_prefix ~ '/etc/ssh/sshd_config') | quote }}
+    {{ (termux_prefix ~ '/bin/sv') | quote }} hup {{ (termux_prefix ~ '/var/service/sshd') | quote }}
+  args:
+    executable: "{{ termux_prefix }}/bin/bash"
   changed_when: true

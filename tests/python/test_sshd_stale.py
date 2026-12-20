@@ -1,10 +1,9 @@
 """The stale-sshd-listener check (module_utils/sshd_stale.py) run for real under bash.
 
 p7a, 2026-11-21: an openssh upgrade replaced sshd under its running listener, which then reset
-every login (`kex_exchange_identification`). The check reads /proc, so these tests run the actual
-script against a fake /proc tree (STAYTURGID_PROC), a fake `stat` (STAYTURGID_STAT) and a fake `sv`
-under the fake PREFIX. "Started" is the pidfile's mtime: a phone's app shell cannot read /proc/uptime
-(`no-uptime` on t2e, p7a and m11).
+every login (`kex_exchange_identification`). The check reads /proc and compares the exe link and
+`dev:inode` against `$PREFIX/bin/sshd`, so these tests inject a fake /proc tree (`proc=`), optional
+fake `stat` (`stat_cmd=`), and a fake `sv` under the fake PREFIX.
 """
 
 import os
@@ -19,8 +18,6 @@ sys.path.insert(0, str(_UTILS))
 
 import sshd_stale as ss  # noqa: E402
 
-NOW = 1_000_000
-
 
 class Phone:
     """A fake Termux prefix plus /proc, with one sshd listener unless told otherwise."""
@@ -31,34 +28,44 @@ class Phone:
         self.proc = tmp_path / "proc"
         (self.prefix / "var/run").mkdir(parents=True)
         (self.prefix / "bin").mkdir()
+        (self.prefix / "libexec").mkdir()
+        self.bin_sshd = self.prefix / "bin/sshd"
+        self.bin_sshd.write_bytes(b"sshd-v1")
+        self.bin_sshd.chmod(0o755)
+        self.session_bin = self.prefix / "libexec/sshd-session"
+        self.session_bin.write_bytes(b"session-v1")
+        self.session_bin.chmod(0o755)
         self.proc.mkdir()
         self.sv_log = tmp_path / "sv.log"
-        self.binary_ctime = NOW - 100
-        self.stat_fails = ""  # "", "pidfile" or "binary": which `stat` the stub refuses
-        self.pid_mtime = None
+        self.stat_fails = ""  # "", "exe", or "binary": which `stat` call the stub refuses
         self.supervised = True
         self.sv_pid = 4242  # the pid runsv reports for its sshd
         self.sv_restart_rc = 0
 
-    def listener(self, pid=4242, *, started_s_ago, exe=None, argv0="sshd", pidfile=True, comm="sshd"):
+    def listener(self, pid=4242, *, exe=None, argv0="sshd", pidfile=True):
         d = self.proc / str(pid)
-        d.mkdir()
+        d.mkdir(exist_ok=True)
         (d / "cmdline").write_bytes(("%s\0-D\0-e\0" % argv0).encode())
-        (d / "exe").symlink_to(exe or str(self.prefix / "bin/sshd"))
-        self.pid_mtime = NOW - started_s_ago
+        exe_link = d / "exe"
+        if exe_link.exists() or exe_link.is_symlink():
+            exe_link.unlink()
+        exe_link.symlink_to(exe or str(self.bin_sshd))
         if pidfile:
             (self.prefix / "var/run/sshd.pid").write_text("%d\n" % pid)
 
-    def _stubs(self):
+    def _stat_cmd(self):
+        if not self.stat_fails:
+            return "stat"
         stat = self.root / "fakestat"
-        # `stat -c %Y .../sshd.pid` is the listener's start; `stat -c %Z bin/sshd libexec/sshd-session` the install.
-        pidfile_line = "exit 1" if self.stat_fails == "pidfile" else "echo %d" % (self.pid_mtime or NOW)
-        binary_lines = (
-            "exit 1" if self.stat_fails == "binary" else "echo %d; echo %d" % (self.binary_ctime, self.binary_ctime - 7)
-        )
-        body = 'case "$*" in *sshd.pid*) %s;; *) %s;; esac\n' % (pidfile_line, binary_lines)
+        if self.stat_fails == "exe":
+            body = 'case "$*" in */exe) exit 1;; *) exec stat "$@";; esac\n'
+        else:
+            body = 'case "$*" in */bin/sshd) exit 1;; *) exec stat "$@";; esac\n'
         stat.write_text("#!/bin/sh\n" + body)
         stat.chmod(0o755)
+        return str(stat)
+
+    def _write_sv(self):
         sv = self.prefix / "bin/sv"
         sv.write_text(
             "#!/bin/sh\n"
@@ -67,22 +74,19 @@ class Phone:
             % (self.sv_log, self.sv_pid, 0 if self.supervised else 1, self.sv_restart_rc)
         )
         sv.chmod(0o755)
-        return stat
-
-    def env(self):
-        stat = self._stubs()
-        return {
-            "PATH": os.environ["PATH"],
-            "STAYTURGID_PROC": str(self.proc),
-            "STAYTURGID_STAT": str(stat),
-        }
 
     def run(self, script):
-        proc = subprocess.run(["bash", "-c", script], env=self.env(), text=True, capture_output=True, check=False)
-        return proc
+        self._write_sv()
+        return subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": os.environ["PATH"]},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
 
     def verdict(self):
-        proc = self.run(ss.stale_check_script(str(self.prefix)))
+        proc = self.run(ss.stale_check_script(str(self.prefix), proc=str(self.proc), stat_cmd=self._stat_cmd()))
         assert proc.returncode == 0, proc.stderr
         return ss.parse_verdict(proc.stdout)
 
@@ -92,56 +96,51 @@ def phone(tmp_path):
     return Phone(tmp_path)
 
 
-def test_listener_started_after_the_binary_changed_is_fresh(phone):
-    phone.listener(started_s_ago=50)  # binary changed 100 s ago
+def test_listener_matching_bin_sshd_inode_is_fresh(phone):
+    phone.listener()
     v = phone.verdict()
     assert v.fresh and v.supervised
     assert not v.stale
 
 
-def test_listener_started_before_the_binary_changed_is_stale(phone):
-    phone.listener(started_s_ago=900)
+def test_chmod_and_touch_never_mark_healthy_listener_stale(phone):
+    phone.listener()
+    phone.supervised = False
+    os.chmod(phone.bin_sshd, 0o750)
+    os.utime(phone.bin_sshd, (2_000_000, 2_000_000))
+    os.chmod(phone.session_bin, 0o750)
+    os.utime(phone.session_bin, (2_000_000, 2_000_000))
     v = phone.verdict()
-    assert v.stale and v.reason == "older-than-binary"
+    assert v.fresh and not v.stale and not v.supervised
+
+
+def test_replaced_binary_with_different_inode_is_stale(phone):
+    old_bin = phone.root / "sshd-old"
+    old_bin.write_bytes(b"sshd-v1")
+    phone.listener(exe=str(old_bin))
+    v = phone.verdict()
+    assert v.stale and v.reason == "binary-replaced"
     assert v.supervised
 
 
-def test_newest_of_sshd_and_sshd_session_decides(phone):
-    # sshd-session replaced later than sshd: the listener predates it.
-    phone.binary_ctime = NOW - 40
-    phone.listener(started_s_ago=60)
-    assert phone.verdict().stale
-
-
-@pytest.mark.parametrize(("extra", "stale"), [(ss.STALE_MARGIN_S, False), (ss.STALE_MARGIN_S + 1, True)])
-def test_the_margin_is_five_seconds(phone, extra, stale):
-    phone.listener(started_s_ago=100 + extra)  # binary changed 100 s ago
-    assert phone.verdict().stale is stale
-
-
-def test_a_missing_pidfile_mtime_is_unknown(phone):
-    phone.listener(started_s_ago=900)
-    phone.stat_fails = "pidfile"
-    v = phone.verdict()
-    assert v.state == "unknown" and v.reason == "no-pidfile-mtime" and not v.stale
-
-
-def test_a_deleted_exe_is_stale_even_though_the_start_time_looks_fine(phone):
+def test_a_deleted_exe_is_stale_even_when_bin_sshd_exists(phone):
     # p7a: /proc/PID/exe was `.../bin/sshd.dpkg-tmp (deleted)`.
-    phone.listener(started_s_ago=10, exe="%s/bin/sshd.dpkg-tmp (deleted)" % phone.prefix)
+    phone.listener(exe="%s/bin/sshd.dpkg-tmp (deleted)" % phone.prefix)
     v = phone.verdict()
     assert v.stale and v.reason == "deleted-exe"
 
 
 def test_a_listener_that_reexeced_under_its_full_path_is_still_recognised(phone):
-    phone.listener(started_s_ago=10, argv0=str(phone.prefix / "bin/sshd"))
+    phone.listener(argv0=str(phone.bin_sshd))
     assert phone.verdict().fresh
 
 
 @pytest.mark.parametrize("supervised", [True, False])
 def test_supervision_is_reported_either_way(phone, supervised):
     phone.supervised = supervised
-    phone.listener(started_s_ago=900)
+    old_bin = phone.root / "sshd-old"
+    old_bin.write_bytes(b"sshd-v1")
+    phone.listener(exe=str(old_bin))
     v = phone.verdict()
     assert v.stale and v.supervised is supervised
     assert "%s/var/service status sshd" % phone.prefix in phone.sv_log.read_text()
@@ -151,21 +150,18 @@ def test_a_bare_stale_listener_beside_a_runsv_with_its_own_sshd_is_not_supervise
     # runsv runs, but its sshd (pid 7777) is not the pidfile's listener (4242): `sv restart`
     # would leave the stale bare one running.
     phone.sv_pid = 7777
-    phone.listener(started_s_ago=900)
+    old_bin = phone.root / "sshd-old"
+    old_bin.write_bytes(b"sshd-v1")
+    phone.listener(exe=str(old_bin))
     v = phone.verdict()
     assert v.stale and v.supervised is False
 
 
 def test_retire_script_kills_only_the_verified_pidfile_pid(phone):
-    phone.listener(pid=os.getpid(), started_s_ago=900)
-    # A process named sshd that is really us: replace cmdline so the argv0 check passes, then
-    # use a stub `kill` to see what would be killed.
-    stub = phone.root / "stubbin"
-    stub.mkdir()
-    (stub / "kill").write_text('#!/bin/sh\necho "$@" > %s/killed\n' % phone.root)
-    (stub / "kill").chmod(0o755)
-    script = 'kill() { echo "$@" > %s/killed; }\n' % phone.root + ss.retire_bare_listener_script(str(phone.prefix))
-    script = script.replace('"/proc/$pid/cmdline"', '"%s/$pid/cmdline"' % phone.proc)
+    phone.listener(pid=os.getpid())
+    script = 'kill() { echo "$@" > %s/killed; }\n' % phone.root + ss.retire_bare_listener_script(
+        str(phone.prefix), proc=str(phone.proc)
+    )
     proc = phone.run(script)
     assert proc.returncode == 0, proc.stderr
     assert (phone.root / "killed").read_text().strip() == str(os.getpid())
@@ -174,18 +170,18 @@ def test_retire_script_kills_only_the_verified_pidfile_pid(phone):
 @pytest.mark.parametrize("pidfile_text", ["", "abc", "12 34"])
 def test_retire_script_refuses_a_bad_pidfile(phone, pidfile_text):
     (phone.prefix / "var/run/sshd.pid").write_text(pidfile_text)
-    proc = phone.run(ss.retire_bare_listener_script(str(phone.prefix)))
+    proc = phone.run(ss.retire_bare_listener_script(str(phone.prefix), proc=str(phone.proc)))
     assert proc.returncode == 3 and "not killing" in proc.stderr
 
 
 def test_retire_script_refuses_a_pid_that_is_not_sshd(phone):
-    (phone.prefix / "var/run/sshd.pid").write_text("%d\n" % os.getpid())  # a python/pytest process
-    proc = phone.run(ss.retire_bare_listener_script(str(phone.prefix)))
+    phone.listener(pid=os.getpid(), argv0="python3")
+    proc = phone.run(ss.retire_bare_listener_script(str(phone.prefix), proc=str(phone.proc)))
     assert proc.returncode == 3 and "not sshd" in proc.stderr
 
 
 def test_no_pidfile_is_unknown_never_stale(phone):
-    phone.listener(started_s_ago=900, pidfile=False)
+    phone.listener(pidfile=False)
     v = phone.verdict()
     assert v.state == "unknown" and v.reason == "no-pidfile" and not v.stale
 
@@ -197,27 +193,34 @@ def test_pid_that_is_gone_is_unknown(phone):
 
 
 def test_a_reused_pid_that_is_not_sshd_is_unknown(phone):
-    phone.listener(started_s_ago=900, argv0="logcat")
+    phone.listener(argv0="logcat")
     v = phone.verdict()
     assert v.state == "unknown" and v.reason == "pid-not-sshd"
 
 
 def test_unreadable_exe_is_unknown_not_stale(phone):
-    phone.listener(started_s_ago=900)
+    phone.listener()
     (phone.proc / "4242/exe").unlink()
     v = phone.verdict()
     assert v.state == "unknown" and v.reason == "exe-unreadable"
 
 
-def test_missing_binary_ctime_is_unknown(phone):
-    phone.listener(started_s_ago=900)
+def test_unreadable_exe_stat_is_unknown(phone):
+    phone.listener()
+    phone.stat_fails = "exe"
+    v = phone.verdict()
+    assert v.state == "unknown" and v.reason == "exe-stat-unreadable" and not v.stale
+
+
+def test_missing_binary_id_is_unknown(phone):
+    phone.listener()
     phone.stat_fails = "binary"
     v = phone.verdict()
-    assert v.state == "unknown" and v.reason == "no-binary-ctime"
+    assert v.state == "unknown" and v.reason == "no-binary-id" and not v.stale
 
 
 def test_restart_script_restarts_through_sv_when_supervised(phone):
-    phone.listener(started_s_ago=900)
+    phone.listener()
     proc = phone.run(ss.restart_script(str(phone.prefix)))
     assert proc.returncode == 0, proc.stderr
     log = phone.sv_log.read_text().splitlines()
@@ -237,10 +240,15 @@ def test_restart_script_reports_sv_failure(phone):
     assert phone.run(ss.restart_script(str(phone.prefix))).returncode == 1
 
 
-def test_prefix_is_quoted_into_the_scripts():
-    script = ss.stale_check_script("/odd path/usr")
-    assert script.startswith("PREFIX='/odd path/usr'\n")
+def test_prefix_and_test_args_are_quoted_without_env_seams():
+    script = ss.stale_check_script("/odd path/usr", proc="/my proc", stat_cmd="/my stat")
+    assert script.startswith("PREFIX='/odd path/usr'\nPROC='/my proc'\nSTATCMD='/my stat'\n")
+    assert "STAYTURGID_PROC" not in script
+    assert "STAYTURGID_STAT" not in script
     assert ss.restart_script("/odd path/usr").startswith("PREFIX='/odd path/usr'\n")
+    assert ss.retire_bare_listener_script("/odd path/usr", proc="/my proc").startswith(
+        "PREFIX='/odd path/usr'\nPROC='/my proc'\n"
+    )
 
 
 @pytest.mark.parametrize("script", [ss.stale_check_script(), ss.restart_script(), ss.retire_bare_listener_script()])
@@ -260,6 +268,7 @@ def test_the_check_script_never_writes_or_kills():
     [
         ("fresh\nsupervised=yes\n", "fresh", "", True),
         ("stale deleted-exe\nsupervised=no\n", "stale", "deleted-exe", False),
+        ("stale binary-replaced\nsupervised=no\n", "stale", "binary-replaced", False),
         ("unknown no-pidfile\r\nsupervised=yes\r\n", "unknown", "no-pidfile", True),
         ("", "unknown", "no-output", False),
         ("sshd: error: something odd\n", "unknown", "no-output", False),
@@ -269,3 +278,38 @@ def test_the_check_script_never_writes_or_kills():
 def test_parse_verdict(output, state, reason, supervised):
     v = ss.parse_verdict(output)
     assert (v.state, v.reason, v.supervised) == (state, reason, supervised)
+
+
+def test_sshd_session_only_replacement_stays_fresh_and_is_documented(phone):
+    phone.listener()
+    phone.session_bin.unlink()
+    phone.session_bin.write_bytes(b"session-v2")
+    phone.session_bin.chmod(0o755)
+    v = phone.verdict()
+    assert v.fresh and not v.stale
+    assert "sshd-session" in ss.__doc__
+    assert "Residual gap" in ss.__doc__
+
+
+@pytest.mark.parametrize(
+    ("cmdline", "expected"),
+    [
+        ("sshd", True),
+        ("sshd -D -e", True),
+        ("/data/data/com.termux/files/usr/bin/sshd -D -e", True),
+        ("sshd: /data/data/com.termux/files/usr/bin/sshd [listener] 0 of 10-100 startups", True),
+        ("sshd: [listener] 0 of 10-100 startups", True),
+        ("sshd-session: u0_a601@pts/0", False),
+        ("sshd-session: u0_a601 [priv]", False),
+        ("sshd-session: /data/data/com.termux/files/usr/bin/sshd [listener]", False),
+        ("sshd-auth: u0_a601 [net]", False),
+        ("sshd: u0_a601 [priv]", False),
+        ("sshd: u0_a601 [net]", False),
+        ("sshd: u0_a601@pts/0", False),
+    ],
+)
+def test_sshd_listener_pattern_matches_setproctitle_and_excludes_children(cmdline, expected):
+    import re
+
+    pat = ss.sshd_listener_pattern("/data/data/com.termux/files/usr")
+    assert bool(re.search(pat, cmdline)) is expected
