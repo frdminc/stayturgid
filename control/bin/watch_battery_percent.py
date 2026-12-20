@@ -168,6 +168,7 @@ def _adb(serial: str, *args: str, timeout: float = 20) -> subprocess.CompletedPr
         [dev.adb_bin(), "-s", serial, "shell", *args],
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=timeout,
     )
 
@@ -175,7 +176,7 @@ def _adb(serial: str, *args: str, timeout: float = 20) -> subprocess.CompletedPr
 def _get_value(serial: str) -> str | None:
     try:
         result = _adb(serial, "settings", "get", NAMESPACE, KEY)
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
         print(
             f"[watch-battery-percent] warning: failed to read {NAMESPACE}:{KEY} on {serial}: {exc}",
             file=sys.stderr,
@@ -194,7 +195,7 @@ def _get_value(serial: str) -> str | None:
 def _get_dumpsys(serial: str) -> str:
     try:
         result = _adb(serial, "dumpsys", "settings", timeout=30)
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
         print(
             f"[watch-battery-percent] warning: failed to run dumpsys settings on {serial}: {exc}",
             file=sys.stderr,

@@ -267,6 +267,105 @@ def test_main_continues_when_probes_fail(tmp_path, monkeypatch, capsys, exit_cod
     assert record["changed"] is False
 
 
+def test_adb_passes_errors_replace(monkeypatch):
+    monkeypatch.setattr(wbp.dev, "adb_bin", lambda: "adb")
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1\n", stderr="")
+
+    monkeypatch.setattr(wbp.subprocess, "run", fake_run)
+
+    result = wbp._adb("127.0.0.1:5555", "settings", "get", wbp.NAMESPACE, wbp.KEY, timeout=15)
+
+    assert result.returncode == 0
+    assert captured["cmd"] == [
+        "adb",
+        "-s",
+        "127.0.0.1:5555",
+        "shell",
+        "settings",
+        "get",
+        wbp.NAMESPACE,
+        wbp.KEY,
+    ]
+    assert captured["kwargs"]["capture_output"] is True
+    assert captured["kwargs"]["text"] is True
+    assert captured["kwargs"]["errors"] == "replace"
+    assert captured["kwargs"]["timeout"] == 15
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ValueError("invalid output encoding"),
+    ],
+)
+def test_get_value_handles_decode_error(monkeypatch, capsys, exc):
+    def boom(serial, *args, timeout=20):
+        raise exc
+
+    monkeypatch.setattr(wbp, "_adb", boom)
+    assert wbp._get_value("127.0.0.1:5555") is None
+    err = capsys.readouterr().err
+    assert "warning" in err
+    assert f"failed to read {wbp.NAMESPACE}:{wbp.KEY}" in err
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ValueError("invalid output encoding"),
+    ],
+)
+def test_get_dumpsys_handles_decode_error(monkeypatch, capsys, exc):
+    def boom(serial, *args, timeout=20):
+        raise exc
+
+    monkeypatch.setattr(wbp, "_adb", boom)
+    assert wbp._get_dumpsys("127.0.0.1:5555") == ""
+    err = capsys.readouterr().err
+    assert "warning" in err
+    assert "failed to run dumpsys settings" in err
+
+
+@pytest.mark.parametrize("exit_code", [0, 42])
+def test_main_continues_when_adb_raises_unicode_decode_error(tmp_path, monkeypatch, capsys, exit_code):
+    monkeypatch.setattr(wbp, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(wbp.dev, "resolve_adb", lambda host: "127.0.0.1:5555")
+
+    def boom_adb(serial, *args, timeout=20):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    calls = []
+
+    def fake_call(cmd):
+        calls.append(cmd)
+        return exit_code
+
+    monkeypatch.setattr(wbp, "_adb", boom_adb)
+    monkeypatch.setattr(wbp.subprocess, "call", fake_call)
+
+    rc = wbp.main(["p7a", "--", "echo", "ok"])
+
+    assert rc == exit_code
+    assert calls == [["echo", "ok"]]
+    err = capsys.readouterr().err
+    assert "warning" in err
+    assert f"failed to read {wbp.NAMESPACE}:{wbp.KEY}" in err
+    assert "failed to run dumpsys settings" in err
+    written = list(tmp_path.glob("p7a-*.json"))
+    assert len(written) == 1
+    record = json.loads(written[0].read_text())
+    assert record["before"] is None
+    assert record["after"] is None
+    assert record["changed"] is False
+
+
 @pytest.mark.parametrize("exit_code", [0, 42])
 def test_main_preserves_rc_when_evidence_write_fails(tmp_path, monkeypatch, capsys, exit_code):
     monkeypatch.setattr(wbp, "OUT_DIR", tmp_path)
