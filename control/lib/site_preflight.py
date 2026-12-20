@@ -21,11 +21,100 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Mapping
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_MAX_TIMEOUT_S = 86400
+_HASH_CHUNK_BYTES = 65536
+
+
+def _is_ctrl(ch: str) -> bool:
+    code = ord(ch)
+    return code < 0x20 or 0x7F <= code <= 0x9F or (code > 0x9F and unicodedata.category(ch) in {"Cf", "Zl", "Zp"})
+
+
+def _has_ctrl(value: str) -> bool:
+    return any(_is_ctrl(ch) for ch in value)
+
+
+def _sanitize(value: object) -> str:
+    parts: list[str] = []
+    for ch in str(value):
+        if _is_ctrl(ch):
+            code = ord(ch)
+            if code <= 0xFF:
+                parts.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                parts.append(f"\\u{code:04x}")
+            else:
+                parts.append(f"\\U{code:08x}")
+        else:
+            parts.append(ch)
+    return "".join(parts)
+
+
+def _parse_timeout_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    if not stripped.isascii() or not stripped.isdigit():
+        return default
+    digits = stripped.lstrip("0")
+    if not digits or len(digits) > len(str(_MAX_TIMEOUT_S)):
+        return default
+    value = int(digits)
+    return value if 1 <= value <= _MAX_TIMEOUT_S else default
+
+
+def _sha256_regular_file(path: Path) -> str | None:
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, _HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _is_valid_recipe(recipe: object) -> bool:
+    return (
+        isinstance(recipe, str)
+        and bool(recipe)
+        and not recipe.startswith("-")
+        and not any(ch.isspace() for ch in recipe)
+        and not _has_ctrl(recipe)
+    )
+
+
+def _has_nul(value: object) -> bool:
+    return isinstance(value, str) and "\x00" in value
+
+
+def _valid_returncode(returncode: object) -> int:
+    return returncode if type(returncode) is int else 1
+
 
 PRODUCT = "stayturgid"
 LOCKFILE_NAME = ".lockfile.yml"
@@ -33,14 +122,14 @@ SKIP_ENV = "STAYTURGID_SKIP_SITE_PREFLIGHT"
 # site-serverapps runs an Ansible play that waits up to ~30 s for Vector's
 # health endpoint; site-sync is a few seconds. A hang must not hold the fleet
 # lock indefinitely.
-PREFLIGHT_TIMEOUT_SECONDS = int(os.environ.get("STAYTURGID_SITE_PREFLIGHT_TIMEOUT_SECONDS", "600"))
+PREFLIGHT_TIMEOUT_SECONDS = _parse_timeout_env("STAYTURGID_SITE_PREFLIGHT_TIMEOUT_SECONDS", 600)
 # Deploy stopped because site-sync rewrote generated content that should be
 # reviewed and committed before it reaches devices. Distinct from 1/2/3/124.
 EXIT_GENERATED_CHANGED = 4
 AUTOCOMMIT_ENV = "STAYTURGID_SITE_AUTOCOMMIT"
 GENERATED_PATHSPEC = f"generated/{PRODUCT}"
 # Commit hooks and a push over the network run while the fleet lock is held.
-GIT_TIMEOUT_SECONDS = int(os.environ.get("STAYTURGID_SITE_GIT_TIMEOUT_SECONDS", "120"))
+GIT_TIMEOUT_SECONDS = _parse_timeout_env("STAYTURGID_SITE_GIT_TIMEOUT_SECONDS", 120)
 # Files git keeps in the git dir while a merge, rebase, cherry-pick or revert is
 # unfinished; committing on top of one would fold the deploy into it.
 _IN_PROGRESS_MARKERS = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD")
@@ -73,15 +162,21 @@ def should_skip(site_dir: Path, repo_root: Path, environ: Mapping[str, str]) -> 
 
 
 def generated_digest(site_dir: Path) -> dict[str, str]:
-    """Map each file under generated/<product>/ to its sha256."""
+    """Map each regular file under generated/<product>/ to its sha256."""
     root = site_dir / "generated" / PRODUCT
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return {}
-    return {
-        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    }
+    digests: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(name for name in dirnames if not (Path(dirpath) / name).is_symlink())
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            file_hash = _sha256_regular_file(path)
+            if file_hash is not None:
+                digests[path.relative_to(root).as_posix()] = file_hash
+    return digests
 
 
 def changed_paths(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
@@ -106,6 +201,10 @@ def _run_recipe(
     *args: str,
     capture: bool = False,
 ) -> tuple[int, str]:
+    if not _is_valid_recipe(recipe):
+        raise SitePreflightError(f"invalid recipe name: {_sanitize(recipe)!r}")
+    if _has_nul(str(site_dir)) or _has_nul(str(repo_root)) or any(_has_nul(arg) for arg in args):
+        raise SitePreflightError("invalid site preflight path or argument: contains NUL byte")
     just = shutil.which("just", path=env.get("PATH"))
     if just is None:
         raise SitePreflightError("just not found on PATH (brew install just) — cannot run site-sync/site-serverapps")
@@ -116,35 +215,53 @@ def _run_recipe(
             cmd,
             cwd=repo_root,
             env=child_env,
+            stdin=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=capture,
             timeout=PREFLIGHT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return 124, f"{recipe} exceeded {PREFLIGHT_TIMEOUT_SECONDS}s"
+    except OverflowError as exc:
+        return 124, f"{recipe} timeout overflow: {_sanitize(exc)}"
+    except OSError as exc:
+        return 127, f"cannot run {recipe}: {_sanitize(exc)}"
+    rc = _valid_returncode(result.returncode)
     output = ((result.stdout or "") + (result.stderr or "")) if capture else ""
-    return result.returncode, output
+    return rc, output
 
 
 def _git(cwd: Path, env: Mapping[str, str], *args: str) -> tuple[int, str]:
     """Run ``git -C cwd args``; return (exit code, stdout on success or the error text)."""
+    if not args:
+        return 1, "git command requires at least one argument"
+    if _has_nul(str(cwd)) or any(_has_nul(arg) for arg in args):
+        return 1, "invalid git path or argument: contains NUL byte"
     # A push that wants credentials must fail now, not wait on a prompt nobody sees.
     child_env = {**env, "GIT_TERMINAL_PROMPT": "0"}
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), *args],
             env=child_env,
+            stdin=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return 124, f"git {args[0]} exceeded {GIT_TIMEOUT_SECONDS}s"
+        return 124, f"git {_sanitize(args[0])} exceeded {GIT_TIMEOUT_SECONDS}s"
+    except OverflowError as exc:
+        return 124, f"git {_sanitize(args[0])} timeout overflow: {_sanitize(exc)}"
     except OSError as exc:
-        return 127, f"cannot run git: {exc}"
-    if result.returncode == 0:
+        return 127, f"cannot run git: {_sanitize(exc)}"
+    rc = _valid_returncode(result.returncode)
+    if rc == 0:
         return 0, result.stdout or ""
-    return result.returncode, (result.stderr or result.stdout or "").strip()
+    return rc, (result.stderr or result.stdout or "").strip()
 
 
 def autocommit_blocker(site_dir: Path, env: Mapping[str, str]) -> str | None:
@@ -154,9 +271,14 @@ def autocommit_blocker(site_dir: Path, env: Mapping[str, str]) -> str | None:
     rc, git_dir = _git(site_dir, env, "rev-parse", "--absolute-git-dir")
     if rc != 0:
         return f"{site_dir} is not a git checkout"
+    git_dir_text = git_dir.strip()
+    if not git_dir_text:
+        return f"{site_dir} returned an empty git dir"
+    if "\x00" in git_dir_text:
+        return f"{site_dir} returned an invalid git dir"
     if _git(site_dir, env, "symbolic-ref", "-q", "HEAD")[0] != 0:
         return f"{site_dir} has a detached HEAD"
-    busy = [marker for marker in _IN_PROGRESS_MARKERS if (Path(git_dir.strip()) / marker).exists()]
+    busy = [marker for marker in _IN_PROGRESS_MARKERS if (Path(git_dir_text) / marker).exists()]
     if busy:
         return f"a merge or rebase is in progress in {site_dir} ({busy[0]})"
     return None
@@ -164,14 +286,17 @@ def autocommit_blocker(site_dir: Path, env: Mapping[str, str]) -> str | None:
 
 def commit_message(repo_root: Path, env: Mapping[str, str]) -> str:
     rc, short = _git(repo_root, env, "rev-parse", "--short", "HEAD")
-    suffix = f" {short.strip()}" if rc == 0 and short.strip() else ""
+    cleaned = _sanitize(short.strip()) if rc == 0 else ""
+    suffix = f" {cleaned}" if cleaned else ""
     return f"chore(generated): sync from {PRODUCT}{suffix}"
 
 
 def _manual_commit(site_dir: Path, message: str) -> str:
+    quoted_dir = shlex.quote(str(site_dir))
+    quoted_msg = shlex.quote(message)
     return (
-        f"  git -C {site_dir} add -- {GENERATED_PATHSPEC} && "
-        f"git -C {site_dir} commit -m '{message}' -- {GENERATED_PATHSPEC} && git -C {site_dir} push"
+        f"  git -C {quoted_dir} add -- {GENERATED_PATHSPEC} && "
+        f"git -C {quoted_dir} commit -m {quoted_msg} -- {GENERATED_PATHSPEC} && git -C {quoted_dir} push"
     )
 
 
@@ -196,7 +321,7 @@ def autocommit_generated(site_dir: Path, repo_root: Path, env: Mapping[str, str]
     rc, pending = _pending_generated(site_dir, env)
     if rc != 0:
         print(
-            f"WARNING: site preflight: git status failed in {site_dir} ({pending[0]}); "
+            f"WARNING: site preflight: git status failed in {site_dir} ({_sanitize(pending[0])}); "
             f"commit any {GENERATED_PATHSPEC} changes by hand:\n{_manual_commit(site_dir, message)}",
             file=sys.stderr,
         )
@@ -209,7 +334,7 @@ def autocommit_generated(site_dir: Path, repo_root: Path, env: Mapping[str, str]
         rc, out = _git(site_dir, env, *args)
         if rc != 0:
             print(
-                f"WARNING: site preflight: `git {args[0]}` failed in {site_dir} (exit {rc}): {out}\n"
+                f"WARNING: site preflight: `git {args[0]}` failed in {site_dir} (exit {rc}): {_sanitize(out)}\n"
                 f"Deploy continues; commit and push by hand:\n{_manual_commit(site_dir, message)}",
                 file=sys.stderr,
             )
@@ -220,10 +345,11 @@ def autocommit_generated(site_dir: Path, repo_root: Path, env: Mapping[str, str]
     )
     rc, out = _git(site_dir, env, "push")
     if rc != 0:
+        quoted_dir = shlex.quote(str(site_dir))
         print(
-            f"WARNING: site preflight: `git push` failed in {site_dir} (exit {rc}): {out}\n"
+            f"WARNING: site preflight: `git push` failed in {site_dir} (exit {rc}): {_sanitize(out)}\n"
             f"Deploy continues; the commit is local only. Push by hand:\n"
-            f"  git -C {site_dir} pull --rebase && git -C {site_dir} push",
+            f"  git -C {quoted_dir} pull --rebase && git -C {quoted_dir} push",
             file=sys.stderr,
         )
         return
@@ -241,9 +367,12 @@ def preview_autocommit(site_dir: Path, env: Mapping[str, str]) -> None:
         return
     rc, pending = _pending_generated(site_dir, env)
     if rc != 0:
-        print(f"WARNING: site preflight (dry run): git status failed in {site_dir} ({pending[0]})", file=sys.stderr)
+        print(
+            f"WARNING: site preflight (dry run): git status failed in {site_dir} ({_sanitize(pending[0])})",
+            file=sys.stderr,
+        )
         return
-    already = "".join(f"\n  {line}" for line in pending)
+    already = "".join(f"\n  {_sanitize(line)}" for line in pending)
     print(
         f"site preflight (dry run): a real deploy commits and pushes whatever site-sync changes under "
         f"{GENERATED_PATHSPEC} in {site_dir}" + (f"; already uncommitted there:{already}" if pending else ""),
