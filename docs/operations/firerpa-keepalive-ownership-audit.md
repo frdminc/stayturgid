@@ -66,7 +66,8 @@ per device, forks/setsids a detached child, writes the PID file, and invokes
   where `firerpa_enabled: false` (opt-in per host).
 - **Cadence:** `startup_firerpa` runs inside the forked child _before_
   `daemon_loop` sleeps `STAYTURGID_BOOT_SETTLE_SEC` (30 s). `_monitor_firerpa`
-  runs at the end of every `daemon_loop` cycle (900 s as deployed by
+  runs near the end of every `daemon_loop` cycle (just before
+  `_monitor_otelcol`; 900 s as deployed by
   `ansible_collections/stayturgid/termux/roles/termux_userland/tasks/main.yml`;
   300 s default if unset).
 - **Transport resolution:** `_firerpa_alive` calls `_shell_run` with
@@ -355,9 +356,10 @@ on-device owner on shell-capable hosts, and keep Mac
 out-of-band / deploy-time owners, hardened with:
 
 - An atomic uid-`2000` `mkdir` lock directory under `/data/local/tmp/firerpa/`
-  (matching the `device/termux/tasker/recover-lock.sh` `<owner> <pid> <epoch>`
-  stale-break pattern) acquired inside `firerpa_lifecycle.py start`, so
-  concurrent Termux, Mac, and Ansible invocations serialize cleanly.
+  (matching the `device/termux/tasker/recover-lock.sh` `owner` file
+  `<pid> <epoch>` stale-break pattern, optionally extended with an `<owner>`
+  field for cross-UID attribution) acquired inside `firerpa_lifecycle.py start`,
+  so concurrent Termux, Mac, and Ansible invocations serialize cleanly.
 - PID/nonce-unique temp filenames in `_copy_atomic` instead of fixed
   `.{destination.name}.stayturgid.tmp`.
 - Explicit timeout alignment (`start_adb.py` passes `--timeout` or raises its
