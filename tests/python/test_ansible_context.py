@@ -558,3 +558,287 @@ def test_resolve_ansible_context_tendcf_ops_without_selector_fails_closed(tmp_pa
         ac.resolve_ansible_context(repo, {"TENDCF_OPS_ROOT": str(tendcf_ops)})
 
     assert not (tendcf_ops / "site-private").exists()
+
+
+# ---------------------------------------------------------------------------
+# Hardening guards: config I/O, path expansion, validation, and subprocesses
+# ---------------------------------------------------------------------------
+
+
+def test_config_value_rejects_symlink_fifo_oversized_non_utf8_and_nul(tmp_path):
+    import os
+
+    target = tmp_path / "real.cfg"
+    target.write_text("[defaults]\ninventory = hosts.yml\n", encoding="utf-8")
+    link = tmp_path / "link.cfg"
+    link.symlink_to(target)
+    with pytest.raises(ac.AnsibleConfigError, match="Cannot read Ansible config"):
+        ac._config_value(link, "inventory")
+
+    fifo = tmp_path / "pipe.cfg"
+    os.mkfifo(fifo)
+    with pytest.raises(ac.AnsibleConfigError, match="regular file"):
+        ac._config_value(fifo, "inventory")
+
+    oversized = tmp_path / "big.cfg"
+    oversized.write_bytes(b"[defaults]\ninventory = " + b"a" * ac.MAX_CONFIG_BYTES)
+    with pytest.raises(ac.AnsibleConfigError, match="exceeds"):
+        ac._config_value(oversized, "inventory")
+
+    invalid_utf8 = tmp_path / "bad-utf8.cfg"
+    invalid_utf8.write_bytes(b"[defaults]\ninventory = \xff\xfe\n")
+    with pytest.raises(ac.AnsibleConfigError, match="Cannot read Ansible config"):
+        ac._config_value(invalid_utf8, "inventory")
+
+    with pytest.raises(ac.AnsibleConfigError, match="NUL byte"):
+        ac._config_value(Path("bad\x00.cfg"), "inventory")
+
+
+def test_config_value_sanitizes_control_chars_in_error_detail(tmp_path):
+    bad_path = tmp_path / "esc\x1b[31m\nfile.cfg"
+    with pytest.raises(ac.AnsibleConfigError) as excinfo:
+        ac._config_value(bad_path, "inventory")
+    msg = str(excinfo.value)
+    assert "\x1b" not in msg
+    assert "\n" not in msg
+
+
+def test_expand_path_honors_environ_and_rejects_invalid_home_or_controls(tmp_path, monkeypatch):
+    base = tmp_path / "base"
+    custom_home = tmp_path / "custom-home"
+    monkeypatch.setenv("HOME", str(tmp_path / "process-home"))
+    monkeypatch.setattr(Path, "home", lambda: pytest.fail("pwd/Path.home fallback must not be used"))
+
+    assert ac._expand_path("~/inv/hosts.yml", base=base, environ={"HOME": str(custom_home)}) == (
+        custom_home / "inv" / "hosts.yml"
+    )
+    assert ac._expand_path("~", base=base, environ={"HOME": str(custom_home)}) == custom_home
+    assert ac._expand_path("rel/hosts.yml", base=base, environ={}) == base / "rel" / "hosts.yml"
+
+    for bad_env in (
+        {},
+        {"HOME": ""},
+        {"HOME": "   "},
+        {"HOME": f" {custom_home}"},
+        {"HOME": f"{custom_home} "},
+        {"HOME": f"{custom_home}\n"},
+        {"HOME": f"{custom_home}\x00"},
+        {"HOME": f"{custom_home}\x1b"},
+        {"HOME": "relative/home"},
+    ):
+        with pytest.raises(ac.AnsibleConfigError):
+            ac._expand_path("~/inv/hosts.yml", base=base, environ=bad_env)
+
+    with pytest.raises(ac.AnsibleConfigError, match="Unsupported tilde user"):
+        ac._expand_path("~otheruser/hosts.yml", base=base, environ={"HOME": str(custom_home)})
+
+    for bad_value in ("", "hosts\x00.yml", "hosts\n.yml", "hosts\x1b.yml", "hosts\x7f.yml"):
+        with pytest.raises(ac.AnsibleConfigError):
+            ac._expand_path(bad_value, base=base, environ={"HOME": str(custom_home)})
+
+
+def test_resolve_ansible_context_collections_whitespace_fallback_and_environ_tilde(tmp_path):
+    import os
+
+    repo = tmp_path / "product"
+    site = tmp_path / "site"
+    site.mkdir()
+    home = tmp_path / "caller-home"
+    config = site / "ansible.cfg"
+    config.write_text(
+        f"[defaults]\ninventory = ~/inv/hosts.yml\ncollections_path =    {os.pathsep}/fallback/collections\n",
+        encoding="utf-8",
+    )
+
+    context = ac.resolve_ansible_context(
+        repo,
+        {"HOME": str(home), "ANSIBLE_CONFIG": str(config)},
+        announce=False,
+    )
+
+    assert context.inventory == (home / "inv" / "hosts.yml").resolve()
+    assert context.collections_path == (repo / ".ansible" / "collections").resolve()
+
+
+def test_resolve_ansible_context_rejects_control_chars_and_eloop(tmp_path, monkeypatch):
+    import errno
+
+    repo = tmp_path / "product"
+    site = tmp_path / "site"
+    site.mkdir()
+    config = write_config(site)
+
+    for key in ("ANSIBLE_CONFIG", "STAYTURGID_SITE_DIR"):
+        for bad in (f"{config}\x00", f"{config}\n", f"{config}\x1b"):
+            with pytest.raises(ac.AnsibleConfigError, match="NUL or control characters"):
+                ac.resolve_ansible_context(repo, {key: bad}, announce=False)
+
+    bad_inv_cfg = tmp_path / "bad-inv" / "ansible.cfg"
+    bad_inv_cfg.parent.mkdir()
+    bad_inv_cfg.write_text("[defaults]\ninventory = hosts\x1b.yml\n", encoding="utf-8")
+    with pytest.raises(ac.AnsibleConfigError, match="inventory"):
+        ac.resolve_ansible_context(repo, {"ANSIBLE_CONFIG": str(bad_inv_cfg)}, announce=False)
+
+    bad_col_cfg = tmp_path / "bad-col" / "ansible.cfg"
+    bad_col_cfg.parent.mkdir()
+    bad_col_cfg.write_text("[defaults]\ninventory = hosts.yml\ncollections_path = cols\x1bdir\n", encoding="utf-8")
+    with pytest.raises(ac.AnsibleConfigError, match="collections_path"):
+        ac.resolve_ansible_context(repo, {"ANSIBLE_CONFIG": str(bad_col_cfg)}, announce=False)
+
+    orig_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == config:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    with pytest.raises(ac.AnsibleConfigError, match="Too many levels of symbolic links"):
+        ac.resolve_ansible_context(repo, {"ANSIBLE_CONFIG": str(config)}, announce=False)
+
+
+def test_require_limit_hosts_validation_and_valid_limit_syntax(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    context = _context_for(tmp_path)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stdout="  hosts (1):\n    oneui-device\n", stderr="")
+
+    monkeypatch.setattr(ac.subprocess, "run", fake_run)
+
+    for valid in ("!other", "&group", "~oneui.*", "a:b", "a,b", ""):
+        assert ac.require_limit_hosts(context, valid) == ["oneui-device"]
+    assert calls[0][1]["stdin"] is subprocess.DEVNULL
+    assert calls[0][1]["encoding"] == "utf-8"
+    assert calls[0][1]["errors"] == "replace"
+    assert calls[0][1]["timeout"] == 60.0
+
+    for bad_limit in ("-e", "--extra-vars=x=1", "  --help", "host\x00evil", "host\nevil", "host\x1bevil"):
+        with pytest.raises(ac.AnsibleConfigError):
+            ac.require_limit_hosts(context, bad_limit)
+
+    from typing import Any
+
+    non_str_limit: Any = 123
+    with pytest.raises(ac.AnsibleConfigError, match="string"):
+        ac.require_limit_hosts(context, non_str_limit)
+
+    for bad_timeout in (0, -1, float("inf"), float("nan"), 86401.0, True):
+        with pytest.raises(ac.AnsibleConfigError, match="timeout"):
+            ac.require_limit_hosts(context, "oneui-device", timeout=bad_timeout)
+
+    nul_ctx = ac.AnsibleContext(
+        config=context.config,
+        inventory=Path("inv\x00hosts.yml"),
+        inventories=(Path("inv\x00hosts.yml"),),
+        collections_path=context.collections_path,
+        source=context.source,
+    )
+    with pytest.raises(ac.AnsibleConfigError, match="NUL byte"):
+        ac.require_limit_hosts(nul_ctx, "oneui-device")
+
+
+def test_require_limit_hosts_handles_timeout_oserror_and_non_int_returncode(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    context = _context_for(tmp_path)
+
+    def raise_timeout(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="ansible", timeout=60.0, stderr=b"boom\x1b[31m\nnext")
+
+    monkeypatch.setattr(ac.subprocess, "run", raise_timeout)
+    with pytest.raises(ac.AnsibleConfigError) as excinfo:
+        ac.require_limit_hosts(context, "oneui-device")
+    assert "\x1b" not in str(excinfo.value)
+    assert "\n" not in str(excinfo.value)
+    assert "boom" in str(excinfo.value)
+
+    def raise_oserror(*a, **k):
+        raise FileNotFoundError("ansible not found")
+
+    monkeypatch.setattr(ac.subprocess, "run", raise_oserror)
+    with pytest.raises(ac.AnsibleConfigError, match="ansible not found"):
+        ac.require_limit_hosts(context, "oneui-device")
+
+    for bad_rc in (False, True, None, "0", 0.0):
+        monkeypatch.setattr(
+            ac.subprocess,
+            "run",
+            lambda *a, rc=bad_rc, **k: SimpleNamespace(
+                returncode=rc, stdout="  hosts (1):\n    oneui-device\n", stderr=""
+            ),
+        )
+        with pytest.raises(ac.AnsibleConfigError, match="invalid return code"):
+            ac.require_limit_hosts(context, "oneui-device")
+
+
+def test_require_fresh_checkout_guards_fetch_rev_list_status_and_nul(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    with pytest.raises(ac.AnsibleConfigError, match="NUL byte"):
+        ac.require_fresh_checkout(Path("repo\x00bad"), {})
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    seen_kwargs: list[dict[str, object]] = []
+
+    def fetch_timeout(cmd, **kwargs):
+        seen_kwargs.append(kwargs)
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=15, stderr="slow\x1b[31m\nnet")
+
+    monkeypatch.setattr(ac.subprocess, "run", fetch_timeout)
+    ac.require_fresh_checkout(repo, {})
+    err = capsys.readouterr().err
+    assert "WARNING:" in err
+    assert "\x1b" not in err
+    assert seen_kwargs[0]["stdin"] is subprocess.DEVNULL
+    assert seen_kwargs[0]["encoding"] == "utf-8"
+    assert seen_kwargs[0]["errors"] == "replace"
+    assert seen_kwargs[0]["timeout"] == 15
+
+    monkeypatch.setattr(ac.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no git")))
+    ac.require_fresh_checkout(repo, {})
+    assert "no git" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        ac.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=False, stdout="", stderr="err\x1b[31m\x00line\n2"),
+    )
+    ac.require_fresh_checkout(repo, {})
+    err = capsys.readouterr().err
+    assert "WARNING:" in err
+    assert "\x1b" not in err
+    assert "\x00" not in err
+    assert "\n" not in err.rstrip("\n")
+
+    def rev_list_timeout(cmd, **kwargs):
+        if "fetch" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "rev-list" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+        return SimpleNamespace(returncode=False, stdout="M dirty.py\n", stderr="")
+
+    monkeypatch.setattr(ac.subprocess, "run", rev_list_timeout)
+    ac.require_fresh_checkout(repo, {})
+    err = capsys.readouterr().err
+    assert "rev-list" in err
+    assert "git status" in err
+    assert "invalid return code False" in err
+
+    def rev_list_bool_rc_and_status_oserror(cmd, **kwargs):
+        if "fetch" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "rev-list" in cmd:
+            return SimpleNamespace(returncode=False, stdout="3\n", stderr="")
+        raise OSError("status boom")
+
+    monkeypatch.setattr(ac.subprocess, "run", rev_list_bool_rc_and_status_oserror)
+    ac.require_fresh_checkout(repo, {})
+    err = capsys.readouterr().err
+    assert "rev-list" in err
+    assert "invalid return code False" in err
+    assert "status boom" in err
