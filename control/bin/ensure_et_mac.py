@@ -50,15 +50,27 @@ def _detect_tailscale_ip() -> str:
 def _detect_lan_ip() -> str:
     # Prefer env / facts; fall back to UDP trick for primary iface.
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        if ip and not ip.startswith("127."):
-            return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
     except OSError:
         pass
     return ""
+
+
+def _parse_port(raw: str, label: str) -> int:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"invalid {label}: empty value")
+    try:
+        port = int(text, 10)
+    except ValueError as e:
+        raise ValueError(f"invalid {label}: {raw!r} is not an integer") from e
+    if not (1 <= port <= 65535):
+        raise ValueError(f"invalid {label}: {port} out of range 1..65535")
+    return port
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,8 +109,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--et-port",
-        type=int,
-        default=int(os.environ.get("STAYTURGID_CONTROL_ET_PORT", em.DEFAULT_ET_PORT)),
+        default=None,
+        help=f"Eternal Terminal server port (env: STAYTURGID_CONTROL_ET_PORT, default: {em.DEFAULT_ET_PORT})",
     )
     ap.add_argument(
         "--authorized-keys",
@@ -107,26 +119,38 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    if args.et_port is not None:
+        raw_port, port_source = args.et_port, "--et-port"
+    elif "STAYTURGID_CONTROL_ET_PORT" in os.environ:
+        raw_port, port_source = os.environ["STAYTURGID_CONTROL_ET_PORT"], "STAYTURGID_CONTROL_ET_PORT"
+    else:
+        raw_port, port_source = str(em.DEFAULT_ET_PORT), "default"
+    try:
+        et_port = _parse_port(raw_port, port_source)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+
     ts_ip = args.tailscale_ip or _detect_tailscale_ip()
     lan_ip = args.lan_ip or _detect_lan_ip()
-    hostname = socket.gethostname().split(".")[0]
-    aliases = ["mac", "macbook", hostname]
-    # Include the full hostname as an alias (works on any machine)
-    aliases.append(hostname)
-    # MagicDNS-style short names often used with et
     full = socket.gethostname()
-    if full and full not in aliases:
-        aliases.append(full.split(".")[0])
+    hostname = full.split(".")[0] if full else ""
+    # MagicDNS-style short names often used with et
+    aliases = list(dict.fromkeys(a for a in ("mac", "macbook", hostname) if a))
 
-    em.merge_control_facts(
-        user=args.user,
-        tailscale_ip=ts_ip,
-        lan_ip=lan_ip,
-        et_port=args.et_port,
-        aliases=aliases,
-        identity=em.FLEET_IDENTITY,
-        hostname=full or hostname,
-    )
+    try:
+        em.merge_control_facts(
+            user=args.user,
+            tailscale_ip=ts_ip,
+            lan_ip=lan_ip,
+            et_port=et_port,
+            aliases=aliases,
+            identity=em.FLEET_IDENTITY,
+            hostname=full or hostname,
+        )
+    except (OSError, ValueError) as e:
+        print(f"ERROR: failed to persist control facts: {e}", file=sys.stderr)
+        return 1
 
     rc = 0
     if not args.apply_only and not args.check:
@@ -152,19 +176,23 @@ def main(argv: list[str] | None = None) -> int:
                 "WARN: no cached fleet pubkeys — authorized_keys block empty/minimal",
                 file=sys.stderr,
             )
-        changed = em.apply_authorized_keys(ak, keys)
+        try:
+            changed = em.apply_authorized_keys(ak, keys)
+        except (OSError, ValueError) as e:
+            print(f"ERROR: failed to update authorized_keys: {e}", file=sys.stderr)
+            return 1
         print("OK authorized_keys %s (%d fleet keys)" % ("updated" if changed else "unchanged", len(keys)))
 
     # always health-ish report at end unless pure collect
     if not args.collect_only or args.check:
-        listening = em.etserver_listening(args.et_port)
+        listening = em.etserver_listening(et_port)
         launchd = em.etserver_launchd_running()
         nkeys = len(em.list_cached_pubkeys())
         facts = em.load_control_facts()
         print(
             "etserver port=%s listen=%s launchd=%s keys=%d user=%s ts=%s lan=%s"
             % (
-                args.et_port,
+                et_port,
                 "yes" if listening else "NO",
                 "yes" if launchd else ("no" if launchd is False else "?"),
                 nkeys,
@@ -182,4 +210,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
