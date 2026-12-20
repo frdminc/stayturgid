@@ -70,15 +70,19 @@ _ROTATION_KEYS = ("accelerometer_rotation", "user_rotation")
 
 _MAX_SUBPROCESS_TIMEOUT_SEC = 86400.0
 _UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s<>\"'()]+)")
 _URL_TRAILING_PUNCT = ".,;:!?"
 _URL_HOST_PORT_RE = re.compile(r"\A(?:\[[^\]]+\]|[^:/\s]+):\d+/")
+_URL_QUALIFIED_HOST_PORT_RE = re.compile(r"(?i)\A(?:\[[^\]]+\]|localhost|[^:/\s.]+(?:\.[^:/\s.]+)+):([1-9]\d{0,4})/")
 _URL_NON_RFC_USERINFO_RE = re.compile(r"\A[^/@\s]+:[^@\s]+@(?=\[[^\]]+\]|[^/@\s]+)")
+_URL_NON_RFC_MULTI_AT_USERINFO_RE = re.compile(r"\A[^/@\s]+:\S+@(?=\[[^\]]+\]|[^/@\s]+)")
 _PRESENCE_ACTION_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-_ANDROID_COMPONENT_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+\Z")
+_ANDROID_COMPONENT_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_.]+/[A-Za-z0-9_.]+\Z")
 _ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 _SHELL_SPLIT_RE = re.compile(r"[;&|\n\r()`{}]+")
+_EMPTY_BRACES_RE = re.compile(r"(?<!\S)\{\}(?!\S)")
 _AMP_REDIR_RE = re.compile(r"\d*(?:>&|<&)(?:\d+|-)|&>>?\s*[^\s;&|\n\r()`{}]+")
 _REDIR_ONLY_RE = re.compile(r"\A\d*(?:<<-|<<|<>|>>|>&|<&|>\|?|<)\Z")
 _REDIR_FULL_RE = re.compile(r"\A\d*(?:<<-|<<|<>|>>|>&|<&|>\|?|<)\S+\Z")
@@ -94,6 +98,30 @@ _NICE_VALUE_OPTS = frozenset({"-n", "--adjustment"})
 _NICE_VALUE_SHORT_CHARS = frozenset({"n"})
 _STDBUF_VALUE_OPTS = frozenset({"-i", "-o", "-e", "--input", "--output", "--error"})
 _STDBUF_VALUE_SHORT_CHARS = frozenset({"i", "o", "e"})
+_EXEC_VALUE_OPTS = frozenset({"-a"})
+_EXEC_VALUE_SHORT_CHARS = frozenset({"a"})
+_XARGS_VALUE_OPTS = frozenset(
+    {
+        "-n",
+        "-L",
+        "-P",
+        "-s",
+        "-E",
+        "-I",
+        "-d",
+        "-a",
+        "-R",
+        "--max-args",
+        "--max-lines",
+        "--max-procs",
+        "--max-chars",
+        "--delimiter",
+        "--arg-file",
+        "--process-slot-var",
+    }
+)
+_XARGS_OPTIONAL_VALUE_OPTS = frozenset({"--eof", "--replace"})
+_XARGS_VALUE_SHORT_CHARS = frozenset({"n", "L", "P", "s", "E", "I", "d", "a", "R"})
 _SUDO_VALUE_OPTS = frozenset(
     {
         "-u",
@@ -141,6 +169,8 @@ _SHELL_WRAPPERS = frozenset(
         "eval",
         "env",
         "command",
+        "builtin",
+        "coproc",
         "nohup",
         "busybox",
         "toybox",
@@ -202,11 +232,19 @@ def _scrub_url_match(match: re.Match[str]) -> str:
         authority = authority.rsplit("@", 1)[1]
     elif ":" in authority and "@" in path:
         is_host_port = bool(_URL_HOST_PORT_RE.match(body))
+        qual_match = _URL_QUALIFIED_HOST_PORT_RE.match(body)
+        is_qualified_host_port = qual_match is not None and 1 <= int(qual_match.group(1)) <= 65535
         after_colon = body.split(":", 1)[1]
         before_at = after_colon.split("@", 1)[0]
         has_extra_slash = "/" in before_at.split("/", 1)[1] if "/" in before_at else False
-        if not (is_host_port and (path.startswith("/@") or has_extra_slash)):
-            m = _URL_NON_RFC_USERINFO_RE.match(body)
+        if not (
+            (is_host_port and path.startswith("/@") and not has_extra_slash and path.count("@") == 1)
+            or (is_qualified_host_port and has_extra_slash)
+        ):
+            userinfo_re = _URL_NON_RFC_USERINFO_RE
+            if not is_qualified_host_port and path.count("@") > 1:
+                userinfo_re = _URL_NON_RFC_MULTI_AT_USERINFO_RE
+            m = userinfo_re.match(body)
             if m:
                 rest = body[m.end() :]
                 rest_slash = rest.find("/")
@@ -216,7 +254,8 @@ def _scrub_url_match(match: re.Match[str]) -> str:
 
 
 def _strip_unsafe_text_chars(text: str) -> str:
-    cleaned = _ANSI_CSI_RE.sub("", text)
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
     cleaned = _URL_RE.sub(_scrub_url_match, cleaned)
     cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
     return "".join(ch for ch in cleaned if unicodedata.category(ch) not in _UNSAFE_TEXT_CATEGORIES).strip()
@@ -250,6 +289,17 @@ def _is_valid_timeout(timeout: object) -> bool:
 
 def _normalize_shell_token(token: str) -> str:
     return token.replace("'", "").replace('"', "").replace("\\", "")
+
+
+def _slice_raw_after_norm_index(raw_opt: str, norm_index: int) -> str:
+    seen = 0
+    for raw_idx, ch in enumerate(raw_opt):
+        if ch in ("'", '"', "\\"):
+            continue
+        if seen == norm_index:
+            return raw_opt[raw_idx + 1 :]
+        seen += 1
+    return ""
 
 
 def _command_base(token: str) -> str:
@@ -296,7 +346,7 @@ def _env_split_invokes_input(raw_joined: str, depth: int) -> bool:
         return True
     if not split_tokens:
         return False
-    rejoined = _AMP_REDIR_RE.sub(" ", " ".join(split_tokens))
+    rejoined = _EMPTY_BRACES_RE.sub("X", _AMP_REDIR_RE.sub(" ", " ".join(split_tokens)))
     if any(_segment_invokes_input(seg, depth + 1) for seg in _SHELL_SPLIT_RE.split(rejoined)):
         return True
     return _tokens_invoke_input(["env"] + rejoined.split(), depth + 1)
@@ -319,6 +369,9 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
             idx += 1
             continue
         if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if tok == "!":
             idx += 1
             continue
         cmd_part = _REDIR_ATTACH_SPLIT_RE.split(tok, maxsplit=1)[0]
@@ -391,18 +444,14 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
                 if nxt == "--":
                     idx += 1
                     break
-                if nxt in ("-c", "--command", "--session-command"):
+                if nxt in ("--command", "--session-command"):
                     if idx + 1 >= len(tokens):
                         return True
                     return _tokens_invoke_input(tokens[idx + 1 :], depth + 1)
                 if nxt.startswith(("--command=", "--session-command=")):
                     val = raw_opt.split("=", 1)[1] if "=" in raw_opt else ""
                     return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
-                if nxt.startswith("-c") and len(nxt) > 2:
-                    raw_idx = raw_opt.find("c")
-                    val = raw_opt[raw_idx + 1 :] if raw_idx >= 0 else nxt[2:]
-                    return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
-                if nxt in ("-s", "--shell"):
+                if nxt == "--shell":
                     if idx + 1 < len(tokens) and _command_base(_normalize_shell_token(tokens[idx + 1])) == "input":
                         return True
                     idx += 2
@@ -413,26 +462,55 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
                         return True
                     idx += 1
                     continue
-                if nxt.startswith("-s") and len(nxt) > 2:
-                    if _command_base(nxt[2:]) == "input":
-                        return True
-                    idx += 1
-                    continue
-                if nxt in _SU_VALUE_OPTS or _short_opt_consumes_next(nxt, _SU_VALUE_SHORT_CHARS):
-                    if nxt[-1] == "s" and not nxt.startswith("--") and idx + 1 < len(tokens):
-                        if _command_base(_normalize_shell_token(tokens[idx + 1])) == "input":
-                            return True
+                if nxt in _SU_VALUE_OPTS and nxt.startswith("--"):
                     idx += 2
                     continue
                 if nxt.startswith(("--group=", "--supp-group=", "--user=")):
                     idx += 1
                     continue
-                if nxt.startswith("-"):
+                if nxt == "-":
+                    idx += 1
+                    continue
+                if nxt.startswith("-") and not nxt.startswith("--"):
+                    flags = nxt[1:]
+                    consumed_next = False
+                    for i, ch in enumerate(flags):
+                        if ch == "c":
+                            if i < len(flags) - 1:
+                                val = _slice_raw_after_norm_index(raw_opt, 1 + i)
+                                return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
+                            if idx + 1 >= len(tokens):
+                                return True
+                            return _tokens_invoke_input(tokens[idx + 1 :], depth + 1)
+                        if ch == "s":
+                            if i < len(flags) - 1:
+                                if _command_base(flags[i + 1 :]) == "input":
+                                    return True
+                            else:
+                                if (
+                                    idx + 1 < len(tokens)
+                                    and _command_base(_normalize_shell_token(tokens[idx + 1])) == "input"
+                                ):
+                                    return True
+                                consumed_next = True
+                            break
+                        if ch in _SU_VALUE_SHORT_CHARS:
+                            consumed_next = i == len(flags) - 1
+                            break
+                    idx += 2 if consumed_next else 1
+                    continue
+                if nxt.startswith("--"):
                     idx += 1
                     continue
                 if not saw_user:
                     cmd_base = _command_base(nxt)
-                    if cmd_base == "input" or cmd_base in _SHELL_WRAPPERS or "$" in nxt or "$'" in raw_opt:
+                    if (
+                        cmd_base == "input"
+                        or cmd_base in _SHELL_WRAPPERS
+                        or nxt == "!"
+                        or "$" in nxt
+                        or "$'" in raw_opt
+                    ):
                         break
                     saw_user = True
                     idx += 1
@@ -465,20 +543,30 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
                     continue
                 if not saw_duration:
                     cmd_base = _command_base(nxt)
-                    if cmd_base == "input" or cmd_base in _SHELL_WRAPPERS or "$" in nxt or "$'" in raw_opt:
+                    if (
+                        cmd_base == "input"
+                        or cmd_base in _SHELL_WRAPPERS
+                        or nxt == "!"
+                        or "$" in nxt
+                        or "$'" in raw_opt
+                    ):
                         break
                     saw_duration = True
                     idx += 1
                     continue
                 break
             continue
-        if base in ("nice", "stdbuf", "sudo"):
+        if base in ("nice", "stdbuf", "sudo", "exec", "xargs"):
             if base == "nice":
                 value_opts, value_chars = _NICE_VALUE_OPTS, _NICE_VALUE_SHORT_CHARS
             elif base == "stdbuf":
                 value_opts, value_chars = _STDBUF_VALUE_OPTS, _STDBUF_VALUE_SHORT_CHARS
-            else:
+            elif base == "sudo":
                 value_opts, value_chars = _SUDO_VALUE_OPTS, _SUDO_VALUE_SHORT_CHARS
+            elif base == "exec":
+                value_opts, value_chars = _EXEC_VALUE_OPTS, _EXEC_VALUE_SHORT_CHARS
+            else:
+                value_opts, value_chars = _XARGS_VALUE_OPTS, _XARGS_VALUE_SHORT_CHARS
             idx += 1
             while idx < len(tokens):
                 raw_opt = tokens[idx]
@@ -492,6 +580,23 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
                 if nxt == "--":
                     idx += 1
                     break
+                if base == "xargs" and nxt in _XARGS_OPTIONAL_VALUE_OPTS:
+                    if idx + 1 < len(tokens):
+                        val_raw = tokens[idx + 1]
+                        val_tok = _normalize_shell_token(val_raw)
+                        val_base = _command_base(val_tok)
+                        if (
+                            val_tok.startswith("-")
+                            or val_tok == "!"
+                            or val_base == "input"
+                            or val_base in _SHELL_WRAPPERS
+                            or "$" in val_tok
+                            or "$'" in val_raw
+                        ):
+                            idx += 1
+                            continue
+                    idx += 2
+                    continue
                 if nxt in value_opts or _short_opt_consumes_next(nxt, value_chars):
                     idx += 2
                     continue
@@ -549,7 +654,7 @@ def is_input_command(args):
         return True
     if "\x00" in joined:
         return True
-    cleaned = _AMP_REDIR_RE.sub(" ", joined)
+    cleaned = _EMPTY_BRACES_RE.sub("X", _AMP_REDIR_RE.sub(" ", joined))
     for segment in _SHELL_SPLIT_RE.split(cleaned):
         if _segment_invokes_input(segment):
             return True

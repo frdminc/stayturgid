@@ -638,6 +638,56 @@ def test_session_rejects_invalid_serial_before_adb_connect(monkeypatch, tmp_path
         ["if", "true", "then", "echo", "hi", "elif", "true", "then", "input", "tap", "1", "1"],
         ["while", "true", "do", "input", "tap", "1", "1"],
         ["until", "false", "do", "input", "tap", "1", "1"],
+        ["sh", "-c", "su -c input tap 1 1"],
+        ["su", "-mcinput", "tap", "1", "1"],
+        ["su", "-pcinput", "tap", "1", "1"],
+        ["su", "-mc", "input tap 1 1"],
+        ["su", "-pc", "input tap 1 1"],
+        ["su", "-mc"],
+        ["su", "-ms/system/bin/input", "0"],
+        ["su", "-ps", "/system/bin/input", "0"],
+        ["su", "-u0", "-mcinput", "tap", "1", "1"],
+        ["su", "-m'c'input", "tap", "1", "1"],
+        ["sh", "-c", "! /system/bin/input tap 1 1"],
+        ["sh", "-c", "! ! input tap 1 1"],
+        ["sh", "-c", "env -S '! input tap 1 1'"],
+        ["sh", "-c", "if ! input tap 1 1; then echo hi; fi"],
+        ["su", "!", "input", "tap", "1", "1"],
+        ["sh", "-c", "exec -a x input tap 1 1"],
+        ["sh", "-c", "exec -la x input tap 1 1"],
+        ["sh", "-c", "exec -ca x input tap 1 1"],
+        ["sh", "-c", "exec -ax input tap 1 1"],
+        ["sh", "-c", "exec -cl -a x input tap 1 1"],
+        ["sh", "-c", "echo 1 | xargs -n 1 input tap 1 1"],
+        ["xargs", "-n1", "input", "tap", "1", "1"],
+        ["xargs", "-rn", "1", "input", "tap", "1", "1"],
+        ["xargs", "-L", "1", "input", "tap", "1", "1"],
+        ["xargs", "-P", "2", "input", "tap", "1", "1"],
+        ["xargs", "-s", "100", "input", "tap", "1", "1"],
+        ["xargs", "-E", "EOF", "input", "tap", "1", "1"],
+        ["xargs", "-I", "{}", "input", "tap", "1", "1"],
+        ["xargs", "-I", "{}", "-n", "1", "input", "tap", "1", "1"],
+        ["sh", "-c", "echo 1 | xargs -r -n1 -P2 -s100 -E EOF -I {} -L1 -d, -a /dev/null -R 2 input tap 1 1"],
+        ["xargs", "-d", ",", "input", "tap", "1", "1"],
+        ["xargs", "-a", "/dev/null", "input", "tap", "1", "1"],
+        ["xargs", "-R", "2", "input", "tap", "1", "1"],
+        ["xargs", "--max-args=1", "input", "tap", "1", "1"],
+        ["xargs", "--max-args", "1", "input", "tap", "1", "1"],
+        ["xargs", "--max-lines", "1", "input", "tap", "1", "1"],
+        ["xargs", "--max-procs", "2", "input", "tap", "1", "1"],
+        ["xargs", "--max-chars", "100", "input", "tap", "1", "1"],
+        ["xargs", "--eof", "EOF", "input", "tap", "1", "1"],
+        ["xargs", "--eof=EOF", "input", "tap", "1", "1"],
+        ["xargs", "--eof", "input", "tap", "1", "1"],
+        ["xargs", "--replace", "{}", "input", "tap", "1", "1"],
+        ["xargs", "--replace={}", "input", "tap", "1", "1"],
+        ["xargs", "--replace", "input", "tap", "1", "1"],
+        ["xargs", "--delimiter", ",", "input", "tap", "1", "1"],
+        ["xargs", "--arg-file", "/dev/null", "input", "tap", "1", "1"],
+        ["busybox", "xargs", "-n", "1", "input", "tap", "1", "1"],
+        ["sh", "-c", "builtin exec input tap 1 1"],
+        ["sh", "-c", "builtin exec -a x input tap 1 1"],
+        ["sh", "-c", "coproc input tap 1 1"],
         ["cmd", "input", "tap", "1", "1"],
         ["sh", "-c", "'input' tap 1 1"],
         ["sh", "-c", "i''nput tap 1 1"],
@@ -665,18 +715,38 @@ def test_is_input_command_catches_bypasses(cmd):
         ["pm", "list", "packages"],
         ["dumpsys", "window", "windows"],
         ["sh", "-c", "echo hi"],
+        ["sh", "-c", "! echo hi"],
+        ["sh", "-c", "! ! echo hi"],
+        ["sh", "-c", "env -S '! echo hi'"],
         ["sh", "-c", "echo $HOME"],
         ["sh", "-c", "echo $'hello'"],
         ["sh", "-c", "x=hello; echo $x"],
         ["env", "-S", "echo hi"],
         ["env", "-S", "-u FOO echo hi"],
         ["su", "0", "-c", "echo hi"],
+        ["su", "-mc", "echo hi"],
+        ["su", "-pc", "echo hi"],
+        ["su", "-mc'echo", "hi'"],
+        ["su", "-g", "0", "-c", "echo hi"],
+        ["su", "-uconfig", "echo", "hi"],
         ["su", "--command=echo hi"],
         ["timeout", "5", "echo", "hi"],
         ["nice", "-n", "10", "echo", "hi"],
         ["stdbuf", "-o0", "echo", "hi"],
         ["sudo", "-u", "root", "echo", "hi"],
+        ["sh", "-c", "exec -a x echo hi"],
+        ["sh", "-c", "exec -la x echo hi"],
+        ["sh", "-c", "exec -a input echo hi"],
+        ["echo 1 | xargs -n 1 echo hi"],
+        ["xargs", "-n", "1", "-E", "EOF", "echo", "hi"],
+        ["xargs", "--max-args=1", "echo", "hi"],
+        ["xargs", "-a", "/sdcard/input.xml", "cat"],
+        ["xargs", "--eof", "EOF", "echo", "hi"],
+        ["busybox", "xargs", "-n", "1", "echo", "hi"],
+        ["sh", "-c", "builtin echo hi"],
+        ["sh", "-c", "coproc echo hi"],
         ["if", "true", "then", "echo", "hi", "fi"],
+        ["if", "!", "echo", "hi", "then", "echo", "bye", "fi"],
         ["while", "true", "do", "echo", "hi", "done"],
         ["cat", "</sdcard/input.xml"],
         [">", "/sdcard/input.xml", "echo", "hi"],
@@ -692,15 +762,24 @@ def test_unsafe_text_rejects_surrogates_and_scrubs_ansi_urls_and_whitespace(monk
     assert sc._is_valid_token("a\ud800b") is False
     assert sc._strip_unsafe_text_chars("a\ud800b") == "ab"
     assert sc._strip_unsafe_text_chars("err\x1b[31m\nhttps://u:pw@ex.com/?tok=s#f") == "err https://ex.com/"
+    assert sc._strip_unsafe_text_chars("a\x1b]0;title\x07b") == "ab"
+    assert sc._strip_unsafe_text_chars("a\x1b]8;;https://u:pw@ex.com\x1b\\link\x1b]8;;\x1b\\b") == "alinkb"
     assert sc._strip_unsafe_text_chars("a\tb\r\nc") == "a b c"
     assert sc._strip_unsafe_text_chars("https://u:p@ss@ex.com/p?t=1#f.") == "https://ex.com/p."
     assert sc._strip_unsafe_text_chars("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
     assert sc._strip_unsafe_text_chars("https://u:123/456@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/@a/b@ex.com/p?t=1#f") == "https://ex.com/p"
     assert sc._strip_unsafe_text_chars("https://ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
     assert sc._strip_unsafe_text_chars("https://ex.com:8080/@alice/r?t=1#f") == "https://ex.com:8080/@alice/r"
+    assert sc._strip_unsafe_text_chars("https://myhost:8080/@alice/r?t=1#f") == "https://myhost:8080/@alice/r"
     assert (
         sc._strip_unsafe_text_chars("https://ex.com:8080/users/foo@bar.com/profile?t=1#f")
         == "https://ex.com:8080/users/foo@bar.com/profile"
+    )
+    assert (
+        sc._strip_unsafe_text_chars("https://localhost:8080/users/foo@bar.com/profile?t=1#f")
+        == "https://localhost:8080/users/foo@bar.com/profile"
     )
 
     monkeypatch.setattr(sc.dev, "resolve_ssh_host", lambda _h: "oneui-device")
@@ -750,7 +829,16 @@ def test_shell_quote_rejects_non_str(bad_val):
 
 @pytest.mark.parametrize(
     "bad_comp",
-    ["../..", "../com.example", "com.example/..", "com..example/.Act", "./.", "com.example/."],
+    [
+        "../..",
+        "../com.example",
+        "com.example/..",
+        "com..example/.Act",
+        "./.",
+        "com.example/.",
+        "com.a/$x",
+        "com.a$b/.C",
+    ],
 )
 def test_is_valid_android_component_rejects_traversal(bad_comp):
     assert sc._is_valid_android_component(bad_comp) is False
