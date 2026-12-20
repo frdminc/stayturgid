@@ -6,7 +6,7 @@ import json
 import math
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -263,3 +263,52 @@ def test_resolve_hosts_sanitizes_control_chars_in_stderr(monkeypatch: pytest.Mon
     assert "\x7f" not in stderr
     assert "\n" == stderr[-1] and stderr.count("\n") == 1
     assert stderr.startswith("cf [31m run tool: skipping offline host(s) p7a [2J bad ")
+
+
+@pytest.mark.parametrize("bad_host", ["-", "--", "-oProxyCommand=id", "-v"])
+def test_parse_inventory_hosts_rejects_leading_dash_host_names(bad_host: str) -> None:
+    with pytest.raises(ValueError, match="must not start with '-'"):
+        fleet_targets.parse_inventory_hosts({"stayturgid": {"hosts": [bad_host]}})
+    with pytest.raises(ValueError, match="must not start with '-'"):
+        fleet_targets.parse_inventory_hosts({"stayturgid": {"hosts": {bad_host: {}}}})
+
+
+@pytest.mark.parametrize("bad_host", ["-", "--", "-oProxyCommand=id", "-v"])
+def test_resolve_hosts_rejects_leading_dash_explicit_host(monkeypatch: pytest.MonkeyPatch, bad_host: str) -> None:
+    monkeypatch.setattr(
+        fleet_targets,
+        "inventory_list",
+        lambda _root: (_ for _ in ()).throw(AssertionError("explicit target must not load inventory")),
+    )
+    with pytest.raises(ValueError, match="must not start with '-'"):
+        fleet_targets.resolve_hosts([bad_host], repo_root=Path("."), command_name="cf-run")
+
+
+def test_resolve_hosts_rejects_leading_dash_inventory_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    data: dict[str, Any] = {"stayturgid": {"hosts": {"s24": {}, "-oProxyCommand=id": {}}}}
+    monkeypatch.setattr(fleet_targets, "inventory_list", lambda _root: data)
+    with pytest.raises(ValueError, match="must not start with '-'"):
+        fleet_targets.resolve_hosts([], repo_root=Path("."), command_name="cf-run")
+
+
+@pytest.mark.parametrize(
+    "bad_hosts",
+    [{}, {"p7a": {}}, {"p7a": {"stayturgid_fleet_status": "offline"}}, MappingProxyType({"p7a": {}})],
+)
+def test_offline_hosts_rejects_mapping(bad_hosts: Any) -> None:
+    with pytest.raises(ValueError, match="non-mapping iterable"):
+        fleet_targets.offline_hosts(
+            {"_meta": {"hostvars": {"p7a": {"stayturgid_fleet_status": "offline"}}}},
+            bad_hosts,
+        )
+
+
+@pytest.mark.parametrize("bad_hosts", [{}, {"p7a": {}}, MappingProxyType({"p7a": {}})])
+def test_resolve_hosts_rejects_mapping(monkeypatch: pytest.MonkeyPatch, bad_hosts: Any) -> None:
+    monkeypatch.setattr(
+        fleet_targets,
+        "inventory_list",
+        lambda _root: (_ for _ in ()).throw(AssertionError("invalid explicit_hosts must not load inventory")),
+    )
+    with pytest.raises(ValueError, match="non-mapping iterable"):
+        fleet_targets.resolve_hosts(bad_hosts, repo_root=Path("."), command_name="cf-run")

@@ -44,6 +44,8 @@ def _validate_host_name(value: object) -> str:
         or _has_control_chars(value)
     ):
         raise ValueError(f"invalid host name: {_clean_text(value)!r}")
+    if value.startswith("-"):
+        raise ValueError(f"invalid host name (must not start with '-'): {_clean_text(value)!r}")
     return value
 
 
@@ -137,8 +139,8 @@ def inventory_list(repo_root: Path, group: str = "stayturgid", *, timeout: float
 def offline_hosts(data: Mapping[str, Any], hosts: Iterable[str]) -> list[str]:
     """Return hosts whose authoritative fleet status is ``offline``."""
 
-    if isinstance(hosts, _NON_COLLECTION_TYPES) or not isinstance(hosts, Iterable):
-        raise ValueError(f"hosts must be an iterable of host names, got {type(hosts).__name__}")
+    if isinstance(hosts, (*_NON_COLLECTION_TYPES, Mapping)) or not isinstance(hosts, Iterable):
+        raise ValueError(f"hosts must be a non-mapping iterable of host names, got {type(hosts).__name__}")
     raw_data: object = data
     if not isinstance(raw_data, Mapping):
         return []
@@ -167,8 +169,10 @@ def resolve_hosts(
     Explicit hosts retain deploy_fleet.py's established override contract.
     """
 
-    if isinstance(explicit_hosts, _NON_COLLECTION_TYPES) or not isinstance(explicit_hosts, Iterable):
-        raise ValueError(f"explicit_hosts must be an iterable of host names, got {type(explicit_hosts).__name__}")
+    if isinstance(explicit_hosts, (*_NON_COLLECTION_TYPES, Mapping)) or not isinstance(explicit_hosts, Iterable):
+        raise ValueError(
+            f"explicit_hosts must be a non-mapping iterable of host names, got {type(explicit_hosts).__name__}"
+        )
     explicit_list = list(explicit_hosts)
     if explicit_list:
         return [_validate_host_name(host) for host in explicit_list]
