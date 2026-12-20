@@ -300,23 +300,53 @@
     state: directory
     mode: "0700"
 
+- name: Require live device LAN IPs before writing peer-help requester registry
+  ansible.builtin.assert:
+    that:
+      - stayturgid_live_lan_ips is defined
+      - stayturgid_live_lan_ips is mapping
+    fail_msg: >-
+      stayturgid_live_lan_ips must be loaded before writing peerhelp-requesters.json;
+      ensure 'Load live device LAN IPs' runs instead of skipping it with --tags.
+    quiet: true
+
 - name: Write peer-help requester registry for Mac ForceCommand
   ansible.builtin.copy:
     dest: "{{ lookup('env', 'HOME') }}/.config/stayturgid/peerhelp-requesters.json"
     mode: "0600"
     content: >-
-      {%- set ns = namespace(requesters={}) -%}
-      {%- set live = stayturgid_live_lan_ips | default({}) -%}
+      {%- set ns = namespace(requesters={}, effective={}) -%}
+      {%- set has_live = stayturgid_live_lan_ips is defined and stayturgid_live_lan_ips is mapping -%}
+      {%- set live = stayturgid_live_lan_ips if has_live else {} -%}
+      {%- for o, entry in live.items() -%}
+      {%-   set o_ip = (entry.get('ip') | trim) if (entry is mapping and entry.get('ip') is string) else '' -%}
+      {%-   if o_ip and o_ip != '-' -%}
+      {%-     set _ = ns.effective.update({o: o_ip}) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {%- for o in groups['stayturgid'] -%}
+      {%-   if o not in ns.effective -%}
+      {%-     set raw_static = hostvars[o].device_lan_ip | default('') -%}
+      {%-     set o_static = (raw_static | trim) if raw_static is string else '' -%}
+      {%-     if o_static and o_static != '-' -%}
+      {%-       set _ = ns.effective.update({o: o_static}) -%}
+      {%-     endif -%}
+      {%-   endif -%}
+      {%- endfor -%}
       {%- for h in groups['stayturgid'] -%}
       {%-   if hostvars[h].stayturgid_no_local_adb | default(false) | bool -%}
-      {%-     set lan_ip = (live.get(h) or {}).get('ip') or hostvars[h].device_lan_ip | default('') -%}
-      {%-     set held = [] -%}
-      {%-     for o in live if o != h -%}
-      {%-       if lan_ip and (live[o] or {}).get('ip') == lan_ip -%}
-      {%-         set _ = held.append(o) -%}
+      {%-     if has_live -%}
+      {%-       set lan_ip = ns.effective.get(h, '') -%}
+      {%-       set held = [] -%}
+      {%-       for o, o_ip in ns.effective.items() if o != h -%}
+      {%-         if lan_ip and o_ip == lan_ip -%}
+      {%-           set _ = held.append(o) -%}
+      {%-         endif -%}
+      {%-       endfor -%}
+      {%-       if held -%}
+      {%-         set lan_ip = '' -%}
       {%-       endif -%}
-      {%-     endfor -%}
-      {%-     if held and not (live.get(h) or {}).get('ip') -%}
+      {%-     else -%}
       {%-       set lan_ip = '' -%}
       {%-     endif -%}
       {%-     set _ = ns.requesters.update({

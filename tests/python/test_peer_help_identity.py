@@ -172,8 +172,8 @@ def _write_registry(tmp_path, module, *, peers=None, requesters=None):
 
 
 def _set_registry(monkeypatch, module, path):
-    env_var = "STAYTURGID_PEERS_JSON" if module is dph else "STAYTURGID_PEERHELP_REQUESTERS"
-    monkeypatch.setenv(env_var, str(path))
+    attr = "DEFAULT_PEERS_PATH" if module is dph else "DEFAULT_REQUESTERS_PATH"
+    monkeypatch.setattr(module, attr, str(path) if module is dph else path)
 
 
 def _forbid_adb(monkeypatch, module):
@@ -347,10 +347,9 @@ def test_ssh_original_command_smuggling_and_empty_are_denied(monkeypatch, tmp_pa
 def test_missing_symlinked_corrupt_or_oversized_registry_is_denied(monkeypatch, tmp_path, module, capsys):
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "ping --target %s --serial %s --port 9012" % (TARGET, SERIAL))
     _forbid_adb(monkeypatch, module)
-    env_var = "STAYTURGID_PEERS_JSON" if module is dph else "STAYTURGID_PEERHELP_REQUESTERS"
 
     # Missing file
-    monkeypatch.setenv(env_var, str(tmp_path / "missing.json"))
+    _set_registry(monkeypatch, module, tmp_path / "missing.json")
     assert module.main(["--requester", REQUESTER]) == 1
     assert "denied" in capsys.readouterr().err
 
@@ -358,14 +357,14 @@ def test_missing_symlinked_corrupt_or_oversized_registry_is_denied(monkeypatch, 
     real = _write_registry(tmp_path, module)
     link = tmp_path / "link.json"
     link.symlink_to(real)
-    monkeypatch.setenv(env_var, str(link))
+    _set_registry(monkeypatch, module, link)
     assert module.main(["--requester", REQUESTER]) == 1
     assert "denied" in capsys.readouterr().err
 
     # Corrupt JSON
     bad = tmp_path / "bad.json"
     bad.write_text("{not json", encoding="utf-8")
-    monkeypatch.setenv(env_var, str(bad))
+    _set_registry(monkeypatch, module, bad)
     assert module.main(["--requester", REQUESTER]) == 1
     assert "denied" in capsys.readouterr().err
 
@@ -375,23 +374,47 @@ def test_missing_symlinked_corrupt_or_oversized_registry_is_denied(monkeypatch, 
         dup.write_text('{"peers": [], "peers": []}', encoding="utf-8")
     else:
         dup.write_text('{"hd8": {}, "hd8": {}}', encoding="utf-8")
-    monkeypatch.setenv(env_var, str(dup))
+    _set_registry(monkeypatch, module, dup)
     assert module.main(["--requester", REQUESTER]) == 1
     assert "denied" in capsys.readouterr().err
 
     # Non-dict JSON root
     arr = tmp_path / "arr.json"
     arr.write_text("[]", encoding="utf-8")
-    monkeypatch.setenv(env_var, str(arr))
+    _set_registry(monkeypatch, module, arr)
     assert module.main(["--requester", REQUESTER]) == 1
     assert "denied" in capsys.readouterr().err
 
     # Oversized JSON
     huge = tmp_path / "huge.json"
     huge.write_text(" " * (module._MAX_REGISTRY_BYTES + 1) + "{}", encoding="utf-8")
-    monkeypatch.setenv(env_var, str(huge))
+    _set_registry(monkeypatch, module, huge)
     assert module.main(["--requester", REQUESTER]) == 1
     assert "denied" in capsys.readouterr().err
+
+
+@MODULES
+def test_ssh_mode_ignores_env_registry_override_but_direct_cli_honors_it(monkeypatch, tmp_path, module, capsys):
+    env_var = "STAYTURGID_PEERS_JSON" if module is dph else "STAYTURGID_PEERHELP_REQUESTERS"
+    valid_reg = _write_registry(tmp_path, module)
+    _set_registry(monkeypatch, module, tmp_path / "missing-default.json")
+    monkeypatch.setenv(env_var, str(valid_reg))
+
+    # SSH ForceCommand mode must ignore the env-var override and fail closed on the missing default path.
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "status --target %s --serial %s --port 9012" % (TARGET, SERIAL))
+    _forbid_adb(monkeypatch, module)
+    assert module.main(["--requester", REQUESTER]) == 1
+    assert "denied" in capsys.readouterr().err
+
+    # Direct CLI (no SSH_ORIGINAL_COMMAND) still honors the env-var override.
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    adb, _ = _fake_adb(SERIAL)
+    monkeypatch.setattr(module, "_adb", adb)
+    monkeypatch.setattr(module, "_ensure_connected", lambda t, timeout=20: None)
+    seen = []
+    monkeypatch.setattr(module, "cmd_status", lambda t: seen.append(t) or 0)
+    assert module.main(["status", "--target", TARGET, "--serial", SERIAL, "--requester", REQUESTER]) == 0
+    assert seen == [TARGET]
 
 
 def test_device_helper_denies_duplicate_peer_entries(monkeypatch, tmp_path, capsys):
@@ -464,7 +487,11 @@ def test_direct_cli_with_requester_enforces_registry(monkeypatch, tmp_path, modu
 
 def test_force_wrapper_passes_trusted_argv():
     wrapper = (REPO / "device" / "termux" / "bin" / "stayturgid-peer-help-force.sh").read_text(encoding="utf-8")
-    assert 'exec python3 "$HOME/.stayturgid/bin/stayturgid_peer_help.py" "$@"' in wrapper
+    unset_line = "unset STAYTURGID_PEERS_JSON PYTHONINSPECT PYTHONPATH"
+    exec_line = 'exec python3 "$HOME/.stayturgid/bin/stayturgid_peer_help.py" "$@"'
+    assert unset_line in wrapper
+    assert exec_line in wrapper
+    assert wrapper.index(unset_line) < wrapper.index(exec_line)
     assert "SSH_ORIGINAL_COMMAND" not in wrapper
 
 
@@ -526,9 +553,22 @@ def test_playbooks_bind_requester_and_write_private_registry():
     conf_dir_task = next(t for t in agent_tasks if t.get("name") == "Ensure config directory exists (private)")
     assert conf_dir_task["ansible.builtin.file"]["mode"] == "0700"
 
-    reg_task = next(
-        t for t in agent_tasks if t.get("name") == "Write peer-help requester registry for Mac ForceCommand"
+    reg_assert_idx = next(
+        i
+        for i, t in enumerate(agent_tasks)
+        if t.get("name") == "Require live device LAN IPs before writing peer-help requester registry"
     )
+    reg_task_idx = next(
+        i
+        for i, t in enumerate(agent_tasks)
+        if t.get("name") == "Write peer-help requester registry for Mac ForceCommand"
+    )
+    assert reg_assert_idx < reg_task_idx
+    assert agent_tasks[reg_assert_idx]["ansible.builtin.assert"]["that"] == [
+        "stayturgid_live_lan_ips is defined",
+        "stayturgid_live_lan_ips is mapping",
+    ]
+    reg_task = agent_tasks[reg_task_idx]
     copy_spec = reg_task["ansible.builtin.copy"]
     assert copy_spec["dest"].endswith("/.config/stayturgid/peerhelp-requesters.json")
     assert copy_spec["mode"] == "0600"
@@ -536,11 +576,12 @@ def test_playbooks_bind_requester_and_write_private_registry():
     env = jinja2.Environment()
     env.filters["to_nice_json"] = lambda v: json.dumps(v, indent=2, sort_keys=True)
     env.filters["bool"] = bool
-    rendered = env.from_string(copy_spec["content"]).render(
+    tmpl = env.from_string(copy_spec["content"])
+    rendered = tmpl.render(
         groups={"stayturgid": ["s24", REQUESTER, "hd10"]},
         stayturgid_live_lan_ips={
             "s24": {"ip": "192.0.2.13"},  # DHCP took hd8's stale inventory fallback
-            "hd10": {"ip": "192.0.2.55"},
+            "hd10": {"ip": " 192.0.2.55 "},
         },
         hostvars={
             "s24": {
@@ -567,6 +608,53 @@ def test_playbooks_bind_requester_and_write_private_registry():
     assert list(sorted(reg_data)) == ["hd10", REQUESTER]
     assert reg_data[REQUESTER] == {"usb_serial": SERIAL, "tailscale": TAILSCALE_IP, "lan": ""}
     assert reg_data["hd10"] == {"usb_serial": OTHER_SERIAL, "tailscale": "100.64.0.55", "lan": "192.0.2.55"}
+
+    # Mutual live DHCP collision clears lan for BOTH hosts, including whitespace-padded IPs.
+    fire_hostvars = {
+        REQUESTER: {
+            "stayturgid_no_local_adb": True,
+            "device_usb_serial": SERIAL,
+            "ansible_host": TAILSCALE_IP,
+            "device_lan_ip": "192.0.2.13",
+        },
+        "hd10": {
+            "stayturgid_no_local_adb": True,
+            "device_usb_serial": OTHER_SERIAL,
+            "ansible_host": "100.64.0.55",
+            "device_lan_ip": "192.0.2.55",
+        },
+    }
+    mutual = json.loads(
+        tmpl.render(
+            groups={"stayturgid": [REQUESTER, "hd10"]},
+            stayturgid_live_lan_ips={
+                REQUESTER: {"ip": "192.0.2.13"},
+                "hd10": {"ip": " 192.0.2.13 "},
+            },
+            hostvars=fire_hostvars,
+        )
+    )
+    assert mutual[REQUESTER]["lan"] == ""
+    assert mutual["hd10"]["lan"] == ""
+
+    # Static-fallback collision (with empty live mapping) clears lan for BOTH hosts.
+    static_dup = json.loads(
+        tmpl.render(
+            groups={"stayturgid": [REQUESTER, "hd10"]},
+            stayturgid_live_lan_ips={},
+            hostvars={
+                REQUESTER: {**fire_hostvars[REQUESTER], "device_lan_ip": "192.0.2.13"},
+                "hd10": {**fire_hostvars["hd10"], "device_lan_ip": " 192.0.2.13 "},
+            },
+        )
+    )
+    assert static_dup[REQUESTER]["lan"] == ""
+    assert static_dup["hd10"]["lan"] == ""
+
+    # Undefined stayturgid_live_lan_ips fails closed (empty lan, no static fallback).
+    undef = json.loads(tmpl.render(groups={"stayturgid": [REQUESTER, "hd10"]}, hostvars=fire_hostvars))
+    assert undef[REQUESTER]["lan"] == ""
+    assert undef["hd10"]["lan"] == ""
 
     mac_assert = next(
         t

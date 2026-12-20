@@ -15,7 +15,7 @@ must equal it or the helper disconnects and refuses (#328, fail closed).
 When invoked via SSH ForceCommand, trusted ``--requester NAME`` arrives on ``sys.argv`` while
 untrusted client arguments arrive in ``SSH_ORIGINAL_COMMAND``; the helper checks ``--serial``
 and ``--target`` against ``~/.config/stayturgid/peerhelp-requesters.json``
-(override: ``STAYTURGID_PEERHELP_REQUESTERS``) (#332).
+(override: ``STAYTURGID_PEERHELP_REQUESTERS`` outside SSH ForceCommand mode) (#332).
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = Path.home() / ".config" / "stayturgid"
+DEFAULT_REQUESTERS_PATH = ROOT / "peerhelp-requesters.json"
 FLEET_ADBKEY = Path(os.environ.get("STAYTURGID_FLEET_ADBKEY", ROOT / "adbkey"))
 DEFAULT_JAR = Path(os.environ.get("STAYTURGID_HS_JAR", Path.home() / ".handsets" / "hs.jar"))
 REMOTE_JAR = "/data/local/tmp/hs.jar"
@@ -218,7 +219,10 @@ def _authorize_requester(requester: str | None, target: str | None, serial: str 
         return False, "invalid serial"
     if not isinstance(target, str) or not valid_target(target):
         return False, "invalid target"
-    reg_path = Path(os.environ.get("STAYTURGID_PEERHELP_REQUESTERS", str(ROOT / "peerhelp-requesters.json")))
+    if "SSH_ORIGINAL_COMMAND" in os.environ:
+        reg_path = Path(DEFAULT_REQUESTERS_PATH)
+    else:
+        reg_path = Path(os.environ.get("STAYTURGID_PEERHELP_REQUESTERS", str(DEFAULT_REQUESTERS_PATH)))
     try:
         data = _load_registry(reg_path)
     except PermissionError as exc:
@@ -441,7 +445,6 @@ def _from_ssh_original(trusted_argv: list[str]) -> int:
         print("denied: empty SSH_ORIGINAL_COMMAND", file=sys.stderr)
         return 1
     # Expected: VERB --target T --serial S [--port N]
-    # or legacy: python3 …/fire_peer_help.py VERB …
     try:
         parts = shlex.split(raw)
     except ValueError:
@@ -494,6 +497,9 @@ def _from_ssh_original(trusted_argv: list[str]) -> int:
             i += 1
         elif tok.startswith("-"):
             print("denied: unexpected flag %r in SSH_ORIGINAL_COMMAND" % tok, file=sys.stderr)
+            return 1
+        else:
+            print("denied: unexpected token %r in SSH_ORIGINAL_COMMAND" % tok, file=sys.stderr)
             return 1
         i += 1
     if not verb or not target or not valid_serial(serial):

@@ -27,7 +27,7 @@ def _registry(tmp_path):
 
 
 def test_ssh_original_parses_verb(monkeypatch, tmp_path):
-    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(_registry(tmp_path)))
+    monkeypatch.setattr(fph, "DEFAULT_REQUESTERS_PATH", _registry(tmp_path))
     monkeypatch.setenv(
         "SSH_ORIGINAL_COMMAND",
         "handsets-start --target 192.0.2.13:5555 --serial HD8SERIAL1 --port 9012",
@@ -56,15 +56,41 @@ def test_ssh_original_parses_verb(monkeypatch, tmp_path):
     ],
 )
 def test_ssh_original_without_a_usable_serial_is_denied(monkeypatch, tmp_path, raw, capsys):
-    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(_registry(tmp_path)))
+    monkeypatch.setattr(fph, "DEFAULT_REQUESTERS_PATH", _registry(tmp_path))
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", raw)
     monkeypatch.setattr(fph, "run_verb", lambda *a, **k: pytest.fail("must be denied before any verb"))
     assert fph.main(["--requester", "hd8"]) == 1
     assert "denied" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "python3 /evil/script.py ping --target 192.0.2.13:5555 --serial HD8SERIAL1",
+        "ping --target 192.0.2.13:5555 --serial HD8SERIAL1 extra_word",
+        "unexpected ping --target 192.0.2.13:5555 --serial HD8SERIAL1",
+    ],
+)
+def test_ssh_original_rejects_unexpected_non_flag_tokens(monkeypatch, tmp_path, raw, capsys):
+    monkeypatch.setattr(fph, "DEFAULT_REQUESTERS_PATH", _registry(tmp_path))
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", raw)
+    monkeypatch.setattr(fph, "run_verb", lambda *a, **k: pytest.fail("must be denied before any verb"))
+    assert fph.main(["--requester", "hd8"]) == 1
+    assert "denied: unexpected token" in capsys.readouterr().err
+
+
+def test_ssh_original_ignores_env_registry_override(monkeypatch, tmp_path, capsys):
+    evil = _registry(tmp_path)
+    monkeypatch.setattr(fph, "DEFAULT_REQUESTERS_PATH", tmp_path / "missing-default.json")
+    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(evil))
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "ping --target 192.0.2.13:5555 --serial HD8SERIAL1")
+    monkeypatch.setattr(fph, "run_verb", lambda *a, **k: pytest.fail("must ignore env override under SSH"))
+    assert fph.main(["--requester", "hd8"]) == 1
+    assert "denied" in capsys.readouterr().err
+
+
 def test_ssh_original_denies_empty(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(_registry(tmp_path)))
+    monkeypatch.setattr(fph, "DEFAULT_REQUESTERS_PATH", _registry(tmp_path))
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "")
     monkeypatch.setattr(fph, "run_verb", lambda *a, **k: pytest.fail("must be denied before any verb"))
     assert fph.main(["--requester", "hd8"]) == 1

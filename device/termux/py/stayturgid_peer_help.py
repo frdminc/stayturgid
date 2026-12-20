@@ -19,7 +19,7 @@ unique matching ``kind == "termux"`` peer entry in ``~/.stayturgid/peers`` (#332
 
 Env:
   STAYTURGID_HS_JAR      local path to push (default ~/.stayturgid/lib/hs.jar)
-  STAYTURGID_PEERS_JSON  peer registry path (default ~/.stayturgid/peers)
+  STAYTURGID_PEERS_JSON  peer registry path (default ~/.stayturgid/peers; ignored under SSH_ORIGINAL_COMMAND)
   ANDROID_SDK_HOME / HOME — adb uses ~/.android/adbkey (fleet-shared key)
 """
 
@@ -44,6 +44,7 @@ except ImportError:
 
 HOME = os.environ.get("HOME", "/data/data/com.termux/files/home")
 STG = os.path.join(HOME, ".stayturgid")
+DEFAULT_PEERS_PATH = os.path.join(STG, "peers")
 DEFAULT_JAR = os.path.join(STG, "lib", "hs.jar")
 REMOTE_JAR = "/data/local/tmp/hs.jar"
 SHIZUKU_PKG = "moe.shizuku.privileged.api"
@@ -239,7 +240,10 @@ def _authorize_requester(requester: str | None, target: str | None, serial: str 
         return False, "invalid serial"
     if not isinstance(target, str) or not valid_target(target):
         return False, "invalid target"
-    peers_path = os.environ.get("STAYTURGID_PEERS_JSON", os.path.join(STG, "peers"))
+    if "SSH_ORIGINAL_COMMAND" in os.environ:
+        peers_path = str(DEFAULT_PEERS_PATH)
+    else:
+        peers_path = os.environ.get("STAYTURGID_PEERS_JSON", str(DEFAULT_PEERS_PATH))
     try:
         data = _load_registry(peers_path)
     except PermissionError as exc:
