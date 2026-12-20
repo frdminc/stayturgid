@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import subprocess
 import sys
@@ -483,6 +484,84 @@ def test_launch_uses_accessibility_coexistence_lifecycle(monkeypatch):
     assert "--adb-target" in commands[0]
     assert "launch.sh" not in commands[0]
     assert any("accessibility coexistence" in message for message in messages)
+
+
+def test_launch_passes_firerpa_lifecycle_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], object]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> int:
+        calls.append((command, kwargs.get("timeout")))
+        return 0
+
+    monkeypatch.setattr(start_adb, "_shell_run", lambda *args, **kwargs: (0, "localhost-adb"))
+    monkeypatch.setattr(start_adb, "_run", fake_run)
+    monkeypatch.setattr(start_adb, "_boot_log", lambda _msg: None)
+
+    assert start_adb._launch_firerpa_via_shell("test") is True
+    assert len(calls) == 1
+    assert calls[0][0][:2] == [sys.executable, start_adb.FIRERPA_LIFECYCLE]
+    assert calls[0][1] == start_adb.FIRERPA_LIFECYCLE_TIMEOUT_SEC
+
+
+def _parse_firerpa_lifecycle_budget(path: Path) -> tuple[float, float, int]:
+    """Extract default --timeout, launch timeout, and _wait_for call count via AST."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    default_timeout: float | None = None
+    launch_timeout: float | None = None
+    wait_for_count = 0
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "--timeout"
+        ):
+            for kw in node.keywords:
+                if (
+                    kw.arg == "default"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, (int, float))
+                    and not isinstance(kw.value.value, bool)
+                ):
+                    default_timeout = float(kw.value.value)
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "_launch_signed_server",
+            "_activate_coexistence_driver",
+        ):
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == "_wait_for":
+                    wait_for_count += 1
+                if (
+                    node.name == "_launch_signed_server"
+                    and isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "run"
+                ):
+                    for kw in child.keywords:
+                        if (
+                            kw.arg == "timeout"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, (int, float))
+                            and not isinstance(kw.value.value, bool)
+                        ):
+                            launch_timeout = float(kw.value.value)
+
+    assert default_timeout is not None, "Could not find --timeout default in firerpa_lifecycle.py"
+    assert launch_timeout is not None, "Could not find launch timeout in _launch_signed_server"
+    assert wait_for_count >= 1, "Could not find _wait_for calls in firerpa_lifecycle.py"
+    return default_timeout, launch_timeout, wait_for_count
+
+
+def test_firerpa_lifecycle_timeout_exceeds_default_budget() -> None:
+    lifecycle_path = (
+        REPO / "ansible_collections" / "stayturgid" / "firerpa" / "roles" / "firerpa" / "files" / "firerpa_lifecycle.py"
+    )
+    default_timeout, launch_timeout, wait_for_count = _parse_firerpa_lifecycle_budget(lifecycle_path)
+    min_budget = launch_timeout + wait_for_count * default_timeout
+    assert start_adb.FIRERPA_LIFECYCLE_TIMEOUT_SEC > min_budget
 
 
 def test_rotate_logs_caps_oversized_files(monkeypatch, tmp_path):
