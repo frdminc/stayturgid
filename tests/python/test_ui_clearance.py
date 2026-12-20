@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(
     0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "control", "lib")
 )
@@ -90,8 +92,6 @@ def test_validate_serial_accepts_valid_targets():
 
 
 def test_invalid_serial_rejected_before_shell_calls():
-    import pytest
-
     calls = []
 
     def shell(serial, *args):
@@ -434,3 +434,145 @@ def test_try_ui_close_pip_content_desc_fallback(monkeypatch):
     assert uc._try_ui_close_pip("localhost:5555", desc_shell, screen_size=(1080, 2400)) is True
     assert ("input", "tap", "40", "60") in tap_calls
     assert tap_calls[-1][0] == "rm"
+
+
+def test_validate_serial_ipv6_and_delimiter_guards():
+    for serial in (
+        "[::1]:5555",
+        "[2001:db8::1]:5555",
+        "[::1]:1",
+        "[::1]:65535",
+        "[::ffff:192.0.2.1]:5555",
+    ):
+        assert uc._validate_serial(serial) == serial
+
+    calls = []
+
+    def shell(serial, *args):
+        calls.append((serial, args))
+        return 0, ""
+
+    bad_targets = (
+        "[::1]",
+        "[::1]:",
+        "[::1]:0",
+        "[::1]:05555",
+        "[::1]:65536",
+        "[::1]:99999",
+        "[::1]:abc",
+        "[fe80::1%eth0]:5555",
+        "[fe80::1%25eth0]:5555",
+        "[not-ipv6]:5555",
+        "[192.0.2.1]:5555",
+        "[]:5555",
+        "[[::1]]:5555",
+        "[::1]:5555;id",
+        "[::1]:5555extra",
+        "abc[0]",
+        "a..b",
+        "abc:",
+        ":",
+    )
+    for bad in bad_targets:
+        with pytest.raises(ValueError, match="invalid adb serial"):
+            uc._validate_serial(bad)
+        with pytest.raises(ValueError, match="invalid adb serial"):
+            uc.clear_ui_obstructions(bad, shell)
+        with pytest.raises(ValueError, match="invalid adb serial"):
+            uc._try_ui_close_pip(bad, shell)
+    assert calls == []
+
+
+def test_try_ui_close_pip_suppresses_cleanup_errors(monkeypatch):
+    monkeypatch.setattr(uc.time, "sleep", lambda _s: None)
+    valid_xml = '<hierarchy><node text="Close" bounds="[100,200][300,400]" /></hierarchy>'
+
+    # Cleanup exception after a successful tap does not fail the tap result.
+    def shell_tap_ok(_serial, *args):
+        if args[:1] == ("cat",):
+            return 0, valid_xml
+        if args[:1] == ("rm",):
+            raise RuntimeError("cleanup boom")
+        return 0, ""
+
+    assert uc._try_ui_close_pip("[::1]:5555", shell_tap_ok, screen_size=(1080, 2400)) is True
+
+    # Cleanup exception on a False path also stays suppressed.
+    def shell_dump_fail(_serial, *args):
+        if args[:2] == ("uiautomator", "dump"):
+            return 1, ""
+        if args[:1] == ("rm",):
+            raise OSError("rm failed")
+        return 0, ""
+
+    assert uc._try_ui_close_pip("[::1]:5555", shell_dump_fail, screen_size=(1080, 2400)) is False
+
+    # Cleanup exception never masks a primary exception raised in the try body.
+    def shell_primary_boom(_serial, *args):
+        if args[:1] == ("cat",):
+            raise ValueError("primary boom")
+        if args[:1] == ("rm",):
+            raise RuntimeError("cleanup boom")
+        return 0, ""
+
+    with pytest.raises(ValueError, match="primary boom"):
+        uc._try_ui_close_pip("[::1]:5555", shell_primary_boom, screen_size=(1080, 2400))
+
+
+def test_xml_decl_scanner_ignores_comments_and_attrs_but_rejects_dtd():
+    for safe_xml in (
+        '<hierarchy><!-- <!DOCTYPE x> --><!-- <!ENTITY x "y"> --><node text="Close" /></hierarchy>',
+        '<hierarchy><node text="&lt;!ENTITY x y&gt;" /></hierarchy>',
+        '<hierarchy><![CDATA[<!DOCTYPE x><!ENTITY y "z">]]></hierarchy>',
+        "<hierarchy><?pi <!DOCTYPE x>?></hierarchy>",
+    ):
+        assert uc._has_forbidden_xml_decl(safe_xml) is False
+        assert uc._is_safe_xml(safe_xml) is True
+
+    # Unescaped '<' inside quoted attributes is ignored by the declaration scanner itself
+    # (ElementTree still rejects it as malformed XML 1.0).
+    for attr_xml in (
+        '<hierarchy><node text="<!ENTITY x y>" /></hierarchy>',
+        "<hierarchy><node text='<!DOCTYPE x>' /></hierarchy>",
+    ):
+        assert uc._has_forbidden_xml_decl(attr_xml) is False
+        assert uc._is_safe_xml(attr_xml) is False
+
+    for bad_xml in (
+        '<!DOCTYPE foo [<!ENTITY x "y">]><hierarchy/>',
+        '<!DOCTYPE foo SYSTEM "http://example.com/evil.dtd"><hierarchy/>',
+        "<!doctype foo><hierarchy/>",
+        '<!ENTITY x "y"><hierarchy/>',
+        '<!-- " --> <!DOCTYPE foo><hierarchy/>',
+        "<!\tDOCTYPE foo>",
+        "<!foo \"<!ENTITY x 'y'>\">",
+        "<!-- unterminated",
+        "<hierarchy><![CDATA[unterminated",
+        "<hierarchy><?pi unterminated",
+        '<hierarchy><node text="unterminated',
+    ):
+        assert uc._has_forbidden_xml_decl(bad_xml) is True
+        assert uc._is_safe_xml(bad_xml) is False
+
+
+def test_exact_int_and_str_types_reject_subclasses():
+    class SneakyInt(int):
+        def __str__(self) -> str:
+            return "1;id"
+
+    class SneakyStr(str):
+        def __str__(self) -> str:
+            return "evil"
+
+    with pytest.raises(ValueError, match="invalid adb serial"):
+        uc._validate_serial(SneakyStr("localhost:5555"))
+    assert uc._is_valid_package(SneakyStr("com.example.app")) is False
+    assert uc._normalize_dump(SneakyStr("mode=pinned")) == ""
+    assert uc._parse_non_negative_int_token(SneakyStr("42"), 10) is None
+    assert uc._validate_stack_id(SneakyInt(42)) is None
+    assert uc._validate_screen_size((SneakyInt(1080), 2400)) is None
+    assert uc._validate_screen_size((1080, SneakyInt(2400))) is None
+    assert uc._is_valid_tap_point((SneakyInt(10), 20), (1080, 2400)) is None
+    assert uc._is_valid_tap_point((10, SneakyInt(20)), (1080, 2400)) is None
+    assert uc._safe_shell(lambda *_a: (SneakyInt(0), "ok"), "localhost:5555", "wm", "size") == (1, "")
+    assert uc._safe_shell(lambda *_a: (0, SneakyStr("ok")), "localhost:5555", "wm", "size") == (0, "")

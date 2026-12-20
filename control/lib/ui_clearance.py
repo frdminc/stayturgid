@@ -8,6 +8,7 @@ them with the cheapest reliable action first.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import secrets
 import time
@@ -69,6 +70,7 @@ PROTECTED_PACKAGES = frozenset(
 _ASCII_DIGITS_RE = re.compile(r"[0-9]+", re.ASCII)
 _SHELL_METACHAR_RE = re.compile(r"[;&|`$()<>\\'\"!*?{}\[\]~#]")
 _ADB_SERIAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", re.ASCII)
+_BRACKETED_IPV6_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:([1-9][0-9]{0,4})", re.ASCII)
 _PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", re.ASCII)
 _ROOT_TASK_RE = re.compile(r"RootTask id=([0-9]{1,10})\b", re.IGNORECASE | re.ASCII)
 _TASK_PKG_RE = re.compile(
@@ -95,11 +97,12 @@ _PINNED_ACTIVITY_TASK_RE = re.compile(
 )
 _PHYSICAL_SIZE_RE = re.compile(r"\s*Physical size:\s*([0-9]{1,6})x([0-9]{1,6})\s*", re.ASCII)
 _XML_FORBIDDEN_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE | re.ASCII)
+_XML_TAG_BOUND_RE = re.compile(r"""[>"']""", re.ASCII)
 
 
 def _normalize_dump(value: object, *, max_chars: int = _MAX_DUMP_CHARS) -> str:
     """Coerce shell output to a bounded LF-only string; non-str becomes empty."""
-    if not isinstance(value, str):
+    if type(value) is not str:
         return ""
     if len(value) > max_chars:
         value = value[:max_chars]
@@ -108,11 +111,27 @@ def _normalize_dump(value: object, *, max_chars: int = _MAX_DUMP_CHARS) -> str:
 
 def _validate_serial(serial: object) -> str:
     """Validate an ADB target serial before forwarding it to shell callbacks."""
-    if not isinstance(serial, str) or not serial or len(serial) > _MAX_SERIAL_LEN:
+    if type(serial) is not str or not serial or len(serial) > _MAX_SERIAL_LEN:
         raise ValueError("invalid adb serial")
     if serial.startswith("-") or "\x00" in serial:
         raise ValueError("invalid adb serial")
     if any(ch.isspace() or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in serial):
+        raise ValueError("invalid adb serial")
+    if serial.startswith("["):
+        match = _BRACKETED_IPV6_RE.fullmatch(serial)
+        if match is None:
+            raise ValueError("invalid adb serial")
+        host, port_str = match.group(1), match.group(2)
+        if ":" not in host or "%" in host or int(port_str) > 65535:
+            raise ValueError("invalid adb serial")
+        try:
+            addr = ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ValueError("invalid adb serial") from exc
+        if addr.scope_id is not None:
+            raise ValueError("invalid adb serial")
+        return serial
+    if ".." in serial or serial.endswith(":"):
         raise ValueError("invalid adb serial")
     if _SHELL_METACHAR_RE.search(serial) or _ADB_SERIAL_RE.fullmatch(serial) is None:
         raise ValueError("invalid adb serial")
@@ -121,12 +140,12 @@ def _validate_serial(serial: object) -> str:
 
 def _is_valid_package(pkg: object) -> bool:
     """Return True when pkg matches the strict Android package allowlist."""
-    return isinstance(pkg, str) and 0 < len(pkg) <= _MAX_PACKAGE_LEN and _PACKAGE_RE.fullmatch(pkg) is not None
+    return type(pkg) is str and 0 < len(pkg) <= _MAX_PACKAGE_LEN and _PACKAGE_RE.fullmatch(pkg) is not None
 
 
 def _parse_non_negative_int_token(token: object, max_digits: int) -> int | None:
     """Parse bounded ASCII decimal digits without calling int() on huge strings."""
-    if not isinstance(token, str) or not token or len(token) > max_digits:
+    if type(token) is not str or not token or len(token) > max_digits:
         return None
     if _ASCII_DIGITS_RE.fullmatch(token) is None:
         return None
@@ -140,7 +159,7 @@ def _parse_positive_int_token(token: object, max_digits: int) -> int | None:
 
 def _validate_stack_id(stack_id: object) -> int | None:
     """Return positive non-bool stack id within 10 ASCII digits, or None."""
-    if isinstance(stack_id, bool) or not isinstance(stack_id, int):
+    if type(stack_id) is not int:
         return None
     if stack_id <= 0 or stack_id > _MAX_STACK_ID:
         return None
@@ -152,9 +171,9 @@ def _validate_screen_size(screen_size: object) -> tuple[int, int] | None:
     if not isinstance(screen_size, tuple) or len(screen_size) != 2:
         return None
     w, h = screen_size
-    if isinstance(w, bool) or not isinstance(w, int):
+    if type(w) is not int:
         return None
-    if isinstance(h, bool) or not isinstance(h, int):
+    if type(h) is not int:
         return None
     if w <= 0 or h <= 0 or w > _MAX_COORD_VALUE or h > _MAX_COORD_VALUE:
         return None
@@ -166,9 +185,9 @@ def _is_valid_tap_point(point: object, screen_size: tuple[int, int]) -> tuple[in
     if not isinstance(point, tuple) or len(point) != 2:
         return None
     x, y = point
-    if isinstance(x, bool) or not isinstance(x, int):
+    if type(x) is not int:
         return None
-    if isinstance(y, bool) or not isinstance(y, int):
+    if type(y) is not int:
         return None
     w, h = screen_size
     if x < 0 or x > w or y < 0 or y > h:
@@ -202,16 +221,60 @@ def _safe_shell(
     if not isinstance(result, tuple) or len(result) != 2:
         return 1, ""
     rc, out = result
-    if isinstance(rc, bool) or not isinstance(rc, int):
+    if type(rc) is not int:
         return 1, ""
     return rc, _normalize_dump(out, max_chars=max_chars)
+
+
+def _has_forbidden_xml_decl(xml: str) -> bool:
+    """Detect DTD/entity declarations outside XML comments, CDATA, PIs, and quoted attributes."""
+    n = len(xml)
+    i = 0
+    while i < n:
+        lt = xml.find("<", i)
+        if lt == -1:
+            return False
+        if xml.startswith("<!--", lt):
+            end = xml.find("-->", lt + 4)
+            if end == -1:
+                return True
+            i = end + 3
+        elif xml.startswith("<![CDATA[", lt):
+            end = xml.find("]]>", lt + 9)
+            if end == -1:
+                return True
+            i = end + 3
+        elif xml.startswith("<?", lt):
+            end = xml.find("?>", lt + 2)
+            if end == -1:
+                return True
+            i = end + 2
+        elif xml.startswith("<!", lt):
+            if _XML_FORBIDDEN_DECL_RE.match(xml, lt):
+                return True
+            i = lt + 2
+        else:
+            j = lt + 1
+            while True:
+                m = _XML_TAG_BOUND_RE.search(xml, j)
+                if m is None:
+                    return True
+                ch = m.group(0)
+                if ch == ">":
+                    i = m.end()
+                    break
+                close = xml.find(ch, m.end())
+                if close == -1:
+                    return True
+                j = close + 1
+    return False
 
 
 def _is_safe_xml(xml: str) -> bool:
     """Verify XML hierarchy is bounded, free of DTD/entity declarations, and parses cleanly."""
     if not xml or len(xml) > _MAX_DUMP_CHARS:
         return False
-    if _XML_FORBIDDEN_DECL_RE.search(xml):
+    if _has_forbidden_xml_decl(xml):
         return False
     try:
         ET.fromstring(xml)
@@ -440,7 +503,10 @@ def _try_ui_close_pip(
                 return True
         return False
     finally:
-        _safe_shell(shell, serial, "rm", "-f", dump_path)
+        try:
+            _safe_shell(shell, serial, "rm", "-f", dump_path)
+        except Exception:
+            pass
 
 
 def clear_ui_obstructions(serial: str, shell: Callable[..., object]) -> list[str]:
