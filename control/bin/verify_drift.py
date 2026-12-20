@@ -15,6 +15,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLAYBOOK = REPO_ROOT / "ansible" / "playbooks" / "fleet" / "verify-drift.yml"
+VERIFY_DRIFT_TIMEOUT_SEC = 120
 
 sys.path.insert(0, str(REPO_ROOT / "control" / "lib"))
 from ansible_context import (
@@ -23,7 +24,7 @@ from ansible_context import (
     resolve_ansible_context,
     resolved_env,
 )
-from secretspec_exec import secretspec_run
+from secretspec_exec import BoundaryUnavailable, secretspec_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,22 +44,39 @@ def main(argv: list[str] | None = None) -> int:
     try:
         context = resolve_ansible_context(REPO_ROOT)
         require_limit_hosts(context, hosts)
-        env = resolved_env(REPO_ROOT)
+        env = dict(resolved_env(REPO_ROOT))
     except AnsibleConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     env["ANSIBLE_STDOUT_CALLBACK"] = "default"
 
-    proc = subprocess.run(
-        secretspec_run(
+    try:
+        command = secretspec_run(
             "ansible-playbook",
             str(PLAYBOOK),
             "-l",
             hosts,
-        ),
-        env=env,
-        timeout=120,
-    )
+        )
+    except BoundaryUnavailable as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        proc = subprocess.run(
+            command,
+            env=env,
+            timeout=VERIFY_DRIFT_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"ERROR: {PLAYBOOK.name} did not finish within {VERIFY_DRIFT_TIMEOUT_SEC}s",
+            file=sys.stderr,
+        )
+        return 124
+    except OSError as exc:
+        print(f"ERROR: failed to run {command[0]}: {exc}", file=sys.stderr)
+        return 1
     return proc.returncode
 
 
