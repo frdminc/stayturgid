@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import tokenize
 from pathlib import Path
 
 import check_secretspec_drift as drift
@@ -135,3 +136,125 @@ def test_records_under_docs_are_not_scanned(tmp_path):
 def test_not_a_git_checkout_exits_2(tmp_path, capsys):
     assert drift.main(["--root", str(tmp_path / "nowhere")]) == 2
     assert "not a git checkout" in capsys.readouterr().err
+
+
+def test_tracked_files_uses_utf8_replace(monkeypatch, tmp_path):
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="README.md\0\0control/bin/a.py\0")
+
+    monkeypatch.setattr(drift.subprocess, "run", fake_run)
+    assert drift.tracked_files(tmp_path) == ["README.md", "control/bin/a.py"]
+    assert captured["encoding"] == "utf-8"
+    assert captured["errors"] == "replace"
+
+
+def test_finding_str_strips_ansi_and_control_chars():
+    long_body = "x" * 170
+    finding = drift.Finding(
+        path="dir/\x1b[31mevil\x1b[0m\nfile\x07.py",
+        line=7,
+        rule="sel\rector\x1b]0;title\x07",
+        text=f"  \x1b[31m{long_body}\x1b[0m\nforged\tline\x7f",
+    )
+    rendered = str(finding)
+    assert "\x1b" not in rendered
+    assert "\n" not in rendered
+    assert "\r" not in rendered
+    assert "\t" not in rendered
+    assert "\x07" not in rendered
+    assert "\x7f" not in rendered
+    assert rendered == f"dir/evil file .py:7: sel ector: {'x' * 160}"
+
+    short = drift.Finding(
+        path="a.py", line=1, rule="retired", text="\x1b]8;;https://evil.example\x1b\\ok\x1b]8;;\x1b\\\nnext\tend\x7f"
+    )
+    assert str(short) == "a.py:1: retired: ok next end"
+
+
+@pytest.mark.parametrize("bad_rel", ["../escape", "/etc/passwd", "sub/a\0b.py", ""])
+def test_scan_rejects_invalid_paths(tmp_path, bad_rel):
+    findings = drift.scan(tmp_path, [bad_rel])
+    assert [(f.path, f.rule) for f in findings] == [(bad_rel, "invalid-path")]
+
+
+def test_scan_rejects_symlinked_parent_and_skips_symlink_leaf(tmp_path):
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+    (outside / "leak.py").write_text('os.environ["SECRETSPEC_FILE"] = "x"\n')
+    (repo / "link_dir").symlink_to(outside, target_is_directory=True)
+    sub = repo / "control" / "bin"
+    sub.mkdir(parents=True)
+    (sub / "leaf.py").symlink_to(outside / "leak.py")
+
+    findings = drift.scan(repo, ["link_dir/leak.py", "control/bin/leaf.py"])
+    assert [(f.path, f.rule) for f in findings] == [("link_dir/leak.py", "invalid-path")]
+
+
+@pytest.mark.parametrize("rel", ["control/bin/a.py", "docs/guide.md"])
+def test_scan_fails_closed_when_read_text_raises_oserror(monkeypatch, tmp_path, rel):
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("clean\n")
+
+    def boom(self, *args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", boom)
+    findings = drift.scan(tmp_path, [rel])
+    assert [(f.path, f.rule) for f in findings] == [(rel, "unreadable")]
+    assert "PermissionError" in findings[0].text
+
+
+def test_scan_fails_closed_when_stat_raises_oserror(monkeypatch, tmp_path):
+    rel = "control/bin/a.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("clean\n")
+
+    def boom(self):
+        raise OSError("stat failed")
+
+    monkeypatch.setattr(Path, "is_symlink", boom)
+    findings = drift.scan(tmp_path, [rel])
+    assert [(f.path, f.rule) for f in findings] == [(rel, "unreadable")]
+    assert "OSError" in findings[0].text
+
+
+def test_code_lines_handles_tokenize_value_error(monkeypatch, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("X = 1\nY = 2\n")
+
+    def bad_tokens(_readline):
+        raise ValueError("tokenizer failure")
+
+    monkeypatch.setattr(drift.tokenize, "generate_tokens", bad_tokens)
+    assert drift.code_lines(path) == [(1, "X = 1"), (2, "Y = 2")]
+
+
+def test_code_lines_guards_out_of_range_token_lines(monkeypatch, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("# comment\nX = 1\n")
+
+    def weird_tokens(_readline):
+        yield tokenize.TokenInfo(tokenize.COMMENT, "# comment", (1, 0), (1, 9), "# comment\n")
+        yield tokenize.TokenInfo(tokenize.COMMENT, "# ghost", (0, 0), (0, 7), "")
+        yield tokenize.TokenInfo(tokenize.COMMENT, "# far", (99, 0), (100, 5), "")
+
+    monkeypatch.setattr(drift.tokenize, "generate_tokens", weird_tokens)
+    assert drift.code_lines(path) == [(1, " " * 9), (2, "X = 1")]
+
+
+def test_main_handles_nul_root_and_keyboard_interrupt(monkeypatch, capsys):
+    assert drift.main(["--root", "bad\0root"]) == 2
+    assert "not a git checkout" in capsys.readouterr().err
+
+    def interrupt(_root):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(drift, "tracked_files", interrupt)
+    assert drift.main(["--root", "ignored"]) == 130
