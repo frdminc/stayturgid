@@ -1505,3 +1505,37 @@ def test_sshd_tasker_still_fires_on_adb_fallback_when_tailscale_up(tmp_path, mon
     )
     assert len(calls) == 1
     assert len(events) == 1
+
+
+@pytest.mark.parametrize(
+    ("cmdlines", "expected"),
+    [
+        (["sshd -D -e"], "sshd=ok"),
+        (["/data/data/com.termux/files/usr/bin/sshd -D -e"], "sshd=ok"),
+        (["sshd-session: u0_a601@pts/0"], "sshd=down"),
+        (["sshd-auth: u0_a601 [net]"], "sshd=down"),
+        (["sshd: u0_a601@pts/0"], "sshd=down"),
+    ],
+)
+def test_health_gather_sshd_check_is_listener_only(tmp_path, cmdlines, expected):
+    import subprocess
+
+    line = next(ln for ln in fh.HEALTH_GATHER.splitlines() if 'echo "sshd=ok"' in ln)
+    assert "pgrep -f " in line
+    assert "pgrep sshd" not in fh.HEALTH_GATHER
+    proc_file = tmp_path / "cmdlines.txt"
+    proc_file.write_text("\n".join(cmdlines) + "\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pgrep = bin_dir / "pgrep"
+    pgrep.write_text(f'#!/bin/sh\n[ "$1" = "-f" ] || exit 2\ngrep -Eq -- "$2" "{proc_file}"\n', encoding="utf-8")
+    pgrep.chmod(0o755)
+    res = subprocess.run(
+        ["bash", "-c", line],
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0
+    assert res.stdout.strip() == expected

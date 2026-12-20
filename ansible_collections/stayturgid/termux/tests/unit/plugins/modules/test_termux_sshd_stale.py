@@ -41,7 +41,7 @@ def run(mocker, tmp_path, args, verdicts, restart_rc=0, check_mode=False):
         if 'sv" restart sshd' in script:
             seen["restarts"] += 1
             return restart_rc, "", "sv: fail: boom" if restart_rc else ""
-        if "STAYTURGID_PROC" in script:
+        if "exe-unreadable" in script:
             seen["checks"] += 1
             return 0, (queue.pop(0) if len(queue) > 1 else queue[0]), ""
         return 0, "", ""

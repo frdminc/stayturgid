@@ -111,6 +111,7 @@
     regexp: '^HostCertificate '
     line: "HostCertificate {{ termux_prefix }}/etc/ssh/ssh_host_ed25519_key-cert.pub"
     mode: "0644"
+    validate: "{{ (termux_prefix ~ '/bin/sshd') | quote }} -t -f %s"
   when: _termux_home_stat.stat.exists
   notify: reload sshd
 

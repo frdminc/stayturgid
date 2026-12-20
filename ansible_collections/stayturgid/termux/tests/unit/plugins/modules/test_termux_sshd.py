@@ -122,3 +122,59 @@ def test_ensure_running_disabled(mocker, tmp_path, monkeypatch):
     )
     assert out["down_removed"] is False
     assert down_file.exists()
+
+
+def test_restart_on_change_quotes_prefix_and_matches_reexecd_listener(mocker, tmp_path):
+    import re
+    import shlex
+    import subprocess
+
+    prefix = tmp_path / "termux's dir+1"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "etc" / "ssh").mkdir(parents=True)
+    (prefix / "etc" / "ssh" / "sshd_config").write_text("Port 8022\n")
+    for name in ("sshd", "bash"):
+        p = prefix / "bin" / name
+        p.write_text("#!/bin/sh\nexit 0\n")
+        p.chmod(0o755)
+
+    args = {"config": {"PerSourcePenalties": "no"}, "restart_on_change": True, "termux_prefix": str(prefix)}
+    mocker.patch("ansible.module_utils.basic._ANSIBLE_ARGS", json.dumps({"ANSIBLE_MODULE_ARGS": args}).encode())
+    mocker.patch("ansible.module_utils.basic._ANSIBLE_PROFILE", "legacy", create=True)
+
+    commands = []
+
+    def fake_run_command(self, cmd, *a, **kw):
+        commands.append(cmd)
+        return (0, "", "")
+
+    captured = {}
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.run_command", fake_run_command)
+    mocker.patch(
+        "ansible.module_utils.basic.AnsibleModule.exit_json",
+        lambda self, **kw: (captured.update(kw), (_ for _ in ()).throw(SystemExit(0))),
+    )
+    mocker.patch(
+        "ansible.module_utils.basic.AnsibleModule.fail_json",
+        lambda self, **kw: (_ for _ in ()).throw(SystemExit(1)),
+    )
+
+    with pytest.raises(SystemExit):
+        mod.main()
+
+    assert captured["config_changed"] is True
+    nohup_cmd = next(c[-1] for c in commands if isinstance(c, list) and "nohup" in c[-1])
+    chk = subprocess.run(["bash", "-n"], input=nohup_cmd, text=True, capture_output=True, check=False)
+    assert chk.returncode == 0, chk.stderr
+    parts = shlex.split(nohup_cmd)
+    inner = parts[parts.index("-c") + 1]
+    inner_chk = subprocess.run(["bash", "-n"], input=inner, text=True, capture_output=True, check=False)
+    assert inner_chk.returncode == 0, inner_chk.stderr
+    assert "pkill -x sshd" not in inner
+    assert "pkill -f" in inner
+    inner_tokens = shlex.split(inner)
+    pat = inner_tokens[inner_tokens.index("-f") + 1].rstrip(";")
+    assert re.search(pat, f"{prefix}/bin/sshd -D -e")
+    assert re.search(pat, "sshd -D -e")
+    assert not re.search(pat, "sshd-session: u0_a601@pts/0")
+    assert not re.search(pat, nohup_cmd)
