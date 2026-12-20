@@ -54,9 +54,13 @@ _ESCAPED_DRIVER_FRAGMENT = DRIVER_ARCHIVE_FRAGMENT.replace(".", r"\.")
 # 2026-11-21) maps the dex from memory and names it "[anon:dalvik-classes.dex extracted
 # in memory from @aab.zip]", with no path at all.  Match either form strictly in the
 # maps pathname column so backups, unrelated paths, or comment lines never match.
-_MAPS_LINE_PREFIX = r"^[0-9a-f]+-[0-9a-f]+ [rwxps-]{4} [0-9a-f]+ [0-9a-f]+:[0-9a-f]+ [0-9]+[[:blank:]]+"
+# Use literal space + ASCII tab (0x09) rather than [[:blank:]] for maximum portability
+# across Android toybox/busybox grep -E builds (non-raw so \t is 0x09, not literal 't').
+_BLANK = "[ \t]"
+_NON_BLANK = "[^ \t]"
+_MAPS_LINE_PREFIX = rf"^[0-9a-f]+-[0-9a-f]+ [rwxps-]{{4}} [0-9a-f]+ [0-9a-f]+:[0-9a-f]+ [0-9]+{_BLANK}+"
 DRIVER_MAPPING_PATTERNS = (
-    rf"{_MAPS_LINE_PREFIX}(/[^[:blank:]]*)?{_ESCAPED_DRIVER_FRAGMENT}( \(deleted\))?$",
+    rf"{_MAPS_LINE_PREFIX}(/{_NON_BLANK}*)?{_ESCAPED_DRIVER_FRAGMENT}( \(deleted\))?$",
     rf"{_MAPS_LINE_PREFIX}\[anon:dalvik-[^]]* extracted in memory from @aab\.zip\]( \(deleted\))?$",
 )
 

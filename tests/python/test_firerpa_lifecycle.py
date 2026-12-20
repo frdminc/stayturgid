@@ -85,7 +85,13 @@ def test_driver_pids_matches_android16_in_memory_dex_mapping(tmp_path):
             "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes.dex extracted in memory from @aab.zip]\n"
         ),
         "16": "7f00000000-7f00001000 r--p 00000000 00:00 0   /tmp/extracted in memory from @aab.zip]\n",
+        "17": "77b208d000-77b2183000 r--p 00000000 00:00 0\t[anon:dalvik-classes.dex extracted in memory from @aab.zip]\n",
+        "18": "7f00000000-7f00001000 r--p 00000000 00:00 0t/data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip\n",
+        "19": "7f00000000-7f00001000 r--p 00000000 00:00 0\\t/data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip\n",
     }
+    for pattern in lifecycle_module.DRIVER_MAPPING_PATTERNS:
+        assert "[:blank:]" not in pattern
+        assert r"\t" not in pattern
     for pid, text in maps.items():
         (tmp_path / f"{pid}.maps").write_text(text)
     pid_list = " ".join(maps)
@@ -93,7 +99,7 @@ def test_driver_pids_matches_android16_in_memory_dex_mapping(tmp_path):
         '"/proc/$pid/maps"', f'"{tmp_path}/$pid.maps"'
     )
     out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout.split()
-    assert out == ["1", "2", "4", "5", "15"], (out, shlex.quote(command))
+    assert out == ["1", "2", "4", "5", "15", "17"], (out, shlex.quote(command))
 
 
 def test_remote_sha256_ignores_rish_banner(tmp_path):
