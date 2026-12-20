@@ -3,9 +3,70 @@
 
 from __future__ import annotations
 
-import re
+import os
+import stat
+import tempfile
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Iterable
+
+_MAX_FILE_BYTES = 1 * 1024 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _validate_marker(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} marker must be str")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(f"{name} marker must not contain control characters")
+    stripped = value.rstrip()
+    if not stripped.strip():
+        raise ValueError(f"{name} marker must not be empty or whitespace")
+    return stripped
+
+
+def _validate_path(path: object) -> Path:
+    if not isinstance(path, (str, os.PathLike)):
+        raise TypeError("path must be str or PathLike")
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raise TypeError("path must resolve to str")
+    if not raw.strip():
+        raise ValueError("path must not be empty or whitespace")
+    if "\x00" in raw:
+        raise ValueError("path must not contain NUL bytes")
+    return Path(raw)
+
+
+def _validate_text(value: object, *, allow_none: bool) -> str:
+    if allow_none and value is None:
+        return ""
+    if not isinstance(value, str):
+        msg = "text must be str or None" if allow_none else "text must be str"
+        raise TypeError(msg)
+    return value
+
+
+def _validate_body(body: object) -> str:
+    if isinstance(body, str):
+        if "\x00" in body:
+            raise ValueError("body must not contain NUL bytes")
+        return body.strip("\n")
+    if isinstance(body, (bytes, bytearray, memoryview, Mapping)) or not isinstance(body, Iterable):
+        raise TypeError("body must be str or Iterable[str]")
+    lines: list[str] = []
+    for line in body:
+        if not isinstance(line, str):
+            raise TypeError("body must be str or Iterable[str]")
+        if "\x00" in line:
+            raise ValueError("body must not contain NUL bytes")
+        lines.append(line.rstrip("\n"))
+    return "\n".join(lines).strip("\n")
+
+
+def _validate_mode(mode: object) -> int:
+    if isinstance(mode, bool) or not isinstance(mode, int) or not (0 <= mode <= 0o777):
+        raise ValueError("mode must be an integer between 0o000 and 0o777")
+    return mode
 
 
 def replace_marked_block(
@@ -16,29 +77,33 @@ def replace_marked_block(
     body: str | Iterable[str],
 ) -> tuple[str, bool]:
     """Replace or append a marked block. Returns (new_text, changed)."""
-    if isinstance(body, str):
-        body_text = body.strip("\n")
+    begin_line = _validate_marker(begin, "begin")
+    end_line = _validate_marker(end, "end")
+    if begin_line == end_line:
+        raise ValueError("begin and end markers must differ")
+
+    existing = _validate_text(text, allow_none=True)
+    body_text = _validate_body(body)
+    if any(line.rstrip() in (begin_line, end_line) for line in body_text.splitlines()):
+        raise ValueError("body must not contain begin or end markers")
+
+    block = begin_line + "\n" + (body_text + "\n" if body_text else "") + end_line + "\n"
+
+    # Linear LF-only line scan: matches the first exact begin line and first following end line.
+    lines = existing.split("\n")
+    try:
+        start = lines.index(begin_line)
+        end_idx = lines.index(end_line, start + 1)
+    except ValueError:
+        pass
     else:
-        body_text = "\n".join(line.rstrip("\n") for line in body).strip("\n")
-
-    block = begin.rstrip() + "\n"
-    if body_text:
-        block += body_text + "\n"
-    block += end.rstrip() + "\n"
-
-    # Match existing block (non-greedy, multiline).
-    pattern = re.compile(
-        re.escape(begin.rstrip()) + r"\n.*?" + re.escape(end.rstrip()) + r"\n?",
-        re.DOTALL,
-    )
-    if pattern.search(text or ""):
-        new_text = pattern.sub(block, text or "", count=1)
-        # Normalize trailing newline
+        lines[start : end_idx + 1] = [block.removesuffix("\n")]
+        new_text = "\n".join(lines)
         if not new_text.endswith("\n") and new_text:
             new_text += "\n"
-        return new_text, new_text != (text or "")
+        return new_text, new_text != existing
 
-    base = text or ""
+    base = existing
     if not base.endswith("\n"):
         base += "\n"
     if base != "\n" and not base.endswith("\n\n"):
@@ -46,22 +111,72 @@ def replace_marked_block(
     new_text = base + block
     if not new_text.endswith("\n"):
         new_text += "\n"
-    return new_text, new_text != (text or "")
+    return new_text, new_text != existing
 
 
 def read_text(path: Path) -> str:
+    """Read a UTF-8 regular file up to _MAX_FILE_BYTES, returning '' only if absent."""
+    target = _validate_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
+        fd = os.open(target, flags)
+    except FileNotFoundError:
         return ""
+
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("path must be a regular file")
+        if st.st_size > _MAX_FILE_BYTES:
+            raise ValueError(f"file exceeds {_MAX_FILE_BYTES} bytes")
+        while True:
+            remaining = _MAX_FILE_BYTES - total + 1
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_FILE_BYTES:
+                raise ValueError(f"file exceeds {_MAX_FILE_BYTES} bytes")
+            chunks.append(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks).decode("utf-8")
 
 
 def write_text_atomic(path: Path, text: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.chmod(mode)
-    tmp.replace(path)
+    """Atomically write UTF-8 text to path with mode applied before writing."""
+    target = _validate_path(path)
+    validated_text = _validate_text(text, allow_none=False)
+    validated_mode = _validate_mode(mode)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    fd_owned = True
+    try:
+        os.fchmod(fd, validated_mode)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
+            fh.write(validated_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_marked_file(
