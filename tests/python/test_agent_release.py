@@ -820,21 +820,119 @@ def test_sanitizer_covers_urls_auth_pem_ansi_and_active_secrets():
     assert agent_release._sanitize_text("\x1b[1;31\nabc") == " abc"
 
 
+def test_sanitizer_slash_authority_pct_unquote_and_idempotency():
+    ex1 = _mk_val("EX", "ID1")
+    ex2 = _mk_val("EX", "ID2")
+    fk = _mk_val("id", "_tok", "en")
+    ak = _mk_val("access", "_tok", "en")
+    sch_b = _mk_val("Bea", "rer")
+    sch_d = _mk_val("Dig", "est")
+    hdr_auth = _mk_val("Author", "ization")
+
+    authority_probes = [
+        (_mk_val("https://", "s/w", "@example.test/p"), "s/w"),
+        (_mk_val("https://", "u@s/w", "@example.test/p"), "s/w"),
+        (_mk_val("https://", "u:s/w", "@example.test/p"), "s/w"),
+        (_mk_val("https://", "s.com/w", "@example.test/p"), "s.com/w"),
+        (_mk_val("https://", "u@s.com/w", "@example.test/p"), "s.com/w"),
+        (_mk_val("https://", "alice/", "SEC1", "@example.test/p"), "SEC1"),
+        (_mk_val("https://", "usr:/", "@example.test/p"), "usr"),
+        (_mk_val("https://", "usr://", "@example.test/p"), "usr"),
+        (_mk_val("https://", "usr:pw/", "@example.test/p"), "pw"),
+        (_mk_val("https://", "alice%2f", "SEC1", "%40example.test/p"), "SEC1"),
+        (_mk_val("https%3a%2f%2f", "usr%3a%2f%2f", "%40example.test/p"), "usr"),
+        (_mk_val("https://example.test/a://", "usr:/", "@example.org/p"), "usr"),
+    ]
+    for sample, secret in authority_probes:
+        cleaned = agent_release._sanitize_text(sample)
+        assert secret not in cleaned, (sample, cleaned)
+        assert agent_release._sanitize_text(cleaned) == cleaned
+
+    assert agent_release._sanitize_text("https://example.test/@alice/post") == "https://example.test/@alice/post"
+    assert (
+        agent_release._sanitize_text("https://example.test:8443/@alice/post") == "https://example.test:8443/@alice/post"
+    )
+    assert (
+        agent_release._sanitize_text(_mk_val("https://u:", ex1, "@example.test:8443/@alice/post"))
+        == "https://[REDACTED]@example.test:8443/@alice/post"
+    )
+
+    pct_probes = [
+        _mk_val("%2523", fk, "%253D", ex1),
+        _mk_val("err%2523", fk, "%253D", ex1),
+        _mk_val("err %2523", fk, "%253D", ex1),
+        _mk_val("%252523", fk, "%25253D", ex1),
+        _mk_val("%25252523", fk, "%2525253D", ex1),
+        _mk_val("err%253Fnext%253Dhttps%253A%252F%252Fu%253A", ex1, "%2540example.test"),
+        _mk_val("https://example.test/p?next=https%253A%252F%252Fu%253A", ex1, "%2540example.test"),
+        _mk_val("https://example.test/p?access%255Ftoken=", ex1),
+        _mk_val("err%253Faccess%255Ftoken%253D", ex1),
+        _mk_val("err%25253Faccess%25255Ftoken%25253D", ex1),
+        _mk_val("https://example.test/p#", fk, "=", ex1, "&", ak, "=", ex2),
+        _mk_val("https://example.test/p%2523", fk, "%253D", ex1),
+        _mk_val("err%2523opaque_", ex1),
+    ]
+    for sample in pct_probes:
+        cleaned = agent_release._sanitize_text(sample)
+        assert ex1 not in cleaned and ex2 not in cleaned, (sample, cleaned)
+        assert agent_release._sanitize_text(cleaned) == cleaned
+
+    assert agent_release._sanitize_text("50%25 ok") == "50%25 ok"
+    assert agent_release._sanitize_text("https://example.test/p#section-2") == "https://example.test/p#[REDACTED]"
+    assert (
+        agent_release._sanitize_text("https://example.test/p%2520q#section-2")
+        == "https://example.test/p%2520q#[REDACTED]"
+    )
+
+    idempotent_exact = [
+        ("https://example.test/p#section-2", "https://example.test/p#[REDACTED]"),
+        ("[https://example.test/p#section-2]", "[https://example.test/p#[REDACTED]]"),
+        ("[https://example.test/p?k=v]", "[https://example.test/p?k=[REDACTED]]"),
+        (_mk_val("[", sch_b, " ", ex1, "]"), _mk_val("[", sch_b, " [REDACTED]]")),
+        (_mk_val(hdr_auth, ": ", ex1), _mk_val(hdr_auth, ": [REDACTED]")),
+        (_mk_val(hdr_auth, ": ", sch_b, " ", ex1, "; next=1"), _mk_val(hdr_auth, ": [REDACTED]; next=1")),
+        (
+            _mk_val(hdr_auth, ": ", sch_d, ' username="u", response="', ex1, '"'),
+            _mk_val(hdr_auth, ": [REDACTED]"),
+        ),
+        ("https://example.test/p?k=[REDACTED]extra", "https://example.test/p?k=[REDACTED]"),
+        ("https://example.test/p#[REDACTED]extra", "https://example.test/p#[REDACTED]"),
+        (_mk_val(sch_b, " [REDACTED]", ex1), _mk_val(sch_b, " [REDACTED]")),
+        ("https://example.test/p?k=[REDACTED-PEM]", "https://example.test/p?k=[REDACTED-PEM]"),
+        ("https://example.test/p#[REDACTED-PEM]", "https://example.test/p#[REDACTED-PEM]"),
+    ]
+    for sample, expected in idempotent_exact:
+        once = agent_release._sanitize_text(sample)
+        assert once == expected, (sample, once, expected)
+        assert agent_release._sanitize_text(once) == once
+
+
 def test_sanitizer_and_json_50k_adversarial_benchmarks():
     vectors = [
         "\x1b[1;31" * 10000,
         "\x1b[" + "1;" * 25000,
+        "\x1b]0;" + "a" * 50000,
         "a://" * 12500,
+        "a://x/" * 8333,
+        "a://x/@" * 7142,
+        "a://x@y/" * 6250,
+        "a://x:y/" * 6250,
+        "a://" + "b/" * 25000,
+        "a://" + "b/" * 24999 + "@h",
         "?k=v&" * 10000,
         ";m=v" * 12500,
         "#" + "x" * 50000,
+        " #" * 25000,
         _mk_val("Author", "ization: ", "A" * 50000),
         _mk_val("-" * 5, "BEGIN ", "K" * 50000),
+        "%25" * 16666,
+        "%2523" * 10000,
     ]
     for vec in vectors:
         t0 = time.perf_counter()
-        agent_release._sanitize_text(vec)
+        out = agent_release._sanitize_text(vec)
         assert time.perf_counter() - t0 < 0.1
+        assert agent_release._sanitize_text(out) == out
 
     t0 = time.perf_counter()
     with pytest.raises(ValueError, match="depth"):

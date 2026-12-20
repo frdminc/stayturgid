@@ -320,7 +320,14 @@ def _consume_auth_params(text: str, pos: int) -> int:
             if k < n and text[k] in ('"', "'"):
                 k = _consume_quoted_value(text, k, text[k])
             else:
-                while k < n and text[k] not in (" ", "\t", ",", ";", "}", "]", "\r", "\n", ">", '"', "'"):
+                while k < n:
+                    if text[k] == "[":
+                        skipped = _skip_redacted_token(text, k)
+                        if skipped > k:
+                            k = skipped
+                            continue
+                    if text[k] in (" ", "\t", ",", ";", "}", "]", "\r", "\n", ">", '"', "'"):
+                        break
                     k += 1
         elif k < n and text[k] == ":":
             return key_start
@@ -330,6 +337,26 @@ def _consume_auth_params(text: str, pos: int) -> int:
             k += 1
             continue
         break
+    return k
+
+
+_AUTH_STOP_CHARS = frozenset(" \t,;}]\r\n>\"'<)")
+
+
+def _consume_auth_token(text: str, pos: int) -> int:
+    n = len(text)
+    k = pos
+    stop_chars = _AUTH_STOP_CHARS
+    while k < n:
+        ch = text[k]
+        if ch == "[":
+            skipped = _skip_redacted_token(text, k)
+            if skipped > k:
+                k = skipped
+                continue
+        if ch in stop_chars:
+            break
+        k += 1
     return k
 
 
@@ -344,9 +371,7 @@ def _consume_auth_header_value(text: str, pos: int) -> tuple[int, str]:
         if end > pos + 1 and text[end - 1] == quote:
             return end, f"{quote}{_REDACTED}{quote}"
         return end, f"{quote}{_REDACTED}"
-    k = pos
-    while k < n and text[k] not in (" ", "\t", ",", ";", "}", "]", "\r", "\n", ">", '"', "'", "<", ")"):
-        k += 1
+    k = _consume_auth_token(text, pos)
     first = text[pos:k]
     if k < n and text[k] == "," and "=" in first:
         after_comma = k + 1
@@ -370,9 +395,7 @@ def _consume_auth_header_value(text: str, pos: int) -> tuple[int, str]:
     if text[tok2_start] in ('"', "'"):
         end = _consume_quoted_value(text, tok2_start, text[tok2_start])
         return end, _REDACTED
-    tok2_end = tok2_start
-    while tok2_end < n and text[tok2_end] not in (" ", "\t", ",", ";", "}", "]", "\r", "\n", ">", '"', "'", "<", ")"):
-        tok2_end += 1
+    tok2_end = _consume_auth_token(text, tok2_start)
     tok2 = text[tok2_start:tok2_end]
     if tok2.endswith(":") and "=" not in tok2:
         return k, _REDACTED
@@ -403,21 +426,56 @@ def _redact_auth_headers(text: str) -> str:
     return "".join(out)
 
 
+def _skip_redacted_token(text: str, pos: int) -> int:
+    if text[pos] == "[":
+        if text.startswith(_REDACTED, pos):
+            return pos + len(_REDACTED)
+        if text.startswith(_REDACTED_PEM, pos):
+            return pos + len(_REDACTED_PEM)
+    return pos
+
+
 def _redact_standalone_auth(text: str) -> str:
-    if _STANDALONE_BEARER_RE.search(text) is not None:
-        text = _STANDALONE_BEARER_RE.sub(lambda m: m.group(0)[: m.start(1) - m.start(0)] + _REDACTED, text)
-    match = _STANDALONE_DIGEST_RE.search(text)
+    match = _STANDALONE_BEARER_RE.search(text)
     if match is not None:
         out: list[str] = []
         pos = 0
+        n = len(text)
         while match is not None:
-            out.append(text[pos : match.end()])
-            end = _consume_auth_params(text, match.end())
-            out.append(_REDACTED)
-            pos = end if end > match.end() else match.end()
-            match = _STANDALONE_DIGEST_RE.search(text, pos)
+            tok_start = match.start(1)
+            out.append(text[pos:tok_start])
+            skipped = _skip_redacted_token(text, tok_start)
+            if skipped > tok_start:
+                end = skipped
+                while end < n:
+                    nxt_skip = _skip_redacted_token(text, end)
+                    if nxt_skip > end:
+                        end = nxt_skip
+                        continue
+                    if text[end] in _URL_STOP_CHARS or text[end] in (",", ";"):
+                        break
+                    end += 1
+                tok = text[tok_start:end]
+                out.append(tok if tok in (_REDACTED, _REDACTED_PEM) else _REDACTED)
+                pos = end
+            else:
+                out.append(_REDACTED)
+                pos = match.end()
+            match = _STANDALONE_BEARER_RE.search(text, pos)
         out.append(text[pos:])
         text = "".join(out)
+    match = _STANDALONE_DIGEST_RE.search(text)
+    if match is not None:
+        digest_out: list[str] = []
+        pos = 0
+        while match is not None:
+            digest_out.append(text[pos : match.end()])
+            end = _consume_auth_params(text, match.end())
+            digest_out.append(_REDACTED)
+            pos = end if end > match.end() else match.end()
+            match = _STANDALONE_DIGEST_RE.search(text, pos)
+        digest_out.append(text[pos:])
+        text = "".join(digest_out)
     return text
 
 
@@ -453,11 +511,12 @@ def _is_url_boundary(text: str, pos: int) -> bool:
 
 
 def _redact_url_userinfo(text: str) -> str:
-    """Redact URL userinfo (including percent-encoded delimiters and @) in O(N)."""
+    """Redact URL userinfo (including slash-bearing credentials, :/@, and percent-encoded @) in O(N)."""
     match = _URL_SCHEME_RE.search(text)
     if match is None:
         return text
     n = len(text)
+    stop_chars = _URL_STOP_CHARS
     out: list[str] = []
     pos = 0
     while match is not None:
@@ -466,21 +525,83 @@ def _redact_url_userinfo(text: str) -> str:
         k = auth_start
         last_at_start = -1
         last_at_len = 0
-        while k < n and not _is_url_boundary(text, k):
+        prev_was_slash = False
+        in_colon_val = False
+        colon_val_empty = False
+        colon_val_nonport = False
+        colon_slash_run = False
+        nonport_colon_pw = False
+        while k < n:
             ch = text[k]
-            if ch in ("/", "?", "#"):
+            if ch == "[":
+                skipped = _skip_redacted_token(text, k)
+                if skipped > k:
+                    prev_was_slash = False
+                    colon_slash_run = False
+                    if in_colon_val:
+                        colon_val_empty = False
+                        colon_val_nonport = True
+                    k = skipped
+                    continue
+            if ch in stop_chars or (ch == "," and (k + 1 >= n or text[k + 1] in (" ", "\t"))):
                 break
-            if is_pct and ch == "%" and k + 2 < n:
+            if ch in ("?", "#"):
+                break
+            step = 1
+            sym = ch
+            if ch == "%" and k + 2 < n:
                 tri = text[k + 1 : k + 3].lower()
-                if tri in ("2f", "3f", "23"):
+                if is_pct and tri in ("3f", "23"):
                     break
-            if ch == "@":
-                last_at_start = k
-                last_at_len = 1
-            elif ch == "%" and k + 2 < n and text[k + 1 : k + 3].lower() == "40":
-                last_at_start = k
-                last_at_len = 3
-            k += 1
+                if tri == "2f":
+                    sym = "/"
+                    step = 3
+                elif tri == "3a":
+                    sym = ":"
+                    step = 3
+                elif tri == "40":
+                    sym = "@"
+                    step = 3
+            if sym == "@":
+                if not prev_was_slash or colon_slash_run or nonport_colon_pw:
+                    last_at_start = k
+                    last_at_len = step
+                    prev_was_slash = False
+                    in_colon_val = False
+                    colon_val_empty = False
+                    colon_val_nonport = False
+                    colon_slash_run = False
+                    nonport_colon_pw = False
+                else:
+                    prev_was_slash = False
+                    colon_slash_run = False
+            elif sym == "/":
+                if prev_was_slash:
+                    # Keep colon_slash_run across consecutive slashes (e.g. usr://@).
+                    pass
+                elif in_colon_val and (colon_val_empty or colon_val_nonport):
+                    colon_slash_run = True
+                    nonport_colon_pw = True
+                else:
+                    colon_slash_run = False
+                in_colon_val = False
+                colon_val_empty = False
+                colon_val_nonport = False
+                prev_was_slash = True
+            elif sym == ":":
+                prev_was_slash = False
+                colon_slash_run = False
+                in_colon_val = True
+                colon_val_empty = True
+                colon_val_nonport = False
+            else:
+                prev_was_slash = False
+                colon_slash_run = False
+                if in_colon_val:
+                    colon_val_empty = False
+                    if step != 1 or not ("0" <= ch <= "9"):
+                        colon_val_nonport = True
+            k += step
         if last_at_start >= auth_start:
             out.append(text[pos:auth_start])
             out.append(_REDACTED)
@@ -488,8 +609,8 @@ def _redact_url_userinfo(text: str) -> str:
             out.append(text[last_at_start:at_end])
             pos = at_end
         else:
-            out.append(text[pos:auth_start])
-            pos = auth_start
+            out.append(text[pos:k])
+            pos = k
         match = _URL_SCHEME_RE.search(text, pos)
     out.append(text[pos:])
     return "".join(out)
@@ -507,17 +628,26 @@ def _redact_fragment_body(fragment: str) -> str:
         seg_end = sep_match.start() if sep_match is not None else n
         seg = fragment[pos:seg_end]
         if seg:
-            key_end = 0
-            while key_end < len(seg) and seg[key_end] in _KEY_CHARS:
-                if seg[key_end] == "%" and key_end + 2 < len(seg) and seg[key_end + 1 : key_end + 3].lower() == "3d":
-                    break
-                key_end += 1
-            eq_len = _match_eq(seg, key_end)
-            if key_end > 0 and eq_len > 0:
-                out.append(seg[: key_end + eq_len])
-                out.append(_REDACTED)
+            if seg == _REDACTED or seg == _REDACTED_PEM:
+                out.append(seg)
             else:
-                out.append(_REDACTED)
+                key_end = 0
+                while key_end < len(seg) and seg[key_end] in _KEY_CHARS:
+                    if (
+                        seg[key_end] == "%"
+                        and key_end + 2 < len(seg)
+                        and seg[key_end + 1 : key_end + 3].lower() == "3d"
+                    ):
+                        break
+                    key_end += 1
+                eq_len = _match_eq(seg, key_end)
+                if key_end > 0 and eq_len > 0:
+                    val_start = key_end + eq_len
+                    val = seg[val_start:]
+                    out.append(seg[:val_start])
+                    out.append(val if val == _REDACTED_PEM else _REDACTED)
+                else:
+                    out.append(_REDACTED)
         if sep_match is None:
             break
         out.append(fragment[sep_match.start() : sep_match.end()])
@@ -532,16 +662,37 @@ def _redact_url_userinfo_and_fragments(text: str) -> str:
     if match is None:
         return text
     n = len(text)
+    stop_chars = _URL_STOP_CHARS
     out: list[str] = []
     pos = 0
     while match is not None:
         frag_k = match.end()
-        while frag_k < n and not _is_url_boundary(text, frag_k):
-            delim_len = _match_url_delim(text, frag_k)
-            if delim_len and text[frag_k : frag_k + delim_len].lower() in ("#", "%23"):
+        while frag_k < n:
+            ch = text[frag_k]
+            if ch == "[":
+                skipped = _skip_redacted_token(text, frag_k)
+                if skipped > frag_k:
+                    frag_k = skipped
+                    continue
+            if ch in stop_chars or (ch == "," and (frag_k + 1 >= n or text[frag_k + 1] in (" ", "\t"))):
+                break
+            delim_len = 0
+            if ch == "#":
+                delim_len = 1
+            elif ch == "%" and frag_k + 2 < n and text[frag_k + 1 : frag_k + 3] == "23":
+                delim_len = 3
+            if delim_len:
                 frag_start = frag_k + delim_len
                 frag_end = frag_start
-                while frag_end < n and not _is_url_boundary(text, frag_end):
+                while frag_end < n:
+                    fch = text[frag_end]
+                    if fch == "[":
+                        f_skipped = _skip_redacted_token(text, frag_end)
+                        if f_skipped > frag_end:
+                            frag_end = f_skipped
+                            continue
+                    if fch in stop_chars or (fch == "," and (frag_end + 1 >= n or text[frag_end + 1] in (" ", "\t"))):
+                        break
                     frag_end += 1
                 out.append(text[pos:frag_start])
                 out.append(_redact_fragment_body(text[frag_start:frag_end]))
@@ -576,7 +727,13 @@ def _redact_url_params(text: str) -> str:
         eq_len = _match_eq(text, k)
         if delim in ("#", "%23"):
             frag_end = d_end
-            while frag_end < n and not _is_url_boundary(text, frag_end):
+            while frag_end < n:
+                skipped = _skip_redacted_token(text, frag_end)
+                if skipped > frag_end:
+                    frag_end = skipped
+                    continue
+                if _is_url_boundary(text, frag_end):
+                    break
                 frag_end += 1
             frag_val = text[d_end:frag_end]
             has_eq_in_frag = ("=" in frag_val) or ("%3d" in frag_val.lower())
@@ -590,7 +747,7 @@ def _redact_url_params(text: str) -> str:
                 is_anchor = frag_val.isascii() and (
                     frag_val.isdigit() or (frag_val.startswith("L") and frag_val[1:].isdigit())
                 )
-                if frag_val and frag_val != _REDACTED and not is_anchor:
+                if frag_val and frag_val not in (_REDACTED, _REDACTED_PEM) and not is_anchor:
                     out.append(text[pos:d_end])
                     out.append(_REDACTED)
                     pos = frag_end
@@ -599,12 +756,17 @@ def _redact_url_params(text: str) -> str:
         if k > key_start and eq_len > 0:
             val_start = k + eq_len
             val_end = val_start
-            while val_end < n and not _is_url_boundary(text, val_end):
-                if _match_url_delim(text, val_end):
+            while val_end < n:
+                skipped = _skip_redacted_token(text, val_end)
+                if skipped > val_end:
+                    val_end = skipped
+                    continue
+                if _is_url_boundary(text, val_end) or _match_url_delim(text, val_end):
                     break
                 val_end += 1
+            val = text[val_start:val_end]
             out.append(text[pos:val_start])
-            out.append(_REDACTED)
+            out.append(val if val in (_REDACTED, _REDACTED_PEM) else _REDACTED)
             pos = val_end
             match = _URL_DELIM_RE.search(text, pos)
             continue
@@ -656,6 +818,29 @@ def _redact_active_secrets(text: str, active_secrets: tuple[str, ...]) -> str:
     return text
 
 
+_MAX_PCT_UNQUOTE_ROUNDS = 4
+
+
+def _redact_passes(text: str) -> str:
+    cleaned = _strip_ansi_and_controls(text)
+    cleaned = _redact_pem(cleaned)
+    cleaned = _redact_auth_headers(cleaned)
+    cleaned = _redact_standalone_auth(cleaned)
+    cleaned = _redact_url_userinfo_and_fragments(cleaned)
+    cleaned = _redact_url_params(cleaned)
+    return cleaned
+
+
+def _unquote_bounded(text: str, *, max_rounds: int = _MAX_PCT_UNQUOTE_ROUNDS) -> str:
+    cur = text
+    for _ in range(max_rounds):
+        nxt = urllib.parse.unquote(cur, errors="replace")
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _sanitize_text(
     text: str,
     *,
@@ -668,14 +853,18 @@ def _sanitize_text(
         esc_secrets = tuple(s for s in secrets if "\x1b" in s)
         if esc_secrets:
             cleaned = _redact_active_secrets(cleaned, esc_secrets)
-    cleaned = _strip_ansi_and_controls(cleaned)
-    cleaned = _redact_pem(cleaned)
-    cleaned = _redact_auth_headers(cleaned)
-    cleaned = _redact_standalone_auth(cleaned)
-    cleaned = _redact_url_userinfo_and_fragments(cleaned)
-    cleaned = _redact_url_params(cleaned)
+    cleaned = _redact_passes(cleaned)
     if secrets:
         cleaned = _redact_active_secrets(cleaned, secrets)
+    if "%25" in cleaned:
+        decoded = _unquote_bounded(cleaned)
+        if decoded != cleaned:
+            decoded_noctrl = _strip_ansi_and_controls(decoded)
+            decoded_redacted = _redact_passes(decoded_noctrl)
+            if secrets:
+                decoded_redacted = _redact_active_secrets(decoded_redacted, secrets)
+            if decoded_redacted != decoded_noctrl:
+                cleaned = decoded_redacted
     if max_len > 0 and len(cleaned) > max_len:
         return cleaned[:max_len]
     return cleaned
