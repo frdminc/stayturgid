@@ -36,8 +36,11 @@ SECRET_MARKER = "secretsecretsecret"
 
 
 @pytest.fixture(autouse=True)
-def brokered(monkeypatch):
+def brokered(monkeypatch, tmp_path):
     monkeypatch.setattr(se, "boundary_available", lambda: True)
+    conf = tmp_path / "devices.conf"
+    conf.write_text("t2e USB-T2E 100.64.0.1 192.0.2.1\ns24 USB-S24 100.64.0.2 192.0.2.2\n")
+    monkeypatch.setenv("STAYTURGID_DEVICES_CONF", str(conf))
 
 
 # --- the seam: one secret per host, get/set/add only
@@ -181,19 +184,24 @@ def test_vault_error_does_not_echo_the_value(monkeypatch):
 
 
 class Phone:
-    def __init__(self, *, private=PRIVATE, public=PUBLIC, authorized=True, run_as=True):
+    def __init__(self, *, private=PRIVATE, public=PUBLIC, authorized=True, run_as=True, serialno="USB-T2E"):
         self.files = {}
         if private is not None:
             self.files[tr.ADBKEY_PRIVATE] = private
             self.files[tr.ADBKEY_PUBLIC] = public
         self.authorized = authorized
         self.run_as = run_as
+        self.serialno = serialno
         self.writes = []
         self.argv = []
 
     def run(self, cmd):
         self.argv.append(cmd)
         joined = " ".join(cmd)
+        if "getprop ro.serialno" in joined:
+            if self.serialno is None:
+                return 1, "", "error: device offline"
+            return 0, self.serialno + "\n", ""
         if "run-as" in joined and joined.rstrip().endswith(" true"):
             return (0 if self.run_as else 1), "", ""
         if "dumpsys adb" in joined:
@@ -251,8 +259,52 @@ def test_capture_replaces_a_stale_stored_key_with_the_authorised_one(monkeypatch
 
 def test_capture_status_lines_never_carry_the_key(monkeypatch):
     monkeypatch.setattr(vault.subprocess, "run", Vault())
-    line = vault.capture("s24", "S", run=Phone().run)
+    line = vault.capture("s24", "S", run=Phone(serialno="USB-S24").run)
     assert SECRET_MARKER not in line and "BEGIN" not in line
+
+
+@pytest.mark.parametrize(
+    ("host", "conf_text", "serialno"),
+    [
+        ("t2e", "t2e USB-T2E 100.64.0.1 192.0.2.1\n", "WRONG-SERIAL"),
+        ("t2e", "t2e USB-T2E 100.64.0.1 192.0.2.1\n", None),
+        ("t2e", "t2e USB-T2E 100.64.0.1 192.0.2.1\n", ""),
+        ("t2e", "t2e - 100.64.0.1 192.0.2.1\n", "USB-T2E"),
+        ("unknown", "t2e USB-T2E 100.64.0.1 192.0.2.1\n", "USB-T2E"),
+    ],
+)
+def test_capture_and_restore_skip_without_reading_or_writing_on_bad_identity(
+    monkeypatch, tmp_path, host, conf_text, serialno
+):
+    conf = tmp_path / "bad_devices.conf"
+    conf.write_text(conf_text)
+    monkeypatch.setenv("STAYTURGID_DEVICES_CONF", str(conf))
+    fake = Vault(stored={"TERMUX_ADBKEY_T2E": vault.pack(PRIVATE, PUBLIC), "TERMUX_ADBKEY_UNKNOWN": vault.pack(PRIVATE, PUBLIC)})
+    monkeypatch.setattr(vault.subprocess, "run", fake)
+    phone = Phone(private=None, serialno=serialno)
+
+    cap_line = vault.capture(host, "192.0.2.1:5555", run=phone.run)
+    res_line = vault.restore(host, "192.0.2.1:5555", run=phone.run, run_with_input=phone.run_with_input)
+
+    assert "skipped (wrong or unidentified device)" in cap_line
+    assert "skipped (wrong or unidentified device)" in res_line
+    assert fake.calls == []
+    assert phone.writes == []
+    assert not any("run-as" in " ".join(cmd) or "dumpsys" in " ".join(cmd) for cmd in phone.argv)
+
+
+def test_cli_exits_0_on_identity_mismatch(monkeypatch, tmp_path, capsys):
+    import importlib.util
+
+    conf = tmp_path / "bad_devices.conf"
+    conf.write_text("t2e USB-T2E 100.64.0.1 192.0.2.1\n")
+    monkeypatch.setenv("STAYTURGID_DEVICES_CONF", str(conf))
+    monkeypatch.setattr(vault, "adb_run", Phone(serialno="OTHER-PHONE").run)
+    spec = importlib.util.spec_from_file_location("termux_adbkey_cli_id", REPO / "control/bin/termux_adbkey.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    assert cli.main(["restore", "t2e", "--device", "192.0.2.1:5555"]) == 0
+    assert "skipped (wrong or unidentified device)" in capsys.readouterr().out
 
 
 # --- restore
@@ -365,7 +417,18 @@ def test_both_bootstrap_playbooks_restore_before_the_bootstrap_module():
             "restore",
             "{{ inventory_hostname }}",
         ]
-        assert restore["failed_when"] is False and restore["delegate_to"] == "localhost"
+        assert restore["delegate_to"] == "localhost"
+        if name == "bootstrap.yml":
+            expr = restore["failed_when"]
+            assert isinstance(expr, str)
+            from jinja2 import Environment
+
+            compiled = Environment().compile_expression(expr)
+            for rc, want_fail in [(0, False), (3, False), (1, True), (2, True)]:
+                assert bool(compiled(_termux_adbkey_restore={"rc": rc})) is want_fail, (rc, expr)
+            assert bool(compiled(_termux_adbkey_restore={})) is False
+        else:
+            assert restore["failed_when"] is False
         assert (
             tasks[names.index(module_task)]["stayturgid.termux.termux_ssh_bootstrap"]["host"]
             == "{{ inventory_hostname }}"
