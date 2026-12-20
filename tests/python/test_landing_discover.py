@@ -880,3 +880,218 @@ def test_load_must_be_up_ports(tmp_path):
         '      - {port: 6, bind: "*", owner: site, service: f, status: active}\n'
     )
     assert discover.load_must_be_up_ports(reg) == {1: "127.0.0.1", 2: "100.1.2.3"}
+
+
+def test_carried_over_renamed_host_expires_after_threshold_while_declared_stays(
+    mock_env, mock_known_services, monkeypatch
+):
+    site_dir = mock_env
+    registry_dir = site_dir / "registry"
+    registry_dir.mkdir()
+    (registry_dir / "ports.yml").write_text(
+        """
+hosts:
+  mac:
+    ports:
+      - {port: 9090, bind: "0.0.0.0", owner: site, service: active-svc, status: active}
+"""
+    )
+    monkeypatch.setattr(discover, "_site_caddy_public_hostname", lambda _site_dir: "new-mac.greyhound-sidemirror.ts.net")
+    monkeypatch.setattr(discover, "_scan_localhost", lambda **kwargs: [])
+    monkeypatch.setattr(discover, "_http_probe", lambda url, **kwargs: None)
+    monkeypatch.setattr(discover, "_tcp_probe", lambda host, port, **kwargs: False)
+
+    saved: dict = {
+        "services": [
+            {
+                "url": "http://old-mac.greyhound-sidemirror.ts.net:9090",
+                "label": "Active Svc",
+                "group": "mac",
+                "reachable": False,
+                "last_seen": "2026-01-01T00:00:00Z",
+            },
+            {
+                "url": "http://retired-box.greyhound-sidemirror.ts.net:9999",
+                "label": "Retired Box",
+                "group": "linux",
+                "reachable": False,
+                "last_seen": "2026-01-01T00:00:00Z",
+            },
+        ],
+        "hidden": [],
+    }
+    monkeypatch.setattr(state, "load_state", lambda: saved)
+    monkeypatch.setattr(state, "write_state", lambda d: saved.update(d))
+
+    # Miss 1 and Miss 2: carried-over undeclared entries remain with incremented counters.
+    for expected_misses in range(1, discover.STALE_MISS_THRESHOLD):
+        res = discover.discover({})
+        by_url = {s["url"]: s for s in res["services"]}
+        assert by_url["http://old-mac.greyhound-sidemirror.ts.net:9090"]["consecutive_misses"] == expected_misses
+        assert by_url["http://retired-box.greyhound-sidemirror.ts.net:9999"]["consecutive_misses"] == expected_misses
+        assert "consecutive_misses" not in by_url["http://new-mac.greyhound-sidemirror.ts.net:9090"]
+
+    # Miss 3: undeclared carried-over entries expire; declared entry remains.
+    res = discover.discover({})
+    by_url = {s["url"]: s for s in res["services"]}
+    assert "http://old-mac.greyhound-sidemirror.ts.net:9090" not in by_url
+    assert "http://retired-box.greyhound-sidemirror.ts.net:9999" not in by_url
+    assert "http://new-mac.greyhound-sidemirror.ts.net:9090" in by_url
+
+
+def test_carried_over_recovery_resets_consecutive_misses(mock_env, mock_known_services, monkeypatch):
+    monkeypatch.setattr(discover, "_site_caddy_public_hostname", lambda _site_dir: "mac.greyhound-sidemirror.ts.net")
+    monkeypatch.setattr(discover, "_scan_localhost", lambda **kwargs: [])
+    monkeypatch.setattr(discover, "_http_probe", lambda url, **kwargs: 200)
+    monkeypatch.setattr(
+        state,
+        "load_state",
+        lambda: {
+            "services": [
+                {
+                    "url": "http://peer.greyhound-sidemirror.ts.net:7777",
+                    "label": "Peer App",
+                    "group": "linux",
+                    "reachable": False,
+                    "consecutive_misses": discover.STALE_MISS_THRESHOLD - 1,
+                }
+            ],
+            "hidden": [],
+        },
+    )
+
+    res = discover.discover({})
+    entry = next(s for s in res["services"] if s["url"] == "http://peer.greyhound-sidemirror.ts.net:7777")
+    assert entry["reachable"] is True
+    assert "consecutive_misses" not in entry
+
+
+def test_retired_device_and_synthesized_urls_expire_together(mock_env, mock_known_services, monkeypatch):
+    monkeypatch.setattr(discover, "_site_caddy_public_hostname", lambda _site_dir: "mac.greyhound-sidemirror.ts.net")
+    monkeypatch.setattr(discover, "_scan_localhost", lambda **kwargs: [])
+    monkeypatch.setattr(discover, "_http_probe", lambda url, **kwargs: None)
+    monkeypatch.setattr(discover, "_tcp_probe", lambda host, port, **kwargs: False)
+
+    saved: dict = {
+        "services": [
+            {
+                "url": "http://oldphone.greyhound-sidemirror.ts.net:65000",
+                "label": "oldphone FIRERPA",
+                "group": "devices",
+                "reachable": False,
+            }
+        ],
+        "hidden": [],
+    }
+    monkeypatch.setattr(state, "load_state", lambda: saved)
+    monkeypatch.setattr(state, "write_state", lambda d: saved.update(d))
+
+    for _ in range(discover.STALE_MISS_THRESHOLD):
+        res = discover.discover({})
+    assert res["services"] == []
+
+
+def test_scan_localhost_probes_specific_tailnet_bind_address(monkeypatch):
+    probed: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "lsof":
+            return type(
+                "R",
+                (),
+                {"returncode": 0, "stdout": "python3.1 1234 op 12u IPv4 0xbeef 0t0 TCP 100.113.53.87:9092 (LISTEN)\n"},
+            )()
+        if cmd[0] == "curl":
+            probed.append(cmd[-1])
+            return type("R", (), {"returncode": 0, "stdout": "200" if "100.113.53.87:9092" in cmd[-1] else "000"})()
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(discover.subprocess, "run", fake_run)
+    services = discover._scan_localhost(public_host="mac.example.ts.net")
+    assert probed == ["http://100.113.53.87:9092"]
+    assert len(services) == 1
+    assert services[0]["url"] == "http://mac.example.ts.net:9092"
+
+
+def test_http_and_tcp_probes_fall_back_from_loopback_to_public_host(monkeypatch):
+    seen_curl: list[str] = []
+
+    def fake_curl(cmd, **kwargs):
+        url = cmd[-1]
+        seen_curl.append(url)
+        code = "200" if url == "http://mac.example.ts.net:9092/health" else "000"
+        return type("R", (), {"returncode": 0, "stdout": code, "stderr": ""})()
+
+    monkeypatch.setattr(discover.subprocess, "run", fake_curl)
+    assert discover._http_probe("http://mac.example.ts.net:9092/health", public_host="mac.example.ts.net") == 200
+    assert seen_curl == ["http://127.0.0.1:9092/health", "http://mac.example.ts.net:9092/health"]
+
+    seen_tcp: list[str] = []
+    monkeypatch.setattr(
+        discover,
+        "_tcp_probe",
+        lambda host, port, timeout=2.0: (seen_tcp.append(host), host == "mac.example.ts.net" and port == 22)[1],
+    )
+    assert discover._http_probe("ssh://mac.example.ts.net:22", public_host="mac.example.ts.net") == 200
+    assert seen_tcp == ["127.0.0.1", "mac.example.ts.net"]
+
+
+def test_http_response_falls_back_from_loopback_to_public_host(monkeypatch):
+    seen_urls: list[str] = []
+
+    class FakeResp:
+        status = 200
+
+        class headers:
+            @staticmethod
+            def get_content_type():
+                return "application/json"
+
+        def read(self, _n):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class FakeOpener:
+        def open(self, req, timeout=3.0):
+            seen_urls.append(req.full_url)
+            if req.full_url.startswith("http://127.0.0.1:"):
+                raise OSError("connection refused")
+            return FakeResp()
+
+    monkeypatch.setattr(discover, "build_opener", lambda _handler: FakeOpener())
+    result = discover._http_response("http://mac.example.ts.net:9092/", public_host="mac.example.ts.net")
+    assert result == (200, "application/json", '{"ok": true}')
+    assert seen_urls == ["http://127.0.0.1:9092/", "http://mac.example.ts.net:9092/"]
+
+
+def test_discover_probes_local_tailnet_bound_registry_port_as_reachable(mock_env, mock_known_services, monkeypatch):
+    site_dir = mock_env
+    registry_dir = site_dir / "registry"
+    registry_dir.mkdir()
+    (registry_dir / "ports.yml").write_text(
+        """
+hosts:
+  mac:
+    ports:
+      - {port: 9092, bind: "100.113.53.87", owner: site, service: tailnet-app, status: active}
+"""
+    )
+    monkeypatch.setattr(discover, "_site_caddy_public_hostname", lambda _site_dir: "mac.greyhound-sidemirror.ts.net")
+    monkeypatch.setattr(state, "load_state", lambda: {"services": [], "hidden": []})
+    monkeypatch.setattr(discover, "_scan_localhost", lambda **kwargs: [])
+
+    def fake_curl(cmd, **kwargs):
+        code = "200" if cmd[-1] == "http://100.113.53.87:9092" else "000"
+        return type("R", (), {"returncode": 0, "stdout": code, "stderr": ""})()
+
+    monkeypatch.setattr(discover.subprocess, "run", fake_curl)
+    res = discover.discover({})
+    by_url = {s["url"]: s for s in res["services"]}
+    entry = by_url["http://mac.greyhound-sidemirror.ts.net:9092"]
+    assert entry["reachable"] is True
+    assert entry["health"] == "healthy"
