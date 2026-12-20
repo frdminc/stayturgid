@@ -29,6 +29,7 @@ import time
 import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NoReturn
 from urllib.parse import unquote, unquote_plus
 
 # ── Syslog severity levels ──────────────────────────────────────────────────
@@ -63,6 +64,7 @@ _MAX_SCRAPE_LINES = 10_000
 _MAX_JSON_LINE_CHARS = 65_536
 _MAX_JSON_DEPTH = 32
 _MAX_JSON_ITEMS = 1024
+_MAX_JSON_INT_DIGITS = 4300
 _MAX_ROTATE_BYTES = 16 * 1024 * 1024
 _MAX_LOG_NAME_BYTES = 200
 _REDACTED = "<redacted>"
@@ -71,13 +73,21 @@ _C1_INTRODUCERS = ("\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
 _FORBIDDEN_PATH_CATS = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 _URL_WS_DELIMS = frozenset(" \t\r\n\v\f\"'<>")
 _AUTH_DELIMS = frozenset("/?#,;")
-_AUTH_STOP_CHARS = frozenset("/?#")
+_AUTH_PATH_STOP = frozenset("?#")
 _QUERY_STOP_BASE = frozenset("&;#")
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 _IPV6_CHARS = frozenset("0123456789abcdefABCDEF:.")
 _ASCII_CTRL_TRANS = str.maketrans({c: " " for c in range(0x20)} | {0x7F: " "})
 _MACOS_ROOT_SYMLINKS = frozenset(("var", "tmp", "etc"))
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_AUTH_HEADER_RE = re.compile(
+    r"""(?P<prefix>(?<![A-Za-z0-9_-])(?:Proxy-)?Authorization["']?[ \t]*:[ \t]*["']?)"""
+    r"""(?:(?P<digest>Digest[ \t]+[^\r\n\u2028\u2029]+)"""
+    r"""|(?P<scheme>(?:Bearer|Basic|Token|Negotiate)[ \t]+)?"""
+    r"""(?P<value>[^\s"'\u2028\u2029}][^\r\n\u2028\u2029"'}]*))""",
+    re.I | re.ASCII,
+)
 
 _SENSITIVE_QUERY_KEYS = frozenset(
     (
@@ -127,7 +137,7 @@ def _is_exact_int(value: object) -> bool:
 
 
 def _is_str(value: object) -> bool:
-    return isinstance(value, str)
+    return type(value) is str
 
 
 def _has_forbidden_chars(text: str) -> bool:
@@ -162,11 +172,27 @@ def _scheme_start_for(text: str, sep: int, lower_bound: int) -> int:
 
 
 def _cap_at_url_boundary(text: str, limit: int = _MAX_SANITIZE_CHARS) -> str:
-    if len(text) <= limit:
+    n = len(text)
+    if n <= limit:
         return text
     if text[limit] in _URL_WS_DELIMS:
         return text[:limit]
-    sep = text.rfind("://", 0, min(len(text), limit + 2))
+    sep = text.rfind("://", 0, min(n, limit + 3))
+    look_end = min(n, limit + 64)
+    ws_after = _find_first_in(text, _URL_WS_DELIMS, limit, look_end)
+    after_limit = ws_after if ws_after != -1 else look_end
+    after_sep = text.find("://", limit, after_limit)
+    if after_sep != -1 and all(ch in _SCHEME_CHARS for ch in text[limit:after_sep]):
+        if sep == -1:
+            sep = after_sep
+        else:
+            prev_ws = -1
+            for idx in range(limit - 1, max(-1, sep + 2), -1):
+                if text[idx] in _URL_WS_DELIMS:
+                    prev_ws = idx
+                    break
+            if prev_ws != -1 and all(ch in _SCHEME_CHARS for ch in text[prev_ws + 1 : limit]):
+                sep = after_sep
     if sep == -1:
         return text[:limit]
     # Check if the last URL already terminated before `limit`.
@@ -180,7 +206,7 @@ def _cap_at_url_boundary(text: str, limit: int = _MAX_SANITIZE_CHARS) -> str:
         if text[idx] in _URL_WS_DELIMS:
             token_start = idx + 1
             break
-    outer_sep = text.find("://", token_start, min(len(text), limit + 2))
+    outer_sep = text.find("://", token_start, min(n, sep + 3))
     cut_sep = outer_sep if outer_sep != -1 else sep
     return text[: _scheme_start_for(text, cut_sep, token_start)]
 
@@ -225,7 +251,7 @@ def _strip_ansi(text: str) -> str:
                 i = j
                 continue
             code = ord(nxt)
-            if 0x20 <= code <= 0x2F:
+            if 0x20 <= code <= 0x2E:
                 # Escape sequence with intermediate bytes followed by optional final byte (0x30-0x7E).
                 j += 1
                 while j < n and 0x20 <= ord(text[j]) <= 0x2F:
@@ -293,7 +319,7 @@ def _is_valid_ipv4(host: str) -> bool:
 
 
 def _is_valid_host_port(authority: str) -> bool:
-    if not authority:
+    if not authority or len(authority) > 260:
         return False
     if authority.startswith("["):
         close = authority.find("]")
@@ -373,54 +399,55 @@ def _parse_authority(
         at_pos = text.rfind("@", auth_start, limit_end)
         return limit_end, at_pos
 
+    delim_ch = text[first_delim]
     candidate = text[auth_start:first_delim]
-    if "@" in candidate:
+    cand_has_at = "@" in candidate
+    if cand_has_at:
         last_at = candidate.rfind("@") + auth_start
         host_part = text[last_at + 1 : first_delim]
-        if _is_valid_host_port(host_part):
-            return first_delim, last_at
-        if text[first_delim] in ("/", ",", ";"):
-            next_at = text.find("@", first_delim + 1, limit_end)
-            while next_at != -1:
-                next_delim = _find_first_in(text, _AUTH_DELIMS, next_at + 1, limit_end)
-                seg_end = next_delim if next_delim != -1 else limit_end
-                if "@" in text[next_at + 1 : seg_end]:
-                    next_at = text.rfind("@", next_at + 1, seg_end)
-                if _is_valid_host_port(text[next_at + 1 : seg_end]):
-                    return seg_end, next_at
-                if next_delim == -1:
-                    return limit_end, next_at
-                next_at = text.find("@", next_delim + 1, limit_end)
-        return first_delim, last_at
+        cand_valid = _is_valid_host_port(host_part)
+        best_end = first_delim
+        best_at = last_at
+    else:
+        cand_valid = _is_valid_host_port(candidate)
+        best_end = first_delim
+        best_at = -1
 
-    delim_ch = text[first_delim]
-    if _is_valid_host_port(candidate):
-        if delim_ch in (",", ";"):
-            # Guard user,pass@host and user;pass@host while stopping before a new URL.
-            path_stop = _find_first_in(text, _AUTH_STOP_CHARS, first_delim + 1, limit_end)
-            search_end = path_stop if path_stop != -1 else limit_end
-            next_at = text.find("@", first_delim + 1, search_end)
-            if next_at != -1:
-                next_delim = _find_first_in(text, _AUTH_DELIMS, next_at + 1, limit_end)
-                seg_end = next_delim if next_delim != -1 else limit_end
-                if "@" in text[next_at + 1 : seg_end]:
-                    next_at = text.rfind("@", next_at + 1, seg_end)
-                return seg_end, next_at
-        return first_delim, -1
+    # Query/fragment delimiters stop authority scanning so `?email=a@b.test` or
+    # `#a@b.test` is not swallowed into userinfo; nested URLs already bound `limit_end`.
+    if delim_ch in _AUTH_PATH_STOP:
+        return best_end, best_at
 
-    # Invalid host:port before delimiter: handle slash-only passwords, dotted or
-    # leading-zero ports, and userinfo containing delimiter characters before `@`.
     search_limit = limit_end if raw_end >= limit_end else raw_end
-    next_at = text.find("@", first_delim, search_limit)
+    path_stop = _find_first_in(text, _AUTH_PATH_STOP, first_delim + 1, search_limit)
+    scan_end = path_stop if path_stop != -1 else search_limit
+
+    in_comma_seg = cand_valid and not cand_has_at and delim_ch in (",", ";")
+    first_slash = text.find("/", first_delim + 1, scan_end) if in_comma_seg else -1
+    search_start = first_delim + (1 if cand_has_at or cand_valid else 0)
+
+    next_at = text.find("@", search_start, scan_end)
     while next_at != -1:
-        next_delim = _find_first_in(text, _AUTH_DELIMS, next_at + 1, search_limit)
-        seg_end = next_delim if next_delim != -1 else search_limit
+        next_delim = _find_first_in(text, _AUTH_DELIMS, next_at + 1, scan_end)
+        seg_end = next_delim if next_delim != -1 else scan_end
         if "@" in text[next_at + 1 : seg_end]:
             next_at = text.rfind("@", next_at + 1, seg_end)
-        if _is_valid_host_port(text[next_at + 1 : seg_end]) or next_delim == -1:
-            return seg_end, next_at
-        next_at = text.find("@", next_delim + 1, search_limit)
-    return first_delim, -1
+        host_after_at = text[next_at + 1 : seg_end]
+        preceded_by_slash = next_at > first_delim and text[next_at - 1] == "/"
+        is_valid = _is_valid_host_port(host_after_at)
+        if (is_valid and (not preceded_by_slash or not cand_valid)) or (
+            in_comma_seg and best_at == -1 and (first_slash == -1 or next_at < first_slash)
+        ):
+            best_end, best_at = seg_end, next_at
+            cand_valid = is_valid
+            cand_has_at = True
+            in_comma_seg = False
+        elif not cand_valid and best_at == -1 and next_delim == -1:
+            best_end, best_at = seg_end, next_at
+        if next_delim == -1:
+            break
+        next_at = text.find("@", next_delim + 1, scan_end)
+    return best_end, best_at
 
 
 def _consume_nested_url(
@@ -678,16 +705,86 @@ def _neutralize_controls(text: str) -> str:
     return "".join(out)
 
 
+def _redact_fragments(text: str) -> str:
+    if "#" not in text:
+        return text
+    has_scheme = "://" in text
+    out: list[str] = []
+    n = len(text)
+    cursor = 0
+    while cursor < n:
+        hash_pos = text.find("#", cursor)
+        if hash_pos == -1:
+            out.append(text[cursor:])
+            break
+        out.append(text[cursor : hash_pos + 1])
+        pos = hash_pos + 1
+        ws_end = _find_first_in(text, _URL_WS_DELIMS, pos, n)
+        frag_end = ws_end if ws_end != -1 else n
+        while pos < frag_end:
+            stop = _find_first_in(text, _QUERY_STOP_BASE, pos, frag_end)
+            seg_end = stop if stop != -1 else frag_end
+            eq_pos = text.find("=", pos, seg_end)
+            if eq_pos != -1:
+                raw_key = text[pos:eq_pos]
+                val_start = eq_pos + 1
+                if _is_sensitive_query_key(raw_key):
+                    val_end = seg_end
+                    if has_scheme:
+                        sep = text.find("://", val_start, seg_end)
+                        if sep != -1:
+                            scheme_start = _scheme_start_for(text, sep, val_start)
+                            if scheme_start > val_start and text[scheme_start - 1] == ",":
+                                val_end = scheme_start - 1
+                            else:
+                                val_end = scheme_start
+                    out.append(raw_key)
+                    out.append("=")
+                    if val_end > val_start:
+                        out.append(_REDACTED)
+                    if val_end < seg_end:
+                        out.append(text[val_end:seg_end])
+                else:
+                    out.append(text[pos:seg_end])
+            else:
+                out.append(text[pos:seg_end])
+            if stop != -1:
+                out.append(text[stop])
+                pos = stop + 1
+            else:
+                pos = seg_end
+        cursor = frag_end
+    return "".join(out)
+
+
+def _replace_auth_header(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    if match.group("digest") is not None:
+        return f"{prefix}Digest {_REDACTED}"
+    scheme = match.group("scheme")
+    if scheme is not None:
+        return f"{prefix}{scheme}{_REDACTED}"
+    return f"{prefix}{_REDACTED}"
+
+
+def _redact_auth_headers(text: str) -> str:
+    if "authorization" not in text.lower():
+        return text
+    return _AUTH_HEADER_RE.sub(_replace_auth_header, text)
+
+
 def _sanitize_text(text: str) -> str:
     capped = _cap_at_url_boundary(text, _MAX_SANITIZE_CHARS)
     stripped = _strip_ansi(capped)
     redacted = _redact_urls(stripped)
+    redacted = _redact_fragments(redacted)
+    redacted = _redact_auth_headers(redacted)
     return _neutralize_controls(redacted)
 
 
 # ── HOME & path validation ──────────────────────────────────────────────────
 def _validate_home_value(raw: object) -> str:
-    if not isinstance(raw, str) or not raw:
+    if type(raw) is not str or not raw:
         raise ValueError("HOME must be a non-empty string")
     if raw != raw.strip():
         raise ValueError("HOME must not be whitespace or have surrounding whitespace")
@@ -714,7 +811,7 @@ def _validated_home(environ: Mapping[str, str] | None = None) -> str:
 
 
 def _validate_log_filename(name: str, *, allow_double_dot_substr: bool = True) -> str:
-    if not isinstance(name, str) or not name:
+    if type(name) is not str or not name:
         raise ValueError("log filename must be non-empty")
     if name != name.strip():
         raise ValueError("log filename must not have surrounding whitespace")
@@ -732,7 +829,7 @@ def _validate_log_filename(name: str, *, allow_double_dot_substr: bool = True) -
 
 
 def _validate_abs_or_home_path(raw: str, environ: Mapping[str, str] | None = None) -> str:
-    if not isinstance(raw, str) or not raw:
+    if type(raw) is not str or not raw:
         raise ValueError("path must be a non-empty string")
     if _has_forbidden_chars(raw):
         raise ValueError("path contains forbidden characters")
@@ -763,7 +860,7 @@ def _validate_abs_or_home_path(raw: str, environ: Mapping[str, str] | None = Non
 
 
 def _resolve_log_path(path_or_name: str) -> str:
-    if not isinstance(path_or_name, str) or not path_or_name:
+    if type(path_or_name) is not str or not path_or_name:
         raise ValueError("log path or name must be non-empty")
     if _has_forbidden_chars(path_or_name):
         raise ValueError("log path or name contains forbidden characters")
@@ -816,7 +913,7 @@ def _open_macos_root_symlink(cur_fd: int, part: str, dir_flags: int) -> int | No
 
 
 def _open_dir_walk(dir_path: str, *, create: bool = False, mode: int = 0o700) -> int:
-    if not isinstance(dir_path, str) or not dir_path.startswith("/"):
+    if type(dir_path) is not str or not dir_path.startswith("/"):
         raise ValueError("directory path must be absolute")
     if _has_forbidden_chars(dir_path):
         raise ValueError("directory path contains forbidden characters")
@@ -1264,6 +1361,42 @@ _JSON_LEVEL_MAP: dict[str, int] = {
 }
 
 
+class _StrictJSONError(ValueError):
+    """Raised when JSONL violates strict duplicate-key, constant, float, or surrogate checks."""
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _StrictJSONError("duplicate JSON object key")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    raise _StrictJSONError(f"forbidden JSON constant: {token}")
+
+
+def _is_valid_json_value(root: object) -> bool:
+    stack: list[object] = [root]
+    while stack:
+        val = stack.pop()
+        if type(val) is dict:
+            for k, v in val.items():
+                stack.append(k)
+                stack.append(v)
+        elif type(val) is list:
+            stack.extend(val)
+        elif type(val) is float:
+            if not math.isfinite(val):
+                return False
+        elif type(val) is str:
+            if _SURROGATE_RE.search(val) is not None:
+                return False
+    return True
+
+
 def _is_safe_json_object(line: str) -> bool:
     n = len(line)
     if n < 2 or n > _MAX_JSON_LINE_CHARS:
@@ -1272,6 +1405,7 @@ def _is_safe_json_object(line: str) -> bool:
         return False
     depth = 0
     items = 0
+    digit_run = 0
     in_str = False
     escaped = False
     for ch in line:
@@ -1283,6 +1417,12 @@ def _is_safe_json_object(line: str) -> bool:
             elif ch == '"':
                 in_str = False
             continue
+        if "0" <= ch <= "9":
+            digit_run += 1
+            if digit_run > _MAX_JSON_INT_DIGITS:
+                return False
+            continue
+        digit_run = 0
         if ch == '"':
             in_str = True
         elif ch == "{" or ch == "[":
@@ -1311,7 +1451,7 @@ def scrape_errors(text: str) -> list[tuple[int, str]]:
 
     Returns list of (severity_level, line) tuples, sorted by severity (most severe first).
     """
-    if not isinstance(text, str) or not text:
+    if type(text) is not str or not text:
         return []
 
     bounded_text = _cap_at_url_boundary(text, _MAX_SCRAPE_CHARS)
@@ -1330,20 +1470,28 @@ def scrape_errors(text: str) -> list[tuple[int, str]]:
         # --- Try structured JSONL first ---
         if line.startswith("{") and _is_safe_json_object(line):
             try:
-                obj = json.loads(line)
+                obj = json.loads(
+                    line,
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                    parse_constant=_reject_json_constant,
+                )
+            except _StrictJSONError:
+                continue
             except (ValueError, RecursionError, TypeError):
                 obj = None
-            if isinstance(obj, dict):
+            if type(obj) is dict:
+                if not _is_valid_json_value(obj):
+                    continue
                 raw_level_obj = obj.get("level", "")
-                raw_level = raw_level_obj.strip().lower() if isinstance(raw_level_obj, str) else ""
+                raw_level = raw_level_obj.strip().lower() if type(raw_level_obj) is str else ""
                 level = _JSON_LEVEL_MAP.get(raw_level, INFO)
                 if level <= ERR:  # EMERG / ALERT / CRIT / ERR only
                     raw_msg = obj.get("message", line)
                     raw_ts = obj.get("timestamp", "")
                     raw_tag = obj.get("tag", "")
-                    msg_text = _sanitize_text(raw_msg if isinstance(raw_msg, str) else line)
-                    ts_text = _sanitize_text(raw_ts if isinstance(raw_ts, str) else "")
-                    tag_text = _sanitize_text(raw_tag if isinstance(raw_tag, str) else "")
+                    msg_text = _sanitize_text(raw_msg if type(raw_msg) is str else line)
+                    ts_text = _sanitize_text(raw_ts if type(raw_ts) is str else "")
+                    tag_text = _sanitize_text(raw_tag if type(raw_tag) is str else "")
                     formatted = "%s [%s] %s: %s" % (
                         ts_text,
                         tag_text,

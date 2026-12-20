@@ -71,7 +71,7 @@ def test_severity_constants_and_labels() -> None:
         ("\x1b[123", ""),
         ("\x9b123", ""),
         ("\x1b[31 \x1b]0;title\x07ok", "ok"),
-        ("\x1b/def", "ef"),
+        ("\x1b/def", "/def"),
         ("\x1b]0;line1\nline2\x07ok", "ok"),
         ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
         ("\x1bPline1\nline2\x1b\\ok", "ok"),
@@ -147,20 +147,75 @@ def test_url_redaction_authority_edge_cases() -> None:
             _basic_url("https", "/" * 200, "example.test", "/repo"),
             "https://<redacted>@example.test/repo",
         ),
+        (
+            _basic_url("https", _cred_pair(user, "p@" + "s/w"), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair(user, "p@" + "s.com/w"), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair(user, "p@" + "s/" + pw), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair(user, "p@" + "s.com/" + pw), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair(user, "p/q@s/w1@t.test/" + pw), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair(user, "p@s,w"), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair(user, "p@s;w"), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", user + "/" + pw, "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", user + "/a/b/" + pw, "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", user + "/" + pw, "evil.test"),
+            "https://<redacted>@evil.test",
+        ),
+        (
+            _basic_url("https", user + "/" + pw, "evil.test", "/repo?email=bob@other.test&token=" + pw),
+            "https://<redacted>@evil.test/repo?email=bob@other.test&token=<redacted>",
+        ),
+        (
+            _basic_url("https", user + ",pass/" + pw, "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
+        (
+            _basic_url("https", _cred_pair("alice.smith", pw + "/"), "evil.test", "/repo"),
+            "https://<redacted>@evil.test/repo",
+        ),
     ]
     for raw, expected in cases:
         got = sl._sanitize_text(raw)
         assert got == expected, f"{raw!r} -> {got!r}"
         assert pw not in got
+        assert sl._sanitize_text(got) == got
 
 
-def test_url_redaction_preserves_at_in_path() -> None:
-    ipv6_url = "http://[::1]:8080/@alice/repo"
-    intranet_url = "http://intranet:8080/@alice/repo"
-    ipv6_bare = "http://[::1]/@alice/repo"
-    assert sl._sanitize_text(ipv6_url) == ipv6_url
-    assert sl._sanitize_text(intranet_url) == intranet_url
-    assert sl._sanitize_text(ipv6_bare) == ipv6_bare
+def test_url_redaction_preserves_at_in_path_and_clean_query_fragment() -> None:
+    ipv6_url = "http://[::1]:8080/@" + "alice/repo"
+    intranet_url = "http://intranet:8080/@" + "alice/repo"
+    ipv6_bare = "http://[::1]/@" + "alice/repo"
+    bare_mention = "@" + "alice/repo"
+    clean_frag = "https://example.test/page#section-2"
+    clean_query = "https://example.test/page?page=2&sort=asc"
+    for item in (ipv6_url, intranet_url, ipv6_bare, bare_mention, clean_frag, "#section-2", clean_query):
+        assert sl._sanitize_text(item) == item
 
 
 def test_url_redaction_query_and_nested_urls() -> None:
@@ -210,14 +265,75 @@ def test_url_redaction_query_and_nested_urls() -> None:
         )
         == "https://example.test/?token=<redacted>,https://<redacted>@b.test/x"
     )
+    assert sl._sanitize_text("https://a.test/go_" + _basic_url("https", _cred_pair(u2, p2), "b.test", "/x")) == (
+        "https://a.test/go_https://<redacted>@b.test/x"
+    )
     enc_nested = "https%3A%2F%2F" + u2 + "%3A" + p2 + "%40b.test%2F%3Ftoken%3D" + tok
     enc_out = sl._sanitize_text(_query_url("https://example.test/", "next", enc_nested, "&keep=1"))
     assert u2 not in enc_out and p2 not in enc_out and tok not in enc_out
     assert "keep=1" in enc_out
+    enc_slash_pw = "https%3A%2F%2F" + u2 + "%3Ap%40s.com%2F" + p2 + "%40b.test%2Frepo"
+    enc_slash_out = sl._sanitize_text(_query_url("https://example.test/", "next", enc_slash_pw))
+    assert p2 not in enc_slash_out and "s.com" not in enc_slash_out
     assert sl._sanitize_text("https://example.test/#access_token=" + tok + "&ok=1") == (
         "https://example.test/#access_token=<redacted>&ok=1"
     )
     assert sl._sanitize_text("https://example.test/#section-1") == "https://example.test/#section-1"
+    # Bare fragment redaction independent of "://" presence
+    assert sl._sanitize_text("#id_token=" + tok) == "#id_token=<redacted>"
+    assert sl._sanitize_text("see #id_token=" + tok + "&state=ok") == "see #id_token=<redacted>&state=ok"
+    assert sl._sanitize_text("#access%5Ftoken=" + tok + ";ok=1") == "#access%5Ftoken=<redacted>;ok=1"
+    assert sl._sanitize_text("#id_token=" + tok + "&next=https://a.test/") == (
+        "#id_token=<redacted>&next=https://a.test/"
+    )
+    assert sl._sanitize_text(
+        "https://a.test/#token=" + tok + "," + _basic_url("https", _cred_pair(u2, p2), "b.test", "/x")
+    ) == ("https://a.test/#token=<redacted>,https://<redacted>@b.test/x")
+
+
+def test_authorization_header_redaction() -> None:
+    single = "single" + "_secret"
+    short = "a" + "bc"
+    bearer_tok = "bearer" + "_secret_123456"
+    custom_tok = "csecret" + "123"
+    digest_tok = "dsecret" + "123"
+    proxy_tok = "psecret" + "123"
+    cases = [
+        ("Authorization: " + single, "Authorization: <redacted>", (single,)),
+        ("Authorization: " + short, "Authorization: <redacted>", (short,)),
+        ("Authorization: Bearer " + bearer_tok, "Authorization: Bearer <redacted>", (bearer_tok,)),
+        ("Authorization: CustomScheme " + custom_tok, "Authorization: <redacted>", ("CustomScheme", custom_tok)),
+        ("Authorization:" + single, "Authorization:<redacted>", (single,)),
+        (
+            'Authorization: Digest username="alice", response="' + digest_tok + '"',
+            "Authorization: Digest <redacted>",
+            (digest_tok,),
+        ),
+        (
+            '{"Authorization": "Bearer ' + bearer_tok + '"}',
+            '{"Authorization": "Bearer <redacted>"}',
+            (bearer_tok,),
+        ),
+        (
+            '{"Authorization": "' + single + '"}',
+            '{"Authorization": "<redacted>"}',
+            (single,),
+        ),
+        ("Proxy-Authorization: Bearer " + proxy_tok, "Proxy-Authorization: Bearer <redacted>", (proxy_tok,)),
+        ("Proxy-Authorization: " + proxy_tok, "Proxy-Authorization: <redacted>", (proxy_tok,)),
+        ("Authorization: <redacted>" + single, "Authorization: <redacted>", (single,)),
+    ]
+    for raw, expected, forbidden in cases:
+        got = sl._sanitize_text(raw)
+        assert got == expected, f"{raw!r} -> {got!r}"
+        for secret in forbidden:
+            assert secret not in got
+        assert sl._sanitize_text(got) == got
+    multiline = sl._sanitize_text("Authorization: " + single + "\nNext: ok")
+    assert multiline == "Authorization: <redacted> Next: ok"
+    assert single not in multiline
+    assert sl._sanitize_text(multiline) == "Authorization: <redacted>"
+    assert sl._sanitize_text("Unauthorized: ok") == "Unauthorized: ok"
 
 
 def test_cap_at_url_boundary_and_control_neutralization() -> None:
@@ -228,6 +344,11 @@ def test_cap_at_url_boundary_and_control_neutralization() -> None:
 
     split_scheme = "prefix " + "a" * 65_522 + "https:/" + "/" + _cred_pair("alice", "pw-val") + "@example.test"
     assert sl._sanitize_text(split_scheme) == "prefix "
+
+    for tail_len in range(8):
+        base = "prefix https://a.test " + "x" * (65_536 - 23 - tail_len) + " "
+        full = base + _basic_url("https", _cred_pair("alice", "pw-val"), "example.test", "/p")
+        assert sl._cap_at_url_boundary(full, 65_536) == base
 
     no_url = "a" * 66_000
     assert len(sl._sanitize_text(no_url)) == 65_536
@@ -244,6 +365,9 @@ def test_sanitizer_and_scrape_errors_linear_benchmarks() -> None:
         "a" * 66_000,
         "\x1b " * 25_000,
         "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+        "-----BEGIN " * 5_950,
+        "\x1b[" + "0" * 50_000,
+        "Authorization:" + " " * 50_000 + "\n",
     ]
     for payload in cases:
         t0 = time.perf_counter()
@@ -290,6 +414,25 @@ def test_validated_home_rejects_present_invalid(bad_home: Any, monkeypatch: pyte
 def test_validated_home_falls_back_only_when_unset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     assert sl._validated_home({}) == str(tmp_path)
+
+
+def test_exact_str_type_rejects_subclasses(monkeypatch: pytest.MonkeyPatch) -> None:
+    class StrSub(str):
+        pass
+
+    monkeypatch.setattr(Path, "home", lambda: Path("/should/not/use"))
+    assert sl._is_str(StrSub("x")) is False
+    with pytest.raises(ValueError):
+        sl._validated_home({"HOME": StrSub("/abs/path")})
+    with pytest.raises(ValueError):
+        sl._validate_log_filename(StrSub("good.log"))
+    with pytest.raises(ValueError):
+        sl._validate_abs_or_home_path(StrSub("/abs/good.log"))
+    with pytest.raises(ValueError):
+        sl._resolve_log_path(StrSub("good.log"))
+    with pytest.raises(ValueError):
+        sl._open_dir_walk(StrSub("/abs"))
+    assert sl.scrape_errors(StrSub("Error boom")) == []
 
 
 def test_log_rejects_invalid_level_msg_and_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
@@ -565,12 +708,31 @@ def test_scrape_errors_jsonl_sanitization_and_dos_guards(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(json, "loads", counting_loads)
 
-    # Reject array/item/depth bombs BEFORE json.loads()
+    # Reject array/item/depth/digit-run bombs BEFORE json.loads()
     assert sl.scrape_errors("[]," * 100_005) == []
     assert sl.scrape_errors('{"a":[' + "[]," * 100_005 + "]}") == []
     assert sl.scrape_errors('{"a":[' + "[]," * 600 + "]}") == []
     assert sl.scrape_errors('{"a":' * 40 + "1" + "}" * 40) == []
+    assert sl._is_safe_json_object('{"level":"err","n":' + "9" * 4301 + "}") is False
+    assert sl.scrape_errors('{"level":"err","n":' + "9" * 4301 + "}") == []
     assert loads_called == 0
+    assert sl._is_safe_json_object('{"level":"err","n":' + "9" * 4300 + "}") is True
+    assert sl._is_safe_json_object('{"level":"err","s":"' + "9" * 5000 + '"}') is True
+
+    # Reject duplicate keys (including escaped), NaN/Infinity, overflow float, and lone surrogates
+    for bad_json in (
+        '{"level":"err","message":"a","message":"b"}',
+        '{"level":"err","message":"Error a","message":"Error b"}',
+        '{"level":"err","mess\\u0061ge":"a","message":"b"}',
+        '{"level":"err","x":NaN,"message":"Error m"}',
+        '{"level":"err","x":Infinity,"message":"Error m"}',
+        '{"level":"err","x":-Infinity,"message":"Error m"}',
+        '{"level":"err","x":1e309,"message":"Error m"}',
+        '{"level":"err","meta":[1,{"k":-1e309}],"message":"Error m"}',
+        '{"level":"err","message":"Error \\ud800"}',
+        '{"level":"err","\\ud800":1,"message":"Error m"}',
+    ):
+        assert sl.scrape_errors(bad_json) == [], bad_json
 
     # Valid JSONL with forged tag/msg/ANSI/URL credentials
     pw = "pw-val"
