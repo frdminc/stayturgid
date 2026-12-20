@@ -157,7 +157,18 @@ def test_get_bearer_token_timeout_and_boundary_unavailable():
             firerpa_mcp.get_bearer_token()
 
 
-@pytest.mark.parametrize("bad_timeout", [0, -1, float("nan"), float("inf"), float("-inf"), True, "5"])
+class _IntSub(int):
+    pass
+
+
+class _FloatSub(float):
+    pass
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, float("nan"), float("inf"), float("-inf"), True, False, "5", 10**400, _IntSub(5), _FloatSub(5.0)],
+)
 def test_validate_timeout_rejects_invalid(bad_timeout):
     from control.bin import firerpa_mcp
 
@@ -181,6 +192,14 @@ def test_get_tailscale_ip_kwargs_and_ipv4_validation():
 
     bad_res = mock.Mock(returncode=0, stdout="fd7a::1\n999.999.999.999\n100.64.1.1/32\n")
     with mock.patch("subprocess.run", return_value=bad_res):
+        assert firerpa_mcp.get_tailscale_ip() == "127.0.0.1"
+
+    bool_rc_res = mock.Mock(returncode=False, stdout="100.64.9.9\n")
+    with mock.patch("subprocess.run", return_value=bool_rc_res):
+        assert firerpa_mcp.get_tailscale_ip() == "127.0.0.1"
+
+    float_rc_res = mock.Mock(returncode=0.0, stdout="100.64.9.9\n")
+    with mock.patch("subprocess.run", return_value=float_rc_res):
         assert firerpa_mcp.get_tailscale_ip() == "127.0.0.1"
 
     with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["tailscale"], 5)):
@@ -486,14 +505,25 @@ async def test_restart_shizuku_and_bootloop_proceed():
         assert mock_session.return_value.close.call_count == 2
 
 
-@pytest.mark.parametrize("bad_port", ["0", "65536", "-1", "8_000", "+8000", "abc", "\u0661\u0662"])
+@pytest.mark.parametrize("bad_port", ["0", "08000", "65536", "-1", "8_000", "+8000", "abc", "\u0661\u0662", "9" * 5000])
 def test_main_rejects_invalid_port(bad_port):
     from control.bin import firerpa_mcp
 
     assert firerpa_mcp.main(["--port", bad_port]) == 2
 
 
-@pytest.mark.parametrize("bad_port", [True, False, 0, 65536, 80.5, "8000"])
+def test_parse_port_raises_argument_type_error_on_huge_and_leading_zero():
+    import argparse
+
+    from control.bin import firerpa_mcp
+
+    for bad_raw in ("0", "08000", "9" * 5000, "\u0661\u0662", "65536"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            firerpa_mcp._parse_port(bad_raw)
+    assert firerpa_mcp._parse_port("8000") == 8000
+
+
+@pytest.mark.parametrize("bad_port", [True, False, 0, 65536, 80.5, "8000", _IntSub(8000)])
 def test_validate_port_rejects_non_int_and_bool(bad_port):
     from control.bin import firerpa_mcp
 
@@ -540,3 +570,180 @@ def test_main_http_invalid_token_returns_78_without_leaking():
         rc = firerpa_mcp.main(["--transport", "streamable-http"])
     assert rc == 78
     assert "secret123" not in mock_log.call_args.args[1]
+
+
+def test_host_regexes_use_strict_string_anchors():
+    from control.bin import firerpa_mcp
+
+    assert firerpa_mcp._HOST_ALIAS_RE.match("a\n") is None
+    assert firerpa_mcp._BIND_HOSTNAME_RE.match("a\n") is None
+    assert firerpa_mcp._HOST_ALIAS_RE.match("s24-ok") is not None
+    assert firerpa_mcp._BIND_HOSTNAME_RE.match("host.example.com") is not None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("\x1b7", ""),
+        ("\x1b !b", ""),
+        ("\x1b[31 \x1b]0;title\x07ok", "ok"),
+        ("\x1b/def", "/def"),
+        ("\x1b[123", ""),
+        ("\x9b123", ""),
+        ("\x1b 0b", "b"),
+        ("abc\x1b", "abc"),
+    ],
+)
+def test_strip_ansi_handles_fragment_edge_cases(raw, expected):
+    from control.bin import firerpa_mcp
+
+    assert firerpa_mcp._strip_ansi_and_controls(raw) == expected
+
+
+def test_sanitize_error_url_and_query_edge_cases():
+    from control.bin import firerpa_mcp
+
+    scheme = "https" + "://"
+    # Build synthetic credential URLs dynamically using RFC 2606 domains only.
+    cases = [
+        (scheme + "u:p@s/w" + "@" + "evil.test/x", scheme + "***@evil.test/x", ("p@s/w", "u:p")),
+        (scheme + "u:p@s.com/w" + "@" + "example.com/x", scheme + "***@example.com/x", ("p@s.com/w", "s.com/w")),
+        (
+            scheme + "alice.smith:1234/" + "@" + "example.com/path",
+            scheme + "***@example.com/path",
+            ("alice.smith:1234",),
+        ),
+        (scheme + "alice:080/" + "@" + "example.com/path", scheme + "***@example.com/path", ("alice:080",)),
+        (scheme + "alice/secret" + "@" + "example.com/x", scheme + "***@example.com/x", ("alice/secret",)),
+        (
+            scheme + "u:p" + "@" + "a.test/x," + scheme + "u:p" + "@" + "b.test/y",
+            scheme + "***@a.test/x," + scheme + "***@b.test/y",
+            ("u:p",),
+        ),
+        (
+            scheme + "example.com/ok," + scheme + "u:p" + "@" + "b.test/y",
+            scheme + "example.com/ok," + scheme + "***@b.test/y",
+            ("u:p",),
+        ),
+        (
+            scheme + "example.com/ok;" + scheme + "u:p" + "@" + "b.test/y",
+            scheme + "example.com/ok;" + scheme + "***@b.test/y",
+            ("u:p",),
+        ),
+        (
+            "proxy/" + scheme + "u:p/w" + "@" + "example.com/x",
+            "proxy/" + scheme + "***@example.com/x",
+            ("u:p/w",),
+        ),
+        (
+            scheme + "outer:pw" + "@" + "example.com/go_" + scheme + "inner:pw2" + "@" + "example.test/x",
+            scheme + "***@example.com/go_" + scheme + "***@example.test/x",
+            ("outer:pw", "inner:pw2"),
+        ),
+        (scheme + "example.com/x?access_token=SECRET_A", scheme + "example.com/x?access_token=***", ("SECRET_A",)),
+        (scheme + "example.com/x?token=SECRET_B", scheme + "example.com/x?token=***", ("SECRET_B",)),
+        (scheme + "example.com/x?access%5Ftoken=SECRET_C", scheme + "example.com/x?access%5Ftoken=***", ("SECRET_C",)),
+        (
+            scheme + "example.com/x?access%255Ftoken=SECRET_D",
+            scheme + "example.com/x?access%255Ftoken=***",
+            ("SECRET_D",),
+        ),
+        (
+            scheme + "example.com/x?a=1&api-key=SECRET_E#frag",
+            scheme + "example.com/x?a=1&api-key=***#frag",
+            ("SECRET_E",),
+        ),
+        (scheme + "[::1]:8080/@alice/repo", scheme + "[::1]:8080/@alice/repo", ()),
+        (scheme + "intranet:8080/@alice/repo", scheme + "intranet:8080/@alice/repo", ()),
+        (scheme + "example.com/v1/@alice/post", scheme + "example.com/v1/@alice/post", ()),
+        (scheme + "example.com/x?token=", scheme + "example.com/x?token=", ()),
+    ]
+    for raw, expected, forbidden_parts in cases:
+        cleaned = firerpa_mcp._sanitize_error(raw)
+        assert cleaned == expected, f"raw={raw!r} got={cleaned!r} expected={expected!r}"
+        for part in forbidden_parts:
+            assert part not in cleaned
+
+
+def test_sanitize_error_auth_header_single_and_multi_token():
+    from control.bin import firerpa_mcp
+
+    assert firerpa_mcp._sanitize_error("Authorization: single_secret") == "Authorization: ***"
+    assert firerpa_mcp._sanitize_error("Authorization: single_secret;next") == "Authorization: ***;next"
+    assert firerpa_mcp._sanitize_error("Authorization: Basic dXNlcjpwYXNz") == "Authorization: Basic ***"
+    assert firerpa_mcp._sanitize_error("Authorization: Bearer topsecret") == "Authorization: Bearer ***"
+    assert firerpa_mcp._sanitize_error("Authorization: Custom tok123") == "Authorization: *** ***"
+    assert firerpa_mcp._sanitize_error("Authorization: s1 s2") == "Authorization: *** ***"
+
+
+def test_sanitize_error_path_secrets_and_empty_path():
+    from pathlib import Path
+
+    from control.bin import firerpa_mcp
+
+    secret_path = Path("/opt/private/device-cert.pem")
+    msg = f"failed loading {secret_path}."
+    cleaned = firerpa_mcp._sanitize_error(msg, secrets=(secret_path, Path(""), Path(".")))
+    assert cleaned == "failed loading ***."
+    assert str(secret_path) not in cleaned
+
+
+def test_sanitize_error_linear_time_and_scan_truncation():
+    import time
+
+    from control.bin import firerpa_mcp
+
+    payloads = [
+        "a" * 50_000,
+        "\x1b " * 25_000,
+        "\x1b" + " " * 50_000,
+        "\x1bP" * 25_000,
+        "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+        "-----BEGIN " * 5_000,
+    ]
+    for payload in payloads:
+        t0 = time.perf_counter()
+        firerpa_mcp._sanitize_error(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"slow sanitize ({elapsed:.4f}s) for len={len(payload)}"
+
+    huge_with_boundary_url = ("x" * 65_520) + " https://" + "alice:supersecret" + "@example.com/path"
+    assert "supersecret" not in firerpa_mcp._sanitize_error(huge_with_boundary_url)
+
+    ansi_prefix_url = ("\x1b[31m" * 13_104) + " https://" + "alice:supersecret" + "@example.com/path"
+    assert "supersecret" not in firerpa_mcp._sanitize_error(ansi_prefix_url)
+
+    huge_unslashed_url = "https://" + "alice:supersecret" + ("a" * 70_000)
+    assert "supersecret" not in firerpa_mcp._sanitize_error(huge_unslashed_url)
+
+
+def test_sanitize_result_value_recursive_cycle_and_depth_guard():
+    from control.bin import firerpa_mcp
+
+    shared = ["ok\x1b[31m", 42, True, None]
+    nested = {
+        "key\x1b[31m": ("Bearer s3cr3t", {"url": "https://" + "u:p" + "@example.com/a?token=TOK"}),
+        "shared1": shared,
+        "shared2": shared,
+    }
+    cleaned = firerpa_mcp._sanitize_result_value(nested)
+    assert cleaned == {
+        "key": ("Bearer ***", {"url": "https://***@example.com/a?token=***"}),
+        "shared1": ["ok", 42, True, None],
+        "shared2": ["ok", 42, True, None],
+    }
+    assert isinstance(cleaned["key"], tuple)
+
+    cyc: list[object] = ["ok\x1b[31m"]
+    cyc.append(cyc)
+    assert firerpa_mcp._sanitize_result_value(cyc) == ["ok", "[cycle]"]
+
+    deep: object = "leaf\x1b[31m"
+    for _ in range(40):
+        deep = [deep]
+    res_deep = firerpa_mcp._sanitize_result_value(deep)
+    cur = res_deep
+    for _ in range(firerpa_mcp._MAX_RESULT_DEPTH):
+        assert isinstance(cur, list)
+        cur = cur[0]
+    assert cur == "[truncated]"
