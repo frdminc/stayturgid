@@ -149,6 +149,22 @@ def test_get_fleet_handles_resolved_env_errors(monkeypatch: pytest.MonkeyPatch, 
     assert "Failed to resolve ansible context" in records[0][1]
 
 
+@pytest.mark.parametrize("exc", [RuntimeError("args boom"), OSError("args missing"), ValueError("args bad")])
+def test_get_fleet_handles_inventory_args_errors(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
+    records = _captured_logs(monkeypatch)
+    ctx = _fake_context()
+    ctx.inventory_args.side_effect = exc
+    monkeypatch.setattr(firerpa_fleet, "resolve_ansible_context", lambda _root: ctx)
+    monkeypatch.setattr(firerpa_fleet, "resolved_env", lambda _root: {"ANSIBLE_CONFIG": "ansible.cfg"})
+
+    with mock.patch("subprocess.run") as run_mock:
+        assert get_fleet() == []
+
+    run_mock.assert_not_called()
+    assert len(records) == 1
+    assert "Failed to resolve ansible context" in records[0][1]
+
+
 @pytest.mark.parametrize(
     "exc",
     [
@@ -193,6 +209,11 @@ def test_get_fleet_rejects_non_str_and_oversized_stdout(monkeypatch: pytest.Monk
         "{not json",
         "[]",
         "[" * 2000 + "]" * 2000,
+        '{"stayturgid": {"hosts": ["s24"]}, "_meta": {"hostvars": {"s24": {"ansible_host": "100.1.1.1", "ansible_host": "100.9.9.9"}}}}',
+        '{"stayturgid": {"hosts": []}, "stayturgid": {"hosts": ["s24"]}}',
+        '{"stayturgid": {"hosts": ["s24"]}, "x": NaN}',
+        '{"stayturgid": {"hosts": ["s24"]}, "x": Infinity}',
+        '{"stayturgid": {"hosts": ["s24"]}, "x": -Infinity}',
     ],
 )
 def test_get_fleet_rejects_bad_json_payloads(monkeypatch: pytest.MonkeyPatch, stdout: str) -> None:
@@ -254,6 +275,31 @@ def test_get_fleet_children_fallback_dedup_and_skips_invalid_groups(monkeypatch:
         fleet = get_fleet()
 
     assert [target.alias for target in fleet] == ["s24", "p7a", "hd8"]
+
+
+def test_get_fleet_deduplicates_whitespace_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_ansible_context(monkeypatch)
+    _captured_logs(monkeypatch)
+    payload = {
+        "stayturgid": {"hosts": ["s24", " s24 "]},
+        "_meta": {
+            "hostvars": {
+                "s24": {"ansible_host": "100.1.1.1"},
+                " s24 ": {"ansible_host": "100.1.1.2"},
+            }
+        },
+    }
+    with mock.patch("subprocess.run", return_value=_ok_result(json.dumps(payload))):
+        fleet = get_fleet()
+    assert [(t.alias, t.ip) for t in fleet] == [("s24", "100.1.1.1")]
+
+    fallback_payload = {
+        "stayturgid": {"hosts": [" s24 ", "s24"]},
+        "_meta": {"hostvars": {"s24": {"ansible_host": "100.1.1.1"}}},
+    }
+    with mock.patch("subprocess.run", return_value=_ok_result(json.dumps(fallback_payload))):
+        fleet = get_fleet()
+    assert [(t.alias, t.ip) for t in fleet] == [("s24", "100.1.1.1")]
 
 
 def test_get_fleet_skips_invalid_aliases_and_keeps_valid_siblings(monkeypatch: pytest.MonkeyPatch) -> None:

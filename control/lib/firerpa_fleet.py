@@ -4,6 +4,7 @@ import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 from control.lib.ansible_context import resolve_ansible_context, resolved_env
 from control.lib.site_logging import WARNING, log
@@ -101,17 +102,31 @@ def _as_bool(value: object, default: bool) -> bool:
     return default
 
 
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def get_fleet() -> list[FirerpaTarget]:
     try:
         context = resolve_ansible_context(REPO_ROOT)
         env = resolved_env(REPO_ROOT)
+        inventory_args = context.inventory_args()
     except (OSError, ValueError, RuntimeError) as e:
         _log(WARNING, f"Failed to resolve ansible context: {e}")
         return []
 
     try:
         result = subprocess.run(
-            ["ansible-inventory", "--list", *context.inventory_args()],
+            ["ansible-inventory", "--list", *inventory_args],
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -141,7 +156,11 @@ def get_fleet() -> list[FirerpaTarget]:
         return []
 
     try:
-        inv = json.loads(stdout)
+        inv = json.loads(
+            stdout,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+        )
     except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as e:
         _log(WARNING, f"Failed to decode inventory JSON: {e}")
         return []
@@ -173,13 +192,13 @@ def get_fleet() -> list[FirerpaTarget]:
                     raw_hosts.extend(child_hosts)
 
     hosts: list[str] = []
-    seen: set[str] = set()
+    seen_raw: set[str] = set()
     for item in raw_hosts:
         if not isinstance(item, str):
             _log(WARNING, f"Skipping non-string host entry in inventory: {type(item).__name__}")
             continue
-        if item not in seen:
-            seen.add(item)
+        if item not in seen_raw:
+            seen_raw.add(item)
             hosts.append(item)
 
     meta = inv.get("_meta")
@@ -187,13 +206,17 @@ def get_fleet() -> list[FirerpaTarget]:
     hostvars = raw_hostvars if isinstance(raw_hostvars, dict) else {}
 
     fleet: list[FirerpaTarget] = []
+    seen_aliases: set[str] = set()
     for host in hosts:
         alias = _valid_endpoint_token(host)
         if alias is None:
             _log(WARNING, f"Skipping invalid host alias in inventory: {host!r}")
             continue
+        if alias in seen_aliases:
+            continue
+        seen_aliases.add(alias)
 
-        variables = hostvars.get(host, {})
+        variables = hostvars[host] if host in hostvars else hostvars.get(alias, {})
         if variables is None:
             variables = {}
         elif not isinstance(variables, dict):
