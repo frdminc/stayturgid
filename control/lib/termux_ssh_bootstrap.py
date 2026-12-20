@@ -32,6 +32,9 @@ SSH_PROBE_TIMEOUT_S = 15
 ADB_TIMEOUT_S = 30
 # `pkg install openssh` runs through _run_command and can take minutes.
 BOOTSTRAP_CMD_TIMEOUT_S = 900
+# Hard caps on fallback bootstrap.yml preparation and execution.
+BOOTSTRAP_GALAXY_TIMEOUT_SEC = 180
+BOOTSTRAP_PLAYBOOK_TIMEOUT_SEC = 600
 
 # IdentityAgent=none + IdentitiesOnly=yes: never reach the 1Password agent (Touch ID prompt
 # for unrelated keys, e.g. vps-primary, t2e 2026-10-17); bare-IP/localhost targets match no Host block.
@@ -297,23 +300,44 @@ def run_bootstrap_playbook(
     playbook = repo_root / "ansible" / "playbooks" / "fleet" / "bootstrap.yml"
     req = requirements or repo_root / "ansible" / "requirements.yml"
     coll = context.collections_path
-    env = resolved_env(repo_root, context=context)
-    subprocess.run(
-        [
-            "ansible-galaxy",
-            "collection",
-            "install",
-            "-r",
-            str(req),
-            "-p",
-            str(coll),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        cwd=repo_root,
-    )
+    env = dict(resolved_env(repo_root, context=context))
+    try:
+        subprocess.run(
+            [
+                "ansible-galaxy",
+                "collection",
+                "install",
+                "-r",
+                str(req),
+                "-p",
+                str(coll),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            cwd=repo_root,
+            timeout=BOOTSTRAP_GALAXY_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: ansible-galaxy did not finish within {BOOTSTRAP_GALAXY_TIMEOUT_SEC}s", file=sys.stderr)
+        return 124
+    except OSError as exc:
+        print(f"ERROR: failed to run ansible-galaxy: {exc}", file=sys.stderr)
+        return 1
     cmd = secretspec_run("ansible-playbook", str(playbook))
     # Same inventory the hosts were validated against, even if ANSIBLE_INVENTORY is exported.
     cmd.extend(context.inventory_args())
     cmd.extend(["--limit", ",".join(hosts)])
-    return subprocess.run(cmd, env=env, cwd=repo_root).returncode
+    try:
+        return subprocess.run(
+            cmd,
+            env=env,
+            cwd=repo_root,
+            timeout=BOOTSTRAP_PLAYBOOK_TIMEOUT_SEC,
+            check=False,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: bootstrap.yml did not finish within {BOOTSTRAP_PLAYBOOK_TIMEOUT_SEC}s", file=sys.stderr)
+        return 124
+    except OSError as exc:
+        print(f"ERROR: failed to run {cmd[0] if cmd else 'ansible-playbook'}: {exc}", file=sys.stderr)
+        return 1
