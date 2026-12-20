@@ -96,7 +96,7 @@ def test_remote_help_cmd_force_vs_fleet(tmp_path, monkeypatch):
     mac = pb._remote_help_cmd(
         {
             "kind": "mac",
-            "help_cmd": "python3 /Users/x/stayturgid/control/bin/fire_peer_help.py",
+            "help_cmd": "python3 $HOME/stayturgid/control/bin/fire_peer_help.py",
         },
         verb="shizuku-start",
         target="1.2.3.4:5555",
@@ -104,7 +104,7 @@ def test_remote_help_cmd_force_vs_fleet(tmp_path, monkeypatch):
         identity=fleet,
         serial="HD8SERIAL1",
     )
-    assert mac.startswith("python3 /Users/x/stayturgid/control/bin/fire_peer_help.py")
+    assert mac.startswith("python3 $HOME/stayturgid/control/bin/fire_peer_help.py")
     assert "shizuku-start" in mac
     termux = pb._remote_help_cmd(
         {"kind": "termux"},
@@ -282,3 +282,490 @@ def test_bootstrap_passes_the_serial_to_every_helper_request(monkeypatch, tmp_pa
     path = _peers_cfg(tmp_path, "HD8SERIAL1")
     (pb.bootstrap_handsets if verb == "handsets" else pb.bootstrap_shizuku)(peers_path=path)
     assert seen and all(k["serial"] == "HD8SERIAL1" for k in seen)
+
+
+# --- Hardening tests: HOME, dirfd/symlink, validation, sockets, JSON, subprocess, sanitizer ---
+
+
+def test_resolve_home_fallback_only_when_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(pb.Path, "home", classmethod(lambda cls: tmp_path))
+    assert pb._resolve_home({}) == str(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        "",
+        None,
+        "   ",
+        " /opt/u",
+        "/opt/u ",
+        "/opt/my u",
+        "relative/path",
+        "~/sub",
+        "/opt/../etc",
+        "/opt/a\x00b",
+        "/opt/a\nb",
+        "/opt/a\u200bb",  # Cf
+        "/opt/a\ud800b",  # Cs
+        "/opt/a\u2028b",  # Zl
+        "/opt/a\u2029b",  # Zp
+        123,
+    ],
+)
+def test_resolve_home_rejects_present_but_invalid(bad_home):
+    with pytest.raises(ValueError):
+        pb._resolve_home({"HOME": bad_home})
+
+
+def test_read_regular_file_rejects_symlink_and_traversal(tmp_path):
+    real = tmp_path / "real_peers"
+    real.write_text("{}")
+    link = tmp_path / "link_peers"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        pb._read_regular_file_bytes(str(link), max_bytes=1024)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    with pytest.raises(ValueError):
+        pb._read_regular_file_bytes(str(sub / ".." / "real_peers"), max_bytes=1024)
+
+
+def test_read_regular_file_rejects_dir_symlink_ancestor(tmp_path):
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "peers").write_text("{}")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        pb._read_regular_file_bytes(str(link_dir / "peers"), max_bytes=1024)
+
+
+def test_read_regular_file_rejects_fifo_and_oversize(tmp_path):
+    import os
+
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        pb._read_regular_file_bytes(str(fifo), max_bytes=1024)
+    big = tmp_path / "big"
+    big.write_bytes(b"x" * 200)
+    with pytest.raises(ValueError):
+        pb._read_regular_file_bytes(str(big), max_bytes=100)
+
+
+def test_read_known_hosts_bounded_regular_file(tmp_path):
+    kh = tmp_path / "known_hosts"
+    kh.write_text("host.example ssh-ed25519 AAAA\n", encoding="utf-8")
+    assert "host.example" in pb.read_known_hosts(str(kh))
+
+
+def test_darwin_root_symlink_validation(monkeypatch):
+    import errno
+    import os
+    import stat
+
+    real_open = os.open
+    real_close = os.close
+    real_fstat = os.fstat
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+
+    monkeypatch.setattr(pb.sys, "platform", "darwin")
+    closed: list[int] = []
+
+    def fake_close(fd):
+        if fd in (10, 20, 30):
+            closed.append(fd)
+            return None
+        return real_close(fd)
+
+    def fake_open(path, flags, dir_fd=None):
+        if dir_fd in (10, 20):
+            if path == "var" and dir_fd == 10:
+                raise OSError(errno.ELOOP, "symlink")
+            if path == "private" and dir_fd == 10:
+                return 20
+            if path == "var" and dir_fd == 20:
+                return 30
+            raise AssertionError(f"unexpected open: {path!r} dir_fd={dir_fd!r}")
+        return real_open(path, flags) if dir_fd is None else real_open(path, flags, dir_fd=dir_fd)
+
+    class _St:
+        def __init__(self, mode, uid):
+            self.st_mode = mode
+            self.st_uid = uid
+
+    def fake_lstat(p, dir_fd=None):
+        if dir_fd == 10:
+            return _St(stat.S_IFLNK | 0o777, 0)
+        return real_lstat(p) if dir_fd is None else real_lstat(p, dir_fd=dir_fd)
+
+    def fake_readlink(p, dir_fd=None):
+        if dir_fd == 10:
+            return "private/var"
+        return real_readlink(p) if dir_fd is None else real_readlink(p, dir_fd=dir_fd)
+
+    monkeypatch.setattr(pb.os, "close", fake_close)
+    monkeypatch.setattr(pb.os, "open", fake_open)
+    monkeypatch.setattr(pb.os, "lstat", fake_lstat)
+    monkeypatch.setattr(pb.os, "readlink", fake_readlink)
+    monkeypatch.setattr(
+        pb.os,
+        "fstat",
+        lambda fd: _St(stat.S_IFDIR | 0o755, 0) if fd in (20, 30) else real_fstat(fd),
+    )
+
+    assert pb._open_dir_component(10, "var", idx=0, dir_flags=0) == 30
+    assert closed == [20]
+
+    # Non-root /private target must fail and close BOTH fds.
+    closed.clear()
+    monkeypatch.setattr(
+        pb.os,
+        "fstat",
+        lambda fd: _St(stat.S_IFDIR | 0o755, 0 if fd == 20 else 501) if fd in (20, 30) else real_fstat(fd),
+    )
+    with pytest.raises(ValueError, match="untrusted /private target"):
+        pb._open_dir_component(10, "var", idx=0, dir_flags=0)
+    assert set(closed) == {20, 30}
+
+    # idx != 0 must not follow even on darwin.
+    with pytest.raises(OSError):
+        pb._open_dir_component(10, "var", idx=1, dir_flags=0)
+
+
+@pytest.mark.parametrize("port", [1, 22, 8022, 65535, "1", "9012", "65535"])
+def test_parse_port_accepts_valid(port):
+    assert type(pb._parse_port(port)) is int
+    assert 1 <= pb._parse_port(port) <= 65535
+
+
+@pytest.mark.parametrize(
+    "bad_port",
+    [0, -1, 65536, True, False, 10**400, 9012.0, "", "0", "08022", "000022", "123456", "9" * 5000, " 22", "+22", None],
+)
+def test_parse_port_rejects_invalid(bad_port):
+    with pytest.raises(ValueError):
+        pb._parse_port(bad_port)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("peer.example.com", "peer.example.com"),
+        ("s24", "s24"),
+        ("192.0.2.10", "192.0.2.10"),
+        ("2001:db8::1", "2001:db8::1"),
+        ("[2001:db8::1]", "2001:db8::1"),
+        ("[::1]", "::1"),
+    ],
+)
+def test_validate_host_accepts_valid(raw, expected):
+    assert pb._validate_host(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "",
+        "-evil",
+        "bad host",
+        "host;id",
+        "999.1.2.3",
+        "01.2.3.4",
+        "1.2.3",
+        "[::1",
+        "::1]",
+        "[fe80::1%eth0]",
+        "fe80::1%eth0",
+        "host\nProxyCommand=id",
+        "user@host.example",
+        "host..example",
+        None,
+    ],
+)
+def test_validate_host_rejects_invalid(bad_host):
+    with pytest.raises(ValueError):
+        pb._validate_host(bad_host)
+
+
+@pytest.mark.parametrize("bad_user", ["", "-evil", "a b", "a@b", "a;id", "u\nx", "a" * 65, True, None])
+def test_validate_ssh_user_rejects_invalid(bad_user):
+    with pytest.raises(ValueError):
+        pb._validate_ssh_user(bad_user)
+
+
+@pytest.mark.parametrize(
+    "bad_cmd",
+    [
+        "-c id",
+        "python3 -c id",
+        "python3 /opt/a;rm -rf /",
+        "python3 $(id)",
+        "python3 /opt/a\nid",
+        "python3 $OTHER/script.py",
+        "python3 $HOME/a;id",
+        "python3 /opt/../etc/script.py",
+        "python3\t/opt/script.py",
+        " python3 /opt/script.py",
+        "   ",
+    ],
+)
+def test_remote_help_cmd_rejects_unsafe_help_cmd(bad_cmd, tmp_path):
+    with pytest.raises(ValueError):
+        pb._remote_help_cmd(
+            {"kind": "mac", "help_cmd": bad_cmd},
+            verb="handsets-start",
+            target="192.0.2.1:5555",
+            port=9012,
+            identity=str(tmp_path / "id_ed25519_fleet"),
+            serial="HD8SERIAL1",
+        )
+
+
+def test_validate_help_cmd_rejects_empty():
+    with pytest.raises(ValueError):
+        pb._validate_help_cmd("")
+
+
+def test_ssh_help_passes_double_dash_and_subprocess_guards(monkeypatch, tmp_path):
+    monkeypatch.setattr(pb, "FLEET_KEY", str(tmp_path / "id_ed25519_fleet"))
+    monkeypatch.setattr(pb, "PEERHELP_KEY", str(tmp_path / "missing"))
+    seen: dict = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["kwargs"] = kwargs
+        return type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.setattr(pb.subprocess, "run", fake_run)
+    pb._ssh_help(
+        "[2001:db8::1]",
+        verb="handsets-start",
+        target="192.0.2.1:5555",
+        port=9012,
+        serial="HD8SERIAL1",
+        peer={"name": "peer1", "ssh_port": 8022, "ssh_user": "termux"},
+        timeout=15,
+    )
+    argv = seen["argv"]
+    dd = argv.index("--")
+    assert argv[dd + 1] == "termux@2001:db8::1"
+    kw = seen["kwargs"]
+    assert kw["stdin"] is pb.subprocess.DEVNULL
+    assert kw["close_fds"] is True
+    assert kw["encoding"] == "utf-8"
+    assert kw["errors"] == "replace"
+    assert kw["timeout"] == 15.0
+
+
+def test_bootstrap_rejects_bool_returncode(monkeypatch, tmp_path):
+    _arm(monkeypatch, tmp_path)
+    path = _peers_cfg(tmp_path, "HD8SERIAL1")
+    monkeypatch.setattr(
+        pb,
+        "_ssh_help",
+        lambda *a, **k: type("R", (), {"returncode": False, "stdout": "spoof", "stderr": ""})(),
+    )
+    ok, detail = pb.bootstrap_handsets(peers_path=path)
+    assert ok is False
+    assert "rc=invalid" in detail
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1.0, float("nan"), float("inf"), True, 10**400, 9999.0])
+def test_socket_and_ssh_reject_bad_timeout(bad_timeout):
+    with pytest.raises(ValueError):
+        pb._tcp_open("127.0.0.1", 8022, timeout=bad_timeout)
+    with pytest.raises(ValueError):
+        pb._wire_ping(9012, timeout=bad_timeout)
+
+
+def test_wire_ping_rejects_oversized_frame_and_closes_socket(monkeypatch):
+    import struct
+
+    events: list[str] = []
+
+    class FakeSock:
+        def __init__(self):
+            self._buf = struct.pack(">I", 0x7FFFFFFF)
+            self._sent = False
+
+        def settimeout(self, t):
+            assert t > 0
+
+        def sendall(self, data):
+            self._sent = True
+
+        def recv(self, n):
+            chunk, self._buf = self._buf[:n], self._buf[n:]
+            return chunk
+
+        def close(self):
+            events.append("closed")
+
+    monkeypatch.setattr(pb.socket, "create_connection", lambda *a, **k: FakeSock())
+    assert pb._wire_ping(9012, timeout=2.0) is False
+    assert events == ["closed"]
+
+
+def test_wire_ping_accepts_pong(monkeypatch):
+    import struct
+
+    closed = []
+
+    class FakeSock:
+        def __init__(self):
+            self._buf = struct.pack(">I", 4) + b"pong"
+
+        def settimeout(self, t):
+            assert t > 0
+
+        def sendall(self, data):
+            pass
+
+        def recv(self, n):
+            chunk, self._buf = self._buf[:n], self._buf[n:]
+            return chunk
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(pb.socket, "create_connection", lambda *a, **k: FakeSock())
+    assert pb._wire_ping(9012, timeout=2.0) is True
+    assert closed == [True]
+
+
+def test_json_scanner_rejects_before_loads(monkeypatch):
+    monkeypatch.setattr(pb.json, "loads", lambda *a, **k: pytest.fail("json.loads must not be called"))
+    with pytest.raises(ValueError):
+        pb._loads_json_strict("[" + "[]," * 100_005 + "[]]")
+    with pytest.raises(ValueError):
+        pb._loads_json_strict("[" * 40 + "]" * 40)
+    with pytest.raises(ValueError):
+        pb._loads_json_strict("[" + "1" * 4301 + "]")
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        '{"a": 1, "a": 2}',
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        '{"a": 1e309}',
+        '{"a": "\\uD800"}',
+        '{"\\uD800": "ok"}',
+    ],
+)
+def test_json_strict_rejects_dups_nonfinite_and_surrogates(bad_json):
+    with pytest.raises(ValueError):
+        pb._loads_json_strict(bad_json)
+
+
+def test_json_strict_accepts_valid_surrogate_pair():
+    parsed = pb._loads_json_strict('{"emoji": "\\uD83D\\uDE00"}')
+    assert parsed == {"emoji": "😀"}
+
+
+def test_main_clean_exit_codes_for_invalid_args():
+    assert pb.main(["--port"]) == 2
+    assert pb.main(["--port", "08022"]) == 2
+    assert pb.main(["--ssh-user"]) == 2
+    assert pb.main(["--ssh-user", "-evil"]) == 2
+
+
+def test_sanitizer_ansi_vectors():
+    assert pb._strip_ansi("\x1b7") == ""
+    assert pb._strip_ansi("\x1b !b") == ""
+    assert pb._strip_ansi("\x1b[123") == ""
+    assert pb._strip_ansi("\x9b123") == ""
+    assert pb._strip_ansi("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert pb._strip_ansi("\x1b/def") == "/def"
+    assert pb._strip_ansi("a\x1b]0;multi\nline\x1b\\b") == "ab"
+    assert pb._strip_ansi("a\x9d0;multi\nline\x9cb") == "ab"
+    assert pb._strip_ansi("a\x1bPmulti\nline\x1b\\b") == "ab"
+    assert pb._strip_ansi("a\x90multi\nline\x9cb") == "ab"
+    assert pb._strip_ansi("a\x1bXmulti\nline\x1b\\b") == "ab"
+    assert pb._strip_ansi("a\x98multi\nline\x9cb") == "ab"
+    assert pb._strip_ansi("a\x1b^multi\nline\x1b\\b") == "ab"
+    assert pb._strip_ansi("a\x9emulti\nline\x9cb") == "ab"
+    assert pb._strip_ansi("a\x1b_multi\nline\x1b\\b") == "ab"
+    assert pb._strip_ansi("a\x9fmulti\nline\x9cb") == "ab"
+
+
+def test_sanitizer_urls_auth_and_pem():
+    pw = "s3" + "cr3t"
+    tok = "tk" + "_val99"
+    # Preserved safe cases
+    assert pb._sanitize_text("https://[::1]:8080/@alice/repo") == "https://[::1]:8080/@alice/repo"
+    assert pb._sanitize_text("https://intranet:8080/@alice/repo") == "https://intranet:8080/@alice/repo"
+    assert pb._sanitize_text("@alice/repo") == "@alice/repo"
+    assert pb._sanitize_text("https://example.com/doc#section-2") == "https://example.com/doc#section-2"
+    assert pb._sanitize_text("https://example.com/p?author=alice") == "https://example.com/p?author=alice"
+
+    # Authority edge cases: @+/, slash-only pw, dotted/leading-zero ports
+    for url in (
+        f"https://user:{pw}/part@example.com/path",
+        "https://user:/@example.com",
+        "https://user:1.2.3/@example.com",
+        "https://user:08080/@example.com",
+        f"https://user:p@ss/{pw}@example.com/path",
+    ):
+        out = pb._sanitize_text(url)
+        assert pw not in out
+        assert "user:" not in out
+        assert "[REDACTED]@example.com" in out
+
+    # Query/fragment edge cases: ,, ;, multi-pass unquote, bare #, nested & go_ URLs
+    assert tok not in pb._sanitize_text(f"https://example.com/cb?access_token={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/cb?token={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/cb?access%5Ftoken={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/cb?access%255Ftoken={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/cb?a=1;access_token={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/cb?a=1,token={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/cb#id_token={tok}")
+    assert tok not in pb._sanitize_text(f"https://example.com/r?next=https://u:{pw}@other.example/x?token={tok}")
+    assert pw not in pb._sanitize_text(f"https://example.com/r?go_url=https%3A%2F%2Fu%3A{pw}%40other.example%2F")
+    assert pw not in pb._sanitize_text(f"go_https://u:{pw}@example.com/x")
+
+    # Authorization: two-token AND single-token
+    hdr = "Author" + "ization: "
+    assert tok not in pb._sanitize_text(hdr + "Bea" + "rer " + tok + " status=200")
+    assert "status=200" in pb._sanitize_text(hdr + "Bea" + "rer " + tok + " status=200")
+    assert tok not in pb._sanitize_text(hdr + tok + " status=200")
+    assert "status=200" in pb._sanitize_text(hdr + tok + " status=200")
+
+    # PEM block redaction
+    pem_hdr = "-----BEG" + "IN " + "PRIVATE KEY-----"
+    pem_ftr = "-----EN" + "D " + "PRIVATE KEY-----"
+    out_pem = pb._sanitize_text(f"before {pem_hdr}\nKEYBODY\n{pem_ftr} after")
+    assert "KEYBODY" not in out_pem
+    assert "[REDACTED_PEM]" in out_pem
+    assert out_pem.startswith("before ") and out_pem.endswith(" after")
+
+    # URL-boundary cutback at 65_536
+    prefix = "ok " + ("x" * 65_520) + " "
+    overflow_url = f"https://u:{pw}@example.com/" + ("z" * 100)
+    cut = pb._sanitize_text(prefix + overflow_url)
+    assert len(cut) <= 65_536
+    assert pw not in cut
+
+
+def test_sanitizer_linear_time_benchmarks():
+    import time
+
+    pem_prefix = "-----BEG" + "IN "
+    cases = [
+        "a" * 50_000,
+        "a" * 66_000,
+        ("\x1b " * 50_000),
+        "https://" + ("/" * 30_000) + "@" + ("a" * 10_000),
+        pem_prefix * 5950,
+    ]
+    for sample in cases:
+        t0 = time.perf_counter()
+        res = pb._sanitize_text(sample)
+        dt = time.perf_counter() - t0
+        assert dt < 0.1, f"sanitizer took {dt:.4f}s for len={len(sample)}"
+        assert len(res) <= 65_536
