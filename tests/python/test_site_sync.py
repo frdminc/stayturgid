@@ -803,3 +803,558 @@ def test_site_sync_missing_tendcf_public_does_not_create_private_companion(tmp_p
         raise AssertionError("expected SiteSyncError for missing site directory")
 
     assert not missing_root.exists()
+
+
+# --- Hardening: symlink / dirfd / macOS alias / atomic perms ---------------
+
+
+def test_symlinked_manifest_and_version_rejected(tmp_path: Path) -> None:
+    real_manifest = tmp_path / "real-manifest.yml"
+    real_manifest.write_text((ROOT / "control/site_contract/sync_manifest.yml").read_text(encoding="utf-8"))
+    link_manifest = tmp_path / "link-manifest.yml"
+    link_manifest.symlink_to(real_manifest)
+    try:
+        ss.load_manifest(link_manifest)
+    except ss.SiteSyncError as exc:
+        assert "symlink" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for symlinked manifest")
+
+    fake_product = tmp_path / "fake-product"
+    fake_product.mkdir()
+    real_version = tmp_path / "version.json"
+    real_version.write_text('{"version": "1.2.3"}\n', encoding="utf-8")
+    (fake_product / "version.json").symlink_to(real_version)
+    try:
+        ss.load_product_version(fake_product)
+    except ss.SiteSyncError as exc:
+        assert "symlink" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for symlinked version.json")
+
+
+def test_symlinked_generated_file_and_dir_rejected(tmp_path: Path) -> None:
+    dest = _init_site(tmp_path)
+    assert _run_api(dir_path=str(dest), mode="apply")[0] == ss.EXIT_OK
+
+    target = dest / "generated/stayturgid/README.md"
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside\n", encoding="utf-8")
+    target.unlink()
+    target.symlink_to(outside)
+
+    code, _, stderr = _run_api(dir_path=str(dest), mode="apply", force_generated=True)
+    assert code == ss.EXIT_PRECONDITION
+    assert "symlink" in stderr.lower()
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+
+    # Symlinked intermediate directory under generated/
+    target.unlink()
+    frag_dir = dest / "generated/stayturgid/fragments"
+    shutil.rmtree(frag_dir)
+    real_frag = tmp_path / "real-frags"
+    real_frag.mkdir()
+    frag_dir.symlink_to(real_frag, target_is_directory=True)
+    code2, _, stderr2 = _run_api(dir_path=str(dest), mode="dry-run")
+    assert code2 == ss.EXIT_PRECONDITION
+    assert "symlink" in stderr2.lower()
+
+
+def test_product_file_filter_rejects_symlink_and_backslash(tmp_path: Path) -> None:
+    product = tmp_path / "product"
+    product.mkdir()
+    outside = tmp_path / "outside.yml"
+    outside.write_text("secret: value\n", encoding="utf-8")
+    (product / "link.yml").symlink_to(outside)
+
+    tpl_link = tmp_path / "link.j2"
+    tpl_link.write_text("{{ 'link.yml' | product_file }}", encoding="utf-8")
+    try:
+        ss._render_template(tpl_link, {}, product_root_path=product)
+    except ss.SiteSyncError as exc:
+        assert "symlink" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for symlinked product_file")
+
+    tpl_bs = tmp_path / "bs.j2"
+    tpl_bs.write_text("{{ 'sub\\\\data.yml' | product_file }}", encoding="utf-8")
+    try:
+        ss._render_template(tpl_bs, {}, product_root_path=product)
+    except ss.SiteSyncError as exc:
+        assert "escapes product root" in str(exc)
+    else:
+        raise AssertionError("expected SiteSyncError for backslash product_file")
+
+
+def test_apply_writes_0600_files_0700_dirs_and_leaves_no_temp_files(tmp_path: Path) -> None:
+    dest = _init_site(tmp_path)
+    gen_dir = dest / "generated/stayturgid"
+    if gen_dir.exists():
+        shutil.rmtree(gen_dir)
+    code, _, stderr = _run_api(dir_path=str(dest), mode="apply")
+    assert code == ss.EXIT_OK, stderr
+
+    assert (gen_dir.stat().st_mode & 0o777) == 0o700
+    assert ((gen_dir / "fragments").stat().st_mode & 0o777) == 0o700
+    assert ((dest / LOCKFILE).stat().st_mode & 0o777) == 0o600
+    assert ((gen_dir / "README.md").stat().st_mode & 0o777) == 0o600
+    leftovers = list(gen_dir.rglob(".site-sync-*.tmp"))
+    assert leftovers == []
+
+
+def test_open_dir_nofollow_macos_root_alias_policy(monkeypatch) -> None:
+    import errno as errno_mod
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    def _run_case(*, platform: str, path: str, link_uid: int, target: str, priv_uid: int, tgt_uid: int) -> None:
+        fake_root_fd = 100
+        fake_priv_fd = 101
+        fake_var_fd = 102
+        fake_sub_fd = 103
+        closed: list[int] = []
+
+        def fake_open(name, flags, dir_fd=None):
+            if name == "/" and dir_fd is None:
+                return fake_root_fd
+            if name == "var" and dir_fd == fake_root_fd:
+                raise OSError(errno_mod.ELOOP, "Too many levels of symbolic links")
+            if name == "private" and dir_fd == fake_root_fd:
+                return fake_priv_fd
+            if name == "var" and dir_fd == fake_priv_fd:
+                return fake_var_fd
+            if name == "sub" and dir_fd in {fake_var_fd, fake_root_fd}:
+                return fake_sub_fd
+            raise FileNotFoundError(name)
+
+        def fake_lstat(name, dir_fd=None):
+            if name == "var" and dir_fd == fake_root_fd:
+                return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o755, st_uid=link_uid)
+            if name == "sub":
+                return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o755, st_uid=link_uid)
+            raise FileNotFoundError(name)
+
+        def fake_readlink(name, dir_fd=None):
+            return target
+
+        def fake_fstat(fd):
+            if fd == fake_priv_fd:
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=priv_uid)
+            if fd == fake_var_fd:
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=tgt_uid)
+            return SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=0)
+
+        def fake_close(fd):
+            closed.append(fd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ss.sys, "platform", platform)
+            mp.setattr(ss.os, "open", fake_open)
+            mp.setattr(ss.os, "lstat", fake_lstat)
+            mp.setattr(ss.os, "readlink", fake_readlink)
+            mp.setattr(ss.os, "fstat", fake_fstat)
+            mp.setattr(ss.os, "close", fake_close)
+            fd = ss._open_dir_nofollow(Path(path), label="test")
+            assert fd == fake_sub_fd
+            ss._safe_close(fd)
+        assert fake_priv_fd in closed
+        assert fake_root_fd in closed
+
+    # Allowed on darwin at idx == 0 when root-owned /var -> private/var
+    _run_case(platform="darwin", path="/var/sub", link_uid=0, target="private/var", priv_uid=0, tgt_uid=0)
+
+    # Disallowed on non-darwin, non-root uid, wrong target, or non-root /private
+    bad_cases: list[dict[str, object]] = [
+        dict(platform="linux", path="/var/sub", link_uid=0, target="private/var", priv_uid=0, tgt_uid=0),
+        dict(platform="darwin", path="/var/sub", link_uid=501, target="private/var", priv_uid=0, tgt_uid=0),
+        dict(platform="darwin", path="/var/sub", link_uid=0, target="evil/var", priv_uid=0, tgt_uid=0),
+        dict(platform="darwin", path="/var/sub", link_uid=0, target="private/var", priv_uid=501, tgt_uid=0),
+        dict(platform="darwin", path="/var/sub", link_uid=0, target="private/var", priv_uid=0, tgt_uid=501),
+    ]
+    for kwargs in bad_cases:
+        try:
+            _run_case(
+                platform=str(kwargs["platform"]),
+                path=str(kwargs["path"]),
+                link_uid=int(str(kwargs["link_uid"])),
+                target=str(kwargs["target"]),
+                priv_uid=int(str(kwargs["priv_uid"])),
+                tgt_uid=int(str(kwargs["tgt_uid"])),
+            )
+        except ss.SiteSyncError:
+            pass
+        else:
+            raise AssertionError(f"expected SiteSyncError for {kwargs}")
+
+
+def test_open_dir_nofollow_rejects_macos_alias_at_nonzero_index(monkeypatch) -> None:
+    import errno as errno_mod
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    def fake_open(name, flags, dir_fd=None):
+        if name == "/" and dir_fd is None:
+            return 200
+        if name == "outer" and dir_fd == 200:
+            return 201
+        if name == "var" and dir_fd == 201:
+            raise OSError(errno_mod.ELOOP, "Too many levels of symbolic links")
+        raise FileNotFoundError(name)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ss.sys, "platform", "darwin")
+        mp.setattr(ss.os, "open", fake_open)
+        mp.setattr(ss.os, "fstat", lambda fd: SimpleNamespace(st_mode=stat_mod.S_IFDIR | 0o755, st_uid=0))
+        mp.setattr(ss.os, "close", lambda fd: None)
+        try:
+            ss._open_dir_nofollow(Path("/outer/var"), label="test")
+        except ss.SiteSyncError as exc:
+            assert "symlink" in str(exc).lower()
+        else:
+            raise AssertionError("expected SiteSyncError for idx > 0 symlink on darwin")
+
+
+def test_oversized_version_json_and_non_file_lockfile_rejected(tmp_path: Path) -> None:
+    fake_product = tmp_path / "product"
+    fake_product.mkdir()
+    (fake_product / "version.json").write_text('{"version": "' + ("a" * 70_000) + '"}', encoding="utf-8")
+    try:
+        ss.load_product_version(fake_product)
+    except ss.SiteSyncError as exc:
+        assert "maximum size" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for oversized version.json")
+
+    dest = _init_site(tmp_path)
+    lock_dir = dest / LOCKFILE
+    lock_dir.mkdir(parents=True)
+    try:
+        ss.load_lockfile(dest)
+    except ss.SiteSyncError as exc:
+        assert "directory" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for directory lockfile")
+
+
+def test_symlinked_dot_git_rejected_in_site_deploy_name(tmp_path: Path) -> None:
+    site = tmp_path / "site-dotgit"
+    site.mkdir()
+    real_git = tmp_path / "real-git"
+    real_git.write_text("gitdir: nowhere\n", encoding="utf-8")
+    (site / ".git").symlink_to(real_git)
+    try:
+        ss._site_deploy_name(site)
+    except ss.SiteSyncError as exc:
+        assert "symlink" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for symlinked .git")
+
+
+# --- Hardening: HOME validation --------------------------------------------
+
+
+def test_home_validation_fails_closed_on_invalid_values(tmp_path: Path) -> None:
+    dest = _init_site(tmp_path)
+    # Missing HOME falls back to validated Path.home().
+    code_ok, _, err_ok = _run_api(dir_path=str(dest), mode="dry-run", env={})
+    assert code_ok == ss.EXIT_OK, err_ok
+
+    invalid_homes: list[object] = [
+        "",
+        None,
+        "   ",
+        " /leading",
+        "/trailing ",
+        "relative/home",
+        "~",
+        "~/sub",
+        "/bad\x00home",
+        "/bad\x1bhome",
+        "/bad\u202ehome",
+        "/bad\ud800home",
+        "/bad\u2028home",
+        "/bad\u2029home",
+        "/a/../b",
+    ]
+    from typing import Any
+
+    for bad in invalid_homes:
+        bad_env: Any = {"HOME": bad}
+        err_buf = io.StringIO()
+        code = ss.run_site_sync(
+            dir_path=str(dest),
+            mode="dry-run",
+            product_root=ROOT,
+            env=bad_env,
+            product_version=FIXED_VERSION,
+            product_commit=FIXED_COMMIT,
+            synced=FIXED_SYNCED,
+            stdout=io.StringIO(),
+            stderr=err_buf,
+        )
+        stderr = err_buf.getvalue()
+        assert code == ss.EXIT_PRECONDITION, f"expected fail-closed for HOME={bad!r}"
+        assert "home" in stderr.lower(), stderr
+
+
+# --- Hardening: YAML / JSON / exact types / bounds -------------------------
+
+
+def test_yaml_bomb_depth_cycle_surrogate_and_big_int_rejected() -> None:
+    # Exponential alias expansion (billion-laughs DAG).
+    lines = ["a: &a [x, x]"]
+    prev = "a"
+    for i in range(1, 20):
+        cur = f"n{i}"
+        lines.append(f"{cur}: &{cur} [*{prev}, *{prev}]")
+        prev = cur
+    bomb = "\n".join(lines) + "\n"
+    try:
+        ss._safe_load_yaml(bomb, source="bomb.yml")
+    except ss.SiteSyncError as exc:
+        assert "alias expansion" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for YAML alias bomb")
+
+    # Deep nesting > 64.
+    deep = ("[" * 70) + "1" + ("]" * 70)
+    try:
+        ss._safe_load_yaml(deep, source="deep.yml")
+    except ss.SiteSyncError as exc:
+        assert "nesting depth" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for deep YAML")
+
+    # Cyclic alias.
+    try:
+        ss._safe_load_yaml("a: &a [*a]\n", source="cycle.yml")
+    except ss.SiteSyncError as exc:
+        assert "cyclic" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for cyclic YAML")
+
+    # Too many aliases.
+    many_aliases = "seed: &s 1\nitems:\n" + "".join("  - *s\n" for _ in range(105))
+    try:
+        ss._safe_load_yaml(many_aliases, source="aliases.yml")
+    except ss.SiteSyncError as exc:
+        assert "alias count" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for excessive YAML aliases")
+
+    # Surrogate via YAML escape and raw surrogate.
+    for payload in ('s: "\\uD800"\n', "s: \ud800\n"):
+        try:
+            ss._safe_load_yaml(payload, source="surr.yml")
+        except ss.SiteSyncError as exc:
+            assert "surrogate" in str(exc).lower()
+        else:
+            raise AssertionError("expected SiteSyncError for surrogate YAML")
+
+    # 4301-digit decimal int and huge hex int.
+    for payload in ("n: " + ("9" * 4301) + "\n", "n: 0x" + ("f" * 3573) + "\n"):
+        try:
+            ss._safe_load_yaml(payload, source="bigint.yml")
+        except ss.SiteSyncError as exc:
+            assert "digit" in str(exc).lower()
+        else:
+            raise AssertionError("expected SiteSyncError for oversized YAML int")
+
+    # Non-finite float.
+    for payload in ("v: .inf\n", "v: .nan\n"):
+        try:
+            ss._safe_load_yaml(payload, source="float.yml")
+        except ss.SiteSyncError as exc:
+            assert "non-finite" in str(exc).lower()
+        else:
+            raise AssertionError("expected SiteSyncError for non-finite YAML float")
+
+
+def test_json_big_int_nonfinite_and_surrogate_rejected() -> None:
+    try:
+        ss._safe_load_json('{"n": ' + ("9" * 4301) + "}", source="big.json")
+    except ss.SiteSyncError as exc:
+        assert "digit" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for oversized JSON int")
+
+    try:
+        ss._safe_load_json('{"v": NaN}', source="nan.json")
+    except ss.SiteSyncError as exc:
+        assert "non-finite" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for NaN JSON")
+
+    try:
+        ss._safe_load_json('{"s": "\\uD800"}', source="surr.json")
+    except ss.SiteSyncError as exc:
+        assert "surrogate" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for surrogate JSON")
+
+
+def test_exact_type_checks_manifest_ports_and_flags(tmp_path: Path) -> None:
+    for bad_ver in ("true", "1.0", '"1"'):
+        m = tmp_path / f"bad-{bad_ver}.yml"
+        m.write_text(
+            f"contract_version: {bad_ver}\nproduct: stayturgid\n"
+            "files:\n  - path: generated/stayturgid/README.md\n    template: README.md.j2\n",
+            encoding="utf-8",
+        )
+        try:
+            ss.load_manifest(m)
+        except ss.SiteSyncError as exc:
+            assert "integer 1" in str(exc)
+        else:
+            raise AssertionError(f"expected SiteSyncError for contract_version={bad_ver}")
+
+    ports_doc = {
+        "product_defaults": {
+            "core": [
+                {"service": "bool_port", "port": True},
+                {"service": "zero_port", "port": 0},
+                {"service": "high_port", "port": 65536},
+                {"service": "good_port", "port": 8080},
+            ]
+        }
+    }
+    assert ss._ports_by_service(ports_doc) == {"good_port": 8080}
+
+    bad_flags: list[object] = [1, 0, ["1"], "1\x1b[31m"]
+    for bad_flag in bad_flags:
+        try:
+            getattr(ss, "_parse_bool_flag")(bad_flag)
+        except ss.SiteSyncError:
+            pass
+        else:
+            raise AssertionError(f"expected SiteSyncError for force_generated={bad_flag!r}")
+
+    # Deeply nested inventory raises SiteSyncError instead of RecursionError.
+    cur: dict[str, object] = {"hosts": {"h1": {}}}
+    for _ in range(70):
+        cur = {"children": {"g": cur}}
+    try:
+        ss._collect_inventory_hosts({"all": cur})
+    except ss.SiteSyncError as exc:
+        assert "depth" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for deep inventory nesting")
+
+
+def test_cli_unknown_flag_and_scrubbed_errors() -> None:
+    res = _run_cli(["--unknown-flag"])
+    assert res.returncode == ss.EXIT_PRECONDITION
+    assert "error:" in res.stderr.lower()
+
+    res_ansi = _run_cli(["mode=bad\x1b[31mvalue"])
+    assert res_ansi.returncode == ss.EXIT_PRECONDITION
+    assert "\x1b" not in res_ansi.stderr
+
+    res_dash = _run_cli(["mode=--help"])
+    assert res_dash.returncode == ss.EXIT_PRECONDITION
+    assert "invalid value" in res_dash.stderr.lower()
+
+
+def test_subprocess_guards_timeout_and_scrubbing(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    captured: list[dict[str, object]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append({"cmd": cmd, **kwargs})
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(ss.subprocess, "run", fake_run)
+    try:
+        ss.load_product_commit(repo)
+    except ss.SiteSyncError as exc:
+        assert "timed out" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError on subprocess timeout")
+
+    assert captured[0]["stdin"] is subprocess.DEVNULL
+    assert captured[0]["close_fds"] is True
+    timeout_val = captured[0]["timeout"]
+    assert isinstance(timeout_val, (int, float)) and timeout_val > 0
+
+    secret_url = "https://" + "u" + ":" + "p" + "@example.com/repo?tok=" + "abc"
+
+    def fake_fail(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout=b"",
+            stderr=f"\x1b[31mfailed fetching {secret_url}\x1b[0m".encode("utf-8"),
+        )
+
+    monkeypatch.setattr(ss.subprocess, "run", fake_fail)
+    try:
+        ss.load_product_commit(repo)
+    except ss.SiteSyncError as exc:
+        msg = str(exc)
+        assert "\x1b" not in msg
+        assert "p@example.com" not in msg
+        assert "abc" not in msg
+        assert "[REDACTED]" in msg
+    else:
+        raise AssertionError("expected SiteSyncError on subprocess failure")
+
+    try:
+        ss._validate_subprocess_path_arg("-evil", label="product root")
+    except ss.SiteSyncError as exc:
+        assert "invalid" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for option-injecting path")
+
+
+# --- Hardening: O(N) sanitization + benchmark ------------------------------
+
+
+def test_scrub_text_ansi_urls_secrets_and_linear_time() -> None:
+    import time
+
+    url_basic = "https://" + "u" + ":" + "p" + "@example.com/path?tok=" + "val" + "#frag"
+    url_ipv6 = "http://" + "u" + ":" + "p" + "@[::1]:8080/a?k=v"
+    dirty = (
+        "\x1b]0;line1\nline2\x07"
+        "\x1bP1$q\ndcs\x1b\\"
+        "\x1b[31m"
+        "\x1b(B"
+        + url_basic
+        + " "
+        + url_ipv6
+        + " Authorization: Bearer "
+        + "tok"
+        + "123"
+        + " password="
+        + "pw"
+        + "123"
+        + "\u202e\ud800\u2028ok"
+    )
+    cleaned = ss._scrub_text(dirty)
+    assert "\x1b" not in cleaned
+    assert "line2" not in cleaned
+    assert "dcs" not in cleaned
+    assert "u:" not in cleaned
+    assert "val" not in cleaned
+    assert "frag" not in cleaned
+    assert "k=v" not in cleaned
+    assert "tok123" not in cleaned
+    assert "pw123" not in cleaned
+    assert "\u202e" not in cleaned
+    assert "\ud800" not in cleaned
+    assert "\u2028" not in cleaned
+    assert "https://[REDACTED]@example.com/path?[REDACTED]#[REDACTED]" in cleaned
+    assert "http://[REDACTED]@[::1]:8080/a?[REDACTED]" in cleaned
+    assert "ok" in cleaned
+
+    plain_50k = "a" * 50_000
+    esc_50k = "\x1b " * 25_000
+    t0 = time.perf_counter()
+    assert len(ss._scrub_text(plain_50k)) == 50_000
+    dt_plain = time.perf_counter() - t0
+    t1 = time.perf_counter()
+    assert "\x1b" not in ss._scrub_text(esc_50k)
+    dt_esc = time.perf_counter() - t1
+    assert dt_plain < 0.1, f"plain 50k took {dt_plain:.4f}s"
+    assert dt_esc < 0.1, f"esc 50k took {dt_esc:.4f}s"
