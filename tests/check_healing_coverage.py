@@ -22,6 +22,7 @@ import glob
 import json
 import re
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ class CheckResult:
     unknown_mechs: set[str] = field(default_factory=set)
     no_must_defined: list[str] = field(default_factory=list)
     missing_files: list[tuple[str, str]] = field(default_factory=list)
+    empty_mechanisms: list[str] = field(default_factory=list)
     errors: int = 0
 
 
@@ -71,31 +73,69 @@ def extract_ids_from_file(filepath: Path) -> set[str]:
     return ids
 
 
-def resolve_files_checked(patterns: list[str], *, root: Path = REPO) -> tuple[list[Path], list[str]]:
+def resolve_files_checked(patterns: Sequence[object], *, root: Path = REPO) -> tuple[list[Path], list[str]]:
     """Resolve file paths and globs relative to root, returning (files, missing_patterns)."""
     paths: list[Path] = []
     missing: list[str] = []
-    seen: set[str] = set()
+    seen_paths: set[str] = set()
+    seen_missing: set[str] = set()
+    root_resolved = root.resolve()
+
+    def record_missing(entry: str) -> None:
+        if entry not in seen_missing:
+            seen_missing.add(entry)
+            missing.append(entry)
+
+    def resolve_if_contained(candidate: Path) -> Path | None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(root_resolved):
+            return None
+        return resolved
+
     for pat in patterns:
-        if not pat.strip():
-            missing.append(pat)
+        if not isinstance(pat, str):
+            record_missing(f"<non-string pattern: {pat!r}>")
+            continue
+        if not pat.strip() or Path(pat).is_absolute():
+            record_missing(pat)
             continue
         if glob.has_magic(pat):
-            matches = [p for p in sorted(root.glob(pat)) if p.is_file()]
-            if not matches:
-                missing.append(pat)
+            try:
+                raw_matches = sorted(root.glob(pat))
+            except (ValueError, NotImplementedError, OSError):
+                record_missing(pat)
                 continue
-            for p in matches:
-                if str(p) not in seen:
-                    seen.add(str(p))
+            matched = False
+            for p in raw_matches:
+                resolved = resolve_if_contained(p)
+                if resolved is None:
+                    try:
+                        if p.is_file():
+                            record_missing(pat)
+                    except OSError:
+                        pass
+                    continue
+                if not resolved.is_file():
+                    continue
+                key = str(resolved)
+                if key not in seen_paths:
+                    seen_paths.add(key)
                     paths.append(p)
+                matched = True
+            if not matched:
+                record_missing(pat)
         else:
             p = root / pat
-            if not p.is_file():
-                missing.append(pat)
+            resolved = resolve_if_contained(p)
+            if resolved is None or not resolved.is_file():
+                record_missing(pat)
                 continue
-            if str(p) not in seen:
-                seen.add(str(p))
+            key = str(resolved)
+            if key not in seen_paths:
+                seen_paths.add(key)
                 paths.append(p)
     return paths, missing
 
@@ -136,12 +176,24 @@ def run_check(registry_path: Path = REGISTRY_PATH, repo_root: Path = REPO) -> Ch
     mech_ids: dict[str, set[str]] = {}
 
     for mech_name, mech_conf in sorted(mechanisms.items()):
-        files, missing = resolve_files_checked(mech_conf.get("files", []), root=repo_root)
+        raw_files = mech_conf.get("files", [])
+        if not isinstance(raw_files, list):
+            r.missing_files.append((mech_name, f"<invalid files entry: {type(raw_files).__name__}>"))
+            r.errors += 1
+            mech_ids[mech_name] = set()
+            continue
+        if not raw_files:
+            r.empty_mechanisms.append(mech_name)
+            r.errors += 1
+            mech_ids[mech_name] = set()
+            continue
+        files, missing = resolve_files_checked(raw_files, root=repo_root)
         for pat in missing:
             r.missing_files.append((mech_name, pat))
         r.errors += len(missing)
         if not files:
             if not missing:
+                r.empty_mechanisms.append(mech_name)
                 r.errors += 1
             mech_ids[mech_name] = set()
             continue
@@ -228,6 +280,12 @@ def emit_tap(r: CheckResult) -> int:
     for mech_name, count in sorted(r.mech_counts.items()):
         ok(f"mechanism '{mech_name}': {count} healing ID(s) declared")
 
+    for mech_name in sorted(r.empty_mechanisms):
+        fail(
+            f"mechanism '{mech_name}': no source files declared",
+            "Add at least one source file path or glob to tests/healing_registry.json",
+        )
+
     for mech_name, pat in sorted(r.missing_files):
         fail(
             f"mechanism '{mech_name}': missing source file or unmatched pattern '{pat}'",
@@ -269,6 +327,8 @@ def emit_summary(r: CheckResult) -> int:
         return 0
 
     parts = []
+    if r.empty_mechanisms:
+        parts.append(f"{len(r.empty_mechanisms)} mechanism(s) with no files")
     if r.missing_files:
         parts.append(f"{len(r.missing_files)} missing mechanism file(s)")
     if r.missing_must:
