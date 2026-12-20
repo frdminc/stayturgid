@@ -12,20 +12,27 @@ Usage:
 
 ``--serial`` is the requester's own USB serial (``peers.json`` ``self.usb_serial``). After
 ``adb connect`` the helper reads ``ro.serialno`` from the target and refuses, disconnecting,
-on a mismatch or an unreadable serial (#328). Over the ForceCommand key the arguments arrive
-in ``SSH_ORIGINAL_COMMAND``.
+on a mismatch or an unreadable serial (#328). Over the ForceCommand key, trusted
+``--requester NAME`` arrives on ``sys.argv`` while untrusted client arguments arrive in
+``SSH_ORIGINAL_COMMAND``; the helper checks ``--serial`` and ``--target`` against the
+unique matching ``kind == "termux"`` peer entry in ``~/.stayturgid/peers`` (#332).
 
 Env:
-  STAYTURGID_HS_JAR   local path to push (default ~/.stayturgid/lib/hs.jar)
+  STAYTURGID_HS_JAR      local path to push (default ~/.stayturgid/lib/hs.jar)
+  STAYTURGID_PEERS_JSON  peer registry path (default ~/.stayturgid/peers)
   ANDROID_SDK_HOME / HOME — adb uses ~/.android/adbkey (fleet-shared key)
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
+import ipaddress
+import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -117,17 +124,133 @@ _SERIAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 # A peer-help target is a routable IPv4 LAN/Tailscale address on the fleet's adb port: never
 # loopback (the helper's own adbd), a hostname, or a USB serial the local adb server also lists.
 _TARGET_RE = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}:5555")
+_REQUESTER_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_MAX_REGISTRY_BYTES = 1024 * 1024
+_FORBIDDEN_SSH_FLAGS = (
+    "--requester",
+    "--peers-json",
+    "--requesters-json",
+)
 
 
 def valid_serial(serial: str | None) -> bool:
     return serial is not None and _SERIAL_RE.fullmatch(serial) is not None
 
 
+def _valid_requester_name(requester: str | None) -> bool:
+    return isinstance(requester, str) and _REQUESTER_RE.fullmatch(requester) is not None
+
+
+def _parse_ipv4(raw: object) -> ipaddress.IPv4Address | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return None
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast:
+        return None
+    return addr
+
+
 def valid_target(target: str | None) -> bool:
     if target is None or _TARGET_RE.fullmatch(target) is None:
         return False
-    octets = [int(o) for o in target.split(":")[0].split(".")]
-    return all(o <= 255 for o in octets) and octets[0] not in (0, 127)
+    return _parse_ipv4(target.split(":", 1)[0]) is not None
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate JSON key: %r" % key)
+        out[key] = value
+    return out
+
+
+def _load_registry(path: str) -> dict[str, object]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise PermissionError("cannot open requester registry (%s)" % exc.strerror) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("requester registry is not a regular file")
+        if st.st_size > _MAX_REGISTRY_BYTES:
+            raise PermissionError("requester registry exceeds size limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_REGISTRY_BYTES:
+                raise PermissionError("requester registry exceeds size limit")
+            chunks.append(chunk)
+    except OSError as exc:
+        raise PermissionError("cannot read requester registry (%s)" % exc.strerror) from exc
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PermissionError("invalid requester registry JSON") from exc
+    if not isinstance(data, dict):
+        raise PermissionError("requester registry root must be an object")
+    return data
+
+
+def _check_requester_entry(
+    requester: str,
+    entry: dict[str, object],
+    target: str,
+    serial: str,
+) -> tuple[bool, str]:
+    expected_serial = entry.get("usb_serial")
+    if not isinstance(expected_serial, str) or not valid_serial(expected_serial):
+        return False, "requester %r has no valid registered usb_serial" % requester
+    if not hmac.compare_digest(serial, expected_serial):
+        return False, "serial does not match registered requester %r" % requester
+    target_ip = _parse_ipv4(target.split(":", 1)[0])
+    if target_ip is None:
+        return False, "invalid target IP"
+    allowed_ips: set[str] = set()
+    for key in ("tailscale", "lan"):
+        addr = _parse_ipv4(entry.get(key))
+        if addr is not None:
+            allowed_ips.add(str(addr))
+    if not allowed_ips:
+        return False, "requester %r has no valid registered IP addresses" % requester
+    if str(target_ip) not in allowed_ips:
+        return False, "target %s not registered for requester %r" % (target, requester)
+    return True, ""
+
+
+def _authorize_requester(requester: str | None, target: str | None, serial: str | None) -> tuple[bool, str]:
+    if not isinstance(requester, str) or not _valid_requester_name(requester):
+        return False, "invalid requester name"
+    if not isinstance(serial, str) or not valid_serial(serial):
+        return False, "invalid serial"
+    if not isinstance(target, str) or not valid_target(target):
+        return False, "invalid target"
+    peers_path = os.environ.get("STAYTURGID_PEERS_JSON", os.path.join(STG, "peers"))
+    try:
+        data = _load_registry(peers_path)
+    except PermissionError as exc:
+        return False, str(exc)
+    peers = data.get("peers")
+    if not isinstance(peers, list):
+        return False, "requester registry missing peers list"
+    matches = [e for e in peers if isinstance(e, dict) and e.get("name") == requester and e.get("kind") == "termux"]
+    if len(matches) != 1:
+        return False, "requester %r not uniquely registered" % requester
+    return _check_requester_entry(requester, matches[0], target, serial)
 
 
 def _already_listed(target: str) -> bool:
@@ -299,26 +422,67 @@ def cmd_shizuku_start(target: str) -> int:
     return 1
 
 
-def _force_command_argv() -> list[str] | None:
+def _parse_trusted_requester_argv(argv: list[str]) -> tuple[str | None, str | None]:
+    """Parse trusted ForceCommand argv strictly: only a single ``--requester <name>`` is allowed."""
+    requester: str | None = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--requester":
+            if requester is not None:
+                return None, "denied: duplicate --requester"
+            if i + 1 >= len(argv):
+                return None, "denied: missing value for --requester"
+            requester = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--requester="):
+            if requester is not None:
+                return None, "denied: duplicate --requester"
+            requester = tok.split("=", 1)[1]
+            i += 1
+            continue
+        return None, "denied: unexpected trusted argument %r" % tok
+    if requester is None:
+        return None, "denied: missing server-side --requester"
+    if not _valid_requester_name(requester):
+        return None, "denied: invalid server-side --requester %r" % requester
+    return requester, None
+
+
+def _reject_forbidden_ssh_tokens(parts: list[str]) -> str | None:
+    for tok in parts:
+        if tok == "--":
+            return "denied: '--' separator not allowed in SSH_ORIGINAL_COMMAND"
+        for flag in _FORBIDDEN_SSH_FLAGS:
+            if tok == flag or tok.startswith(flag + "="):
+                return "denied: %s not allowed in SSH_ORIGINAL_COMMAND" % flag
+    return None
+
+
+def _force_command_argv() -> tuple[list[str] | None, str | None]:
     """Arguments from ``SSH_ORIGINAL_COMMAND`` when run under the ForceCommand wrapper.
 
-    sshd sets it only for a forced command and the wrapper passes it as one quoted word, so it
-    is split here. A malformed value is denied rather than guessed at.
+    sshd sets it only for a forced command while trusted flags (``--requester``) arrive on
+    ``sys.argv``. Empty, whitespace, malformed, or flag-smuggling values are denied.
     """
-    raw = os.environ.get("SSH_ORIGINAL_COMMAND")
-    if not raw:
-        return None
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if not raw.strip():
+        return None, "denied: empty SSH_ORIGINAL_COMMAND"
     try:
-        return shlex.split(raw)
+        parts = shlex.split(raw)
     except ValueError:
-        raise SystemExit("denied: bad SSH_ORIGINAL_COMMAND")
+        return None, "denied: bad SSH_ORIGINAL_COMMAND"
+    if not parts:
+        return None, "denied: empty SSH_ORIGINAL_COMMAND"
+    err = _reject_forbidden_ssh_tokens(parts)
+    if err is not None:
+        return None, err
+    return parts, None
 
 
-def main(argv=None) -> int:
-    if argv is None:
-        argv = _force_command_argv()
-    argv = argv if argv is not None else sys.argv[1:]
-    p = argparse.ArgumentParser(description=__doc__)
+def _build_parser(*, include_requester: bool) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument(
         "verb",
         choices=("handsets-start", "shizuku-start", "ping", "status"),
@@ -335,7 +499,41 @@ def main(argv=None) -> int:
         default=int(os.environ.get("STAYTURGID_HANDSETS_PORT", "9012")),
         help="Handsets daemon port on target (default from STAYTURGID_HANDSETS_PORT, else 9012)",
     )
-    args = p.parse_args(argv)
+    if include_requester:
+        p.add_argument(
+            "--requester",
+            default=None,
+            help="Requester peer name to authorize against peers registry (required over SSH)",
+        )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    requester: str | None
+    if "SSH_ORIGINAL_COMMAND" in os.environ:
+        trusted_argv = sys.argv[1:] if argv is None else list(argv)
+        requester, err = _parse_trusted_requester_argv(trusted_argv)
+        if err is not None:
+            print(err, file=sys.stderr)
+            return 1
+        ssh_argv, ssh_err = _force_command_argv()
+        if ssh_err is not None:
+            print(ssh_err, file=sys.stderr)
+            return 1
+        assert ssh_argv is not None
+        args = _build_parser(include_requester=False).parse_args(ssh_argv)
+    else:
+        cli_argv = sys.argv[1:] if argv is None else list(argv)
+        args = _build_parser(include_requester=True).parse_args(cli_argv)
+        requester = args.requester
+    if not (1 <= args.port <= 65535):
+        print("denied: invalid port %r" % args.port, file=sys.stderr)
+        return 1
+    if requester is not None:
+        ok, reason = _authorize_requester(requester, args.target, args.serial)
+        if not ok:
+            print("denied: %s" % reason, file=sys.stderr)
+            return 1
     _identity_checked(args.target, args.serial)
     if args.verb == "ping":
         return cmd_ping(args.target)

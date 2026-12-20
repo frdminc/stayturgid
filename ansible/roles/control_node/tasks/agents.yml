@@ -1,11 +1,16 @@
 ---
+- name: Ensure config directory exists (private)
+  ansible.builtin.file:
+    path: "{{ conf_dir }}"
+    state: directory
+    mode: "0700"
+
 - name: Ensure config + LaunchAgents directories
   ansible.builtin.file:
     path: "{{ item }}"
     state: directory
     mode: "0755"
   loop:
-    - "{{ conf_dir }}"
     - "{{ conf_dir }}/logs"
     - "{{ conf_dir }}/state"
     - "{{ conf_dir }}/artifacts"
@@ -289,6 +294,57 @@
   failed_when: false
   when: hostvars[item].stayturgid_no_local_adb | default(false) | bool
 
+- name: Ensure peer-help requester registry directory exists
+  ansible.builtin.file:
+    path: "{{ lookup('env', 'HOME') }}/.config/stayturgid"
+    state: directory
+    mode: "0700"
+
+- name: Write peer-help requester registry for Mac ForceCommand
+  ansible.builtin.copy:
+    dest: "{{ lookup('env', 'HOME') }}/.config/stayturgid/peerhelp-requesters.json"
+    mode: "0600"
+    content: >-
+      {%- set ns = namespace(requesters={}) -%}
+      {%- set live = stayturgid_live_lan_ips | default({}) -%}
+      {%- for h in groups['stayturgid'] -%}
+      {%-   if hostvars[h].stayturgid_no_local_adb | default(false) | bool -%}
+      {%-     set lan_ip = (live.get(h) or {}).get('ip') or hostvars[h].device_lan_ip | default('') -%}
+      {%-     set held = [] -%}
+      {%-     for o in live if o != h -%}
+      {%-       if lan_ip and (live[o] or {}).get('ip') == lan_ip -%}
+      {%-         set _ = held.append(o) -%}
+      {%-       endif -%}
+      {%-     endfor -%}
+      {%-     if held and not (live.get(h) or {}).get('ip') -%}
+      {%-       set lan_ip = '' -%}
+      {%-     endif -%}
+      {%-     set _ = ns.requesters.update({
+                h: {
+                  'usb_serial': hostvars[h].device_usb_serial | default(''),
+                  'tailscale': hostvars[h].ansible_host | default(''),
+                  'lan': lan_ip
+                }
+              }) -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ ns.requesters | to_nice_json }}
+
+- name: Validate Fire requester hostnames before Mac ForceCommand interpolation
+  ansible.builtin.assert:
+    that:
+      - item.item is string
+      - item.item is match('^[A-Za-z0-9._-]{1,128}\Z')
+    fail_msg: >-
+      Refusing to interpolate unsafe requester hostname {{ item.item | to_json }}
+      into Mac authorized_keys ForceCommand
+    quiet: true
+  loop: "{{ _mac_peerhelp_pubs.results | default([]) }}"
+  when:
+    - item.stdout is defined
+    - (item.stdout | trim | length) > 0
+    - not (item.failed | default(false))
+
 - name: Install Fire peer-help keys on Mac with ForceCommand
   vars:
     _fire_peer_help: >-
@@ -300,7 +356,7 @@
     manage_dir: false
     key: "{{ item.stdout | trim }}"
     key_options: >-
-      command="{{ _fire_peer_help }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding
+      command="{{ _fire_peer_help }} --requester {{ item.item }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding
     state: present
     exclusive: false
   loop: "{{ _mac_peerhelp_pubs.results | default([]) }}"

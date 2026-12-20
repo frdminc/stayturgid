@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,17 @@ import fire_peer_help as fph
 import stayturgid_peer_help as dph
 
 
-def test_ssh_original_parses_verb(monkeypatch):
+def _registry(tmp_path):
+    path = tmp_path / "peerhelp-requesters.json"
+    path.write_text(
+        json.dumps({"hd8": {"usb_serial": "HD8SERIAL1", "tailscale": "100.64.0.13", "lan": "192.0.2.13"}}),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_ssh_original_parses_verb(monkeypatch, tmp_path):
+    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(_registry(tmp_path)))
     monkeypatch.setenv(
         "SSH_ORIGINAL_COMMAND",
         "handsets-start --target 192.0.2.13:5555 --serial HD8SERIAL1 --port 9012",
@@ -31,7 +42,7 @@ def test_ssh_original_parses_verb(monkeypatch):
         return 0
 
     monkeypatch.setattr(fph, "run_verb", fake)
-    assert fph.main([]) == 0
+    assert fph.main(["--requester", "hd8"]) == 0
     assert seen == {"v": "handsets-start", "t": "192.0.2.13:5555", "p": 9012, "s": "HD8SERIAL1"}
 
 
@@ -44,23 +55,24 @@ def test_ssh_original_parses_verb(monkeypatch):
         "handsets-start --target 192.0.2.13:5555 --serial 'a;b' --port 9012",
     ],
 )
-def test_ssh_original_without_a_usable_serial_is_denied(monkeypatch, raw, capsys):
+def test_ssh_original_without_a_usable_serial_is_denied(monkeypatch, tmp_path, raw, capsys):
+    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(_registry(tmp_path)))
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", raw)
     monkeypatch.setattr(fph, "run_verb", lambda *a, **k: pytest.fail("must be denied before any verb"))
-    assert fph.main([]) == 1
+    assert fph.main(["--requester", "hd8"]) == 1
     assert "denied" in capsys.readouterr().err
 
 
-def test_ssh_original_denies_empty(monkeypatch):
+def test_ssh_original_denies_empty(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("STAYTURGID_PEERHELP_REQUESTERS", str(_registry(tmp_path)))
     monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "")
-    # Empty falls through to argparse — need argv
+    monkeypatch.setattr(fph, "run_verb", lambda *a, **k: pytest.fail("must be denied before any verb"))
+    assert fph.main(["--requester", "hd8"]) == 1
+    assert "denied" in capsys.readouterr().err
     monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
     # Without SSH_ORIGINAL and without argv, argparse fails
-    try:
+    with pytest.raises(SystemExit):
         fph.main([])
-        assert False, "expected SystemExit"
-    except SystemExit:
-        pass
 
 
 def _fake_target(calls, installed=True, starts=True):
