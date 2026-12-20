@@ -1358,3 +1358,257 @@ def test_scrub_text_ansi_urls_secrets_and_linear_time() -> None:
     dt_esc = time.perf_counter() - t1
     assert dt_plain < 0.1, f"plain 50k took {dt_plain:.4f}s"
     assert dt_esc < 0.1, f"esc 50k took {dt_esc:.4f}s"
+
+
+def test_url_scrubber_bypasses_and_preservations() -> None:
+    s1 = "SEC" + "RET1"
+    s2 = "SEC" + "RET2"
+    scheme = "ht" + "tps://"
+    clean_url = scheme + "example.com/clean"
+
+    cred_cases = [
+        (scheme + "u1:" + s1 + "@example.com," + scheme + "u2:" + s2 + "@example.net", [s1, s2]),
+        (scheme + "u1:" + s1 + "@example.com;" + scheme + "u2:" + s2 + "@example.net", [s1, s2]),
+        (clean_url + "," + scheme + "u2:" + s2 + "@example.net", [s2]),
+        (clean_url + ";" + scheme + "u2:" + s2 + "@example.net", [s2]),
+        (scheme + "user:" + "s" + "/" + "w" + "@example.com/path", ["s/w", "user:"]),
+        (scheme + "user:" + "s.com" + "/" + "w" + "@example.com/path", ["s.com/w", "user:"]),
+        (scheme + "alice.smith:" + "1234" + "/@example.com/repo", ["alice.smith", "1234"]),
+        (scheme + "alice.smith:" + s1 + "/@evil.test/repo", ["alice.smith", s1]),
+        (scheme + "alice:" + "080" + "/@evil.test/repo", ["alice:", "080"]),
+        (scheme + "alice/" + s1 + "@evil.test/repo", ["alice/", s1]),
+        (scheme + "alice/" + s1 + "@example.com", ["alice/", s1]),
+        (scheme + "alice/" + s1 + "@evilhost/path", ["alice/", s1]),
+        (scheme + "proxy.example.com/" + scheme + "u:" + s1 + "/w@evil.test/path", [s1]),
+        (scheme + "outer:" + s1 + "@proxy.example.com/go_" + scheme + "inner:" + s2 + "@evil.test/x", [s1, s2]),
+        (scheme + "user:" + "p@ss" + "/" + "w" + "@example.com/sub/@alice/repo", ["p@ss", "user:"]),
+        (scheme + "user:" + "ht" + "tp://" + s1 + "@example.com/x", [s1, "user:"]),
+        (scheme + "example.com/path?access_token=" + s1, [s1]),
+        (scheme + "example.com/path?token=" + s1, [s1]),
+        (scheme + "example.com/path?access%5Ftoken=" + s1, [s1]),
+        (scheme + "example.com/path?access%255Ftoken=" + s1, [s1]),
+        (scheme + "example.com/path#id_token=" + s1, [s1]),
+        (scheme + "example.com/path;access%255Ftoken=" + s1, [s1]),
+        ("#id_token=" + s1, [s1]),
+    ]
+    for raw, forbidden in cred_cases:
+        cleaned = ss._scrub_text(raw)
+        assert "[REDACTED]" in cleaned, f"expected redaction for {raw!r}, got {cleaned!r}"
+        for secret in forbidden:
+            assert secret not in cleaned, f"leaked {secret!r} from {raw!r} -> {cleaned!r}"
+
+    # Verify clean URL adjacent to credentialed URL stays intact.
+    mixed = ss._scrub_text(clean_url + "," + scheme + "u2:" + s2 + "@example.net")
+    assert mixed.startswith(clean_url + ",")
+    assert s2 not in mixed
+
+    # Verify nested path preserves outer proxy and inner host while redacting inner creds.
+    nested = ss._scrub_text(scheme + "proxy.example.com/" + scheme + "u:" + s1 + "/w@evil.test/path")
+    assert nested == scheme + "proxy.example.com/" + scheme + "[REDACTED]@evil.test/path"
+
+    # Verify user:p@ss/w@example.com/sub/@alice/repo stops redaction at @example.com.
+    slash_at = ss._scrub_text(scheme + "user:" + "p@ss" + "/w@example.com/sub/@alice/repo")
+    assert slash_at == scheme + "[REDACTED]@example.com/sub/@alice/repo"
+
+    # Verify clean @handle URLs and bare @alice/repo are preserved unchanged.
+    preserved = [
+        scheme + "[::1]:8080/@alice/repo",
+        scheme + "intranet:8080/@alice/repo",
+        scheme + "example.com/@alice/repo",
+        "@alice/repo",
+    ]
+    for sample in preserved:
+        assert ss._scrub_text(sample) == sample
+
+
+def test_ansi_stripper_edge_cases_and_auth_header_redaction() -> None:
+    ansi_cases = [
+        ("\x1b7", ""),
+        ("\x1b !b", ""),
+        ("\x1b[123", ""),
+        ("\x9b123", ""),
+        ("\x1b[31 \x1b]0;title\x07ok", "ok"),
+        ("\x1b/def", "/def"),
+        ("\x1b]0;a\x1b[31mok\x07", ""),
+        ("\x1b]0;line1\nline2\x07ok", "ok"),
+        ("\x1b]0;line1\nline2\x1b\\ok", "ok"),
+        ("\x9d0;line1\nline2\x9cok", "ok"),
+        ("\x1bPline1\nline2\x1b\\ok", "ok"),
+        ("\x1bXline1\nline2\x1b\\ok", "ok"),
+        ("\x1b^line1\nline2\x1b\\ok", "ok"),
+        ("\x1b_line1\nline2\x1b\\ok", "ok"),
+        ("\x90line1\nline2\x9cok", "ok"),
+        ("\x98line1\nline2\x9cok", "ok"),
+        ("\x9eline1\nline2\x9cok", "ok"),
+        ("\x9fline1\nline2\x9cok", "ok"),
+    ]
+    for raw, expected in ansi_cases:
+        assert ss._scrub_text(raw) == expected, f"ANSI probe {raw!r} failed"
+
+    sec = "single_" + "sec" + "ret"
+    assert ss._scrub_text("Authorization: " + sec) == "Authorization: [REDACTED]"
+    assert ss._scrub_text("Authorization: " + sec + " failed") == "Authorization: [REDACTED] failed"
+    assert ss._scrub_text("Authorization=" + sec) == "Authorization=[REDACTED]"
+    assert ss._scrub_text("Authorization: Bearer " + sec) == "Authorization: Bearer [REDACTED]"
+    assert ss._scrub_text("Authorization: Basic " + sec) == "Authorization: Basic [REDACTED]"
+    assert ss._scrub_text("Authorization: Token " + sec) == "Authorization: Token [REDACTED]"
+
+
+def test_scrub_text_adversarial_benchmarks() -> None:
+    import time
+
+    scheme = "ht" + "tps://"
+    cases = [
+        ("50k_a", "a" * 50_000),
+        ("66k_a", "a" * 66_000),
+        ("50k_esc_sp", "\x1b " * 25_000),
+        ("esc_50k_sp", "\x1b" + " " * 50_000),
+        ("25k_esc_P", "\x1bP" * 25_000),
+        ("15k_unterm_osc", "\x1b]0;" * 15_000),
+        ("url_slash_at", scheme + ("/" * 30_000) + "@" + ("a" * 10_000)),
+        ("50k_csi_0", "\x1b[0" * 16_666),
+    ]
+    for label, payload in cases:
+        t0 = time.perf_counter()
+        result = ss._scrub_text(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{label} took {elapsed:.4f}s"
+        assert "\x1b" not in result, f"{label} left ESC"
+
+
+def test_json_prescan_bounds_and_duplicate_keys_rejected(monkeypatch) -> None:
+    def fail_loads(*_args, **_kwargs):
+        raise AssertionError("json.loads must not be called for out-of-bounds payload")
+
+    monkeypatch.setattr(ss.json, "loads", fail_loads)
+
+    node_bomb = "[" + ("[]," * 100_005) + "1]"
+    try:
+        ss._safe_load_json(node_bomb, source="nodes.json", max_bytes=2_000_000)
+    except ss.SiteSyncError as exc:
+        assert "nodes" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for JSON node bomb")
+
+    depth_bomb = ("[" * 70) + "1" + ("]" * 70)
+    try:
+        ss._safe_load_json(depth_bomb, source="depth.json")
+    except ss.SiteSyncError as exc:
+        assert "depth" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for deep JSON")
+
+    bigint_bomb = '{"n": ' + ("9" * 4301) + "}"
+    try:
+        ss._safe_load_json(bigint_bomb, source="bigint.json")
+    except ss.SiteSyncError as exc:
+        assert "digit" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for oversized JSON int")
+
+    monkeypatch.undo()
+    try:
+        ss._safe_load_json('{"a": 1, "a": 2}', source="dup.json")
+    except ss.SiteSyncError as exc:
+        assert "duplicate" in str(exc).lower()
+    else:
+        raise AssertionError("expected SiteSyncError for duplicate JSON keys")
+
+
+def test_yaml_duplicate_keys_rejected_and_merge_overrides_preserved(tmp_path: Path) -> None:
+    for payload in (
+        "a: 1\na: 2\n",
+        "1: a\ntrue: b\n",
+        "child: {<<: {a: 1, a: 2}}\n",
+        "base: &b\n  a: 1\nchild:\n  <<: *b\n  <<: *b\n",
+    ):
+        try:
+            ss._safe_load_yaml(payload, source="dup.yml")
+        except ss.SiteSyncError as exc:
+            assert "duplicate" in str(exc).lower()
+        else:
+            raise AssertionError(f"expected SiteSyncError for duplicate YAML keys: {payload!r}")
+
+    merged = ss._safe_load_yaml("base: &b\n  a: 1\n  b: 2\nchild:\n  <<: *b\n  a: 3\n", source="merge.yml")
+    assert merged["child"] == {"a": 3, "b": 2}
+
+    # _read_optional_yaml_rel must propagate SiteSyncError instead of returning None.
+    site = tmp_path / "site"
+    site.mkdir()
+    dup_file = site / "hosts.yml"
+    dup_file.write_text("a: 1\na: 2\n", encoding="utf-8")
+    site_fd = ss._open_dir_nofollow(site, label="site")
+    try:
+        try:
+            ss._read_optional_yaml_rel(site_fd, site, dup_file, label="hosts")
+        except ss.SiteSyncError as exc:
+            assert "duplicate" in str(exc).lower()
+        else:
+            raise AssertionError("expected SiteSyncError from _read_optional_yaml_rel on duplicate YAML keys")
+    finally:
+        ss._safe_close(site_fd)
+
+
+def test_subprocess_bool_and_float_returncode_rejected(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sha = b"abcdef1234567\n"
+    for bad_rc in (False, 0.0):
+
+        def fake_run(_cmd, *, _rc=bad_rc, **_kwargs):
+            return SimpleNamespace(returncode=_rc, stdout=sha, stderr=b"")
+
+        monkeypatch.setattr(ss.subprocess, "run", fake_run)
+        try:
+            ss.load_product_commit(repo)
+        except ss.SiteSyncError:
+            pass
+        else:
+            raise AssertionError(f"expected SiteSyncError for returncode={bad_rc!r}")
+
+    # Also verify _site_deploy_name rejects non-int returncode when .git is a file.
+    site = tmp_path / "wt"
+    site.mkdir()
+    (site / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+    for bad_rc in (False, 0.0):
+
+        def fake_wt_run(_cmd, *, _rc=bad_rc, **_kwargs):
+            return SimpleNamespace(returncode=_rc, stdout=b"worktree /srv/site-ex\0\0", stderr=b"")
+
+        monkeypatch.setattr(ss.subprocess, "run", fake_wt_run)
+        try:
+            ss._site_deploy_name(site)
+        except ss.SiteSyncError:
+            pass
+        else:
+            raise AssertionError(f"expected SiteSyncError for worktree returncode={bad_rc!r}")
+
+
+def test_exact_type_validators_reject_subclasses() -> None:
+    class StrSub(str):
+        pass
+
+    class IntSub(int):
+        pass
+
+    assert not ss._is_exact_int(IntSub(1))
+    assert not ss._is_exact_int(IntSub(1), 1)
+    assert ss._is_exact_int(1, 1)
+
+    subclass_calls = [
+        lambda: ss._parse_mode(StrSub("apply")),
+        lambda: ss._parse_bool_flag(StrSub("1")),
+        lambda: ss._validate_metadata_str(StrSub("1.0.0"), label="version"),
+        lambda: ss._validate_home_path(StrSub("/srv/home"), source="HOME"),
+        lambda: ss._split_safe_relpath(StrSub("a/b"), label="rel"),
+        lambda: ss._merge_assignments(dir_path=StrSub(""), mode="apply", force_generated=False, assignments=[]),
+    ]
+    for fn in subclass_calls:
+        try:
+            fn()
+        except ss.SiteSyncError:
+            pass
+        else:
+            raise AssertionError("expected SiteSyncError for subclass input")

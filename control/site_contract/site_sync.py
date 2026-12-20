@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -97,17 +98,21 @@ _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}\Z")
 _ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _ASCII_WS_CTRL_RE = re.compile(r"\r\n|[\r\n\t]")
-_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?")
-_ANSI_STR_RE = re.compile(r"(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?")
-_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?")
-_ANSI_ESC_RE = re.compile(r"\x1b(?:[ -/]{1,16}[@-~]|[@-Z\\-_])?")
-_AUTH_HEADER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s,;\"'<>]+")
+_ANSI_INTRODUCERS = frozenset({"\x1b", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f"})
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"(authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|negotiate|apikey|bot)\s+)?)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'<>]+)"
+)
 _SECRET_KV_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])((?:password|passwd|secret|token|api[_-]?key|access[_-]?token)\s*[:=]\s*)"
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"((?:password|passwd|secret|token|api(?:_|%5f|%255f|-)?key|"
+    r"access(?:_|%5f|%255f|-)token|id(?:_|%5f|%255f|-)token)\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"'<>]+)"
 )
 _URL_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _URL_STOP_CHARS = frozenset(" \t\r\n\v\f'\"`<>(),;|\\")
+_MAX_URL_SCHEME_LEN = 64
 _MACOS_SYSTEM_ALIASES = frozenset({"var", "tmp", "etc"})
 _SYMLINK_ERRNOS = frozenset({errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)})
 
@@ -138,7 +143,7 @@ class ForeignLiveConfigError(SiteSyncError):
 
 
 def _is_exact_int(value: object, expected: int | None = None) -> bool:
-    if not (isinstance(value, int) and not isinstance(value, bool)):
+    if type(value) is not int:
         return False
     return expected is None or value == expected
 
@@ -164,7 +169,7 @@ def _validate_no_forbidden_unicode(text: str, *, label: str) -> None:
 
 
 def _validate_metadata_str(value: object, *, label: str) -> str:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise SiteSyncError(f"{label} must be a string; got {type(value).__name__}")
     _validate_no_forbidden_unicode(value, label=label)
     cleaned = value.strip()
@@ -175,8 +180,230 @@ def _validate_metadata_str(value: object, *, label: str) -> str:
     return cleaned
 
 
+def _strip_ansi(text: str) -> str:
+    """Single-pass O(N) stripper for OSC, DCS/SOS/PM/APC, CSI, and ESC sequences."""
+    if not any(ch in text for ch in _ANSI_INTRODUCERS):
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    plain_start = 0
+    while i < n:
+        ch = text[i]
+        if ch not in _ANSI_INTRODUCERS:
+            i += 1
+            continue
+        if i > plain_start:
+            out.append(text[plain_start:i])
+        if ch == "\x1b":
+            if i + 1 >= n:
+                i += 1
+                plain_start = i
+                continue
+            nxt = text[i + 1]
+            if nxt == "[":
+                j = i + 2
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                i = j + 1 if j < n and 0x40 <= ord(text[j]) <= 0x7E else j
+            elif nxt == "]":
+                j = i + 2
+                while j < n:
+                    cur = text[j]
+                    if cur == "\x07" or cur == "\x9c":
+                        i = j + 1
+                        break
+                    if cur == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        i = j + 2
+                        break
+                    j += 1
+                else:
+                    i = n
+            elif nxt in ("P", "X", "^", "_"):
+                j = i + 2
+                while j < n:
+                    cur = text[j]
+                    if cur == "\x9c":
+                        i = j + 1
+                        break
+                    if cur == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        i = j + 2
+                        break
+                    j += 1
+                else:
+                    i = n
+            else:
+                nxt_code = ord(nxt)
+                if 0x30 <= nxt_code <= 0x7E:
+                    i += 2
+                elif 0x20 <= nxt_code <= 0x2E:
+                    # Exclude 0x2F ('/') so \x1b/def strips only \x1b and keeps '/def'.
+                    j = i + 1
+                    limit = min(n, i + 17)
+                    while j < limit and 0x20 <= ord(text[j]) <= 0x2E:
+                        j += 1
+                    i = j + 1 if j < n and 0x30 <= ord(text[j]) <= 0x7E else i + 1
+                else:
+                    i += 1
+        elif ch == "\x9b":
+            j = i + 1
+            while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                j += 1
+            while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                j += 1
+            i = j + 1 if j < n and 0x40 <= ord(text[j]) <= 0x7E else j
+        elif ch == "\x9d":
+            j = i + 1
+            while j < n:
+                cur = text[j]
+                if cur == "\x07" or cur == "\x9c":
+                    i = j + 1
+                    break
+                if cur == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                    i = j + 2
+                    break
+                j += 1
+            else:
+                i = n
+        else:
+            # C1 DCS/SOS/PM/APC (\x90, \x98, \x9e, \x9f)
+            j = i + 1
+            while j < n:
+                cur = text[j]
+                if cur == "\x9c":
+                    i = j + 1
+                    break
+                if cur == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                    i = j + 2
+                    break
+                j += 1
+            else:
+                i = n
+        plain_start = i
+    if plain_start < n:
+        out.append(text[plain_start:n])
+    return "".join(out)
+
+
+def _is_canonical_port(port: str) -> bool:
+    if not port or len(port) > 5 or port[0] == "0" or not port.isascii() or not port.isdigit():
+        return False
+    return 1 <= int(port) <= 65535
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253 or not host.isascii():
+        return False
+    if host[0] == "." or host[-1] == ".":
+        return False
+    for label in host.split("."):
+        if not label or len(label) > 63 or label[0] == "-" or label[-1] == "-":
+            return False
+        for ch in label:
+            if not (ch.isalnum() or ch == "-"):
+                return False
+    return True
+
+
+def _is_valid_host_port(candidate: str) -> bool:
+    if not candidate:
+        return False
+    if candidate[0] == "[":
+        close = candidate.find("]")
+        if close <= 1 or close > 65:
+            return False
+        inner = candidate[1:close]
+        if "%" in inner:
+            inner, zone = inner.split("%", 1)
+            if not zone or not zone.isascii():
+                return False
+            for ch in zone:
+                if not (ch.isalnum() or ch in "_.-"):
+                    return False
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+        rest = candidate[close + 1 :]
+        if not rest:
+            return True
+        return rest[0] == ":" and _is_canonical_port(rest[1:])
+    colon = candidate.find(":")
+    if colon != -1:
+        if candidate.find(":", colon + 1) != -1:
+            return False
+        return _is_valid_hostname(candidate[:colon]) and _is_canonical_port(candidate[colon + 1 :])
+    return _is_valid_hostname(candidate)
+
+
+def _is_real_authority_host(candidate: str) -> bool:
+    if not _is_valid_host_port(candidate):
+        return False
+    if candidate[0] == "[" or "." in candidate or ":" in candidate:
+        return True
+    return candidate.lower() == "localhost"
+
+
+def _scrub_auth_and_path(auth_and_path: str) -> str:
+    if "@" not in auth_and_path:
+        return auth_and_path
+    first_slash = auth_and_path.find("/")
+    if first_slash == -1:
+        at_idx = auth_and_path.rfind("@")
+        return "[REDACTED]" + auth_and_path[at_idx:]
+
+    before_slash = auth_and_path[:first_slash]
+    after_slash = auth_and_path[first_slash:]
+    at_in_before = before_slash.rfind("@")
+    has_prefix_at = at_in_before != -1
+    prefix_valid = False if has_prefix_at else _is_valid_host_port(before_slash)
+    single_label_bare = (
+        not has_prefix_at
+        and prefix_valid
+        and before_slash[0] != "["
+        and "." not in before_slash
+        and ":" not in before_slash
+    )
+
+    if "@" in after_slash:
+        last_real_host_at = -1
+        first_at = -1
+        last_non_slash_at = -1
+        next_slash = -1
+        cur = 0
+        while True:
+            local_at = after_slash.find("@", cur)
+            if local_at == -1:
+                break
+            if first_at == -1:
+                first_at = local_at
+            if local_at > 0 and after_slash[local_at - 1] != "/":
+                last_non_slash_at = local_at
+            if local_at >= next_slash:
+                next_slash = after_slash.find("/", local_at + 1)
+                if next_slash == -1:
+                    next_slash = len(after_slash)
+            seg_len = next_slash - (local_at + 1)
+            if 1 <= seg_len <= 253 and _is_real_authority_host(after_slash[local_at + 1 : next_slash]):
+                last_real_host_at = local_at
+            cur = local_at + 1
+
+        if last_real_host_at != -1:
+            return "[REDACTED]" + after_slash[last_real_host_at:]
+        if not has_prefix_at and not prefix_valid:
+            return "[REDACTED]" + after_slash[first_at:]
+        if single_label_bare and last_non_slash_at != -1:
+            return "[REDACTED]" + after_slash[last_non_slash_at:]
+
+    if has_prefix_at:
+        return "[REDACTED]" + before_slash[at_in_before:] + after_slash
+    return auth_and_path
+
+
 def _scrub_urls(text: str) -> str:
-    """Redact URL userinfo, query values, and fragments in linear time."""
+    """Redact URL userinfo, nested URLs, query values, and fragments in O(N) time."""
     if "://" not in text:
         return text
     out: list[str] = []
@@ -188,9 +415,9 @@ def _scrub_urls(text: str) -> str:
             out.append(text[pos:])
             break
         scheme_start = idx
-        while scheme_start > pos and text[scheme_start - 1] in _URL_SCHEME_CHARS:
+        scheme_floor = max(pos, idx - _MAX_URL_SCHEME_LEN)
+        while scheme_start > scheme_floor and text[scheme_start - 1] in _URL_SCHEME_CHARS:
             scheme_start -= 1
-        # Confirm this is a valid RFC 3986 scheme boundary (not preceded by scheme chars).
         preceded_by_scheme = scheme_start > 0 and text[scheme_start - 1] in _URL_SCHEME_CHARS
         if (
             preceded_by_scheme
@@ -204,53 +431,71 @@ def _scrub_urls(text: str) -> str:
 
         body_start = idx + 3
         url_end = body_start
-        auth_end: int | None = None
+        q_or_f: int | None = None
         in_bracket = False
+        cand_scheme_start: int | None = None
         while url_end < length:
             ch = text[url_end]
             if ch in _URL_STOP_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F:
                 break
-            if auth_end is None:
+            if q_or_f is None:
                 if ch == "[":
                     in_bracket = True
-                elif ch == "]" and in_bracket:
+                    cand_scheme_start = None
+                    url_end += 1
+                    continue
+                if ch == "]" and in_bracket:
                     in_bracket = False
-                elif ch == "]" and not in_bracket:
+                    cand_scheme_start = None
+                    url_end += 1
+                    continue
+                if ch == "]" and not in_bracket:
                     break
-                elif ch in "/?#":
-                    auth_end = url_end
+                if ch == "?" or ch == "#":
+                    q_or_f = url_end
+                    cand_scheme_start = None
+                    url_end += 1
+                    continue
+                if (
+                    ch == ":"
+                    and not in_bracket
+                    and url_end + 3 <= length
+                    and text[url_end : url_end + 3] == "://"
+                    and cand_scheme_start is not None
+                    and text[cand_scheme_start].isascii()
+                    and text[cand_scheme_start].isalpha()
+                    and (cand_scheme_start == body_start or text[cand_scheme_start - 1] != ":")
+                ):
+                    url_end = cand_scheme_start
+                    break
+                if ch in _URL_SCHEME_CHARS:
+                    if cand_scheme_start is None:
+                        cand_scheme_start = url_end
+                else:
+                    cand_scheme_start = None
             elif ch == "]":
                 break
             url_end += 1
-        if auth_end is None:
-            auth_end = url_end
 
         out.append(text[pos:body_start])
-        authority = text[body_start:auth_end]
-        at_idx = authority.rfind("@")
-        if at_idx != -1:
-            out.append("[REDACTED]")
-            out.append(authority[at_idx:])
-        else:
-            out.append(authority)
+        auth_path_end = q_or_f if q_or_f is not None else url_end
+        out.append(_scrub_auth_and_path(text[body_start:auth_path_end]))
 
-        q_idx = text.find("?", auth_end, url_end)
-        f_idx = text.find("#", auth_end, url_end)
-        if q_idx != -1 and (f_idx == -1 or q_idx < f_idx):
-            out.append(text[auth_end : q_idx + 1])
-            q_end = f_idx if f_idx != -1 else url_end
-            if q_end > q_idx + 1:
-                out.append("[REDACTED]")
-            if f_idx != -1:
-                out.append("#")
-                if url_end > f_idx + 1:
+        if q_or_f is not None:
+            if text[q_or_f] == "?":
+                f_idx = text.find("#", q_or_f + 1, url_end)
+                q_end = f_idx if f_idx != -1 else url_end
+                out.append("?")
+                if q_end > q_or_f + 1:
                     out.append("[REDACTED]")
-        elif f_idx != -1:
-            out.append(text[auth_end : f_idx + 1])
-            if url_end > f_idx + 1:
-                out.append("[REDACTED]")
-        else:
-            out.append(text[auth_end:url_end])
+                if f_idx != -1:
+                    out.append("#")
+                    if url_end > f_idx + 1:
+                        out.append("[REDACTED]")
+            else:
+                out.append("#")
+                if url_end > q_or_f + 1:
+                    out.append("[REDACTED]")
         pos = url_end
     return "".join(out)
 
@@ -260,10 +505,7 @@ def _scrub_text(value: str, *, max_chars: int = _MAX_SANITIZE_CHARS) -> str:
     cap = min(max_chars, _MAX_SANITIZE_CHARS)
     text = value[:cap] if len(value) > cap else value
     text = text.encode("utf-8", errors="replace").decode("utf-8")
-    text = _ANSI_OSC_RE.sub("", text)
-    text = _ANSI_STR_RE.sub("", text)
-    text = _ANSI_CSI_RE.sub("", text)
-    text = _ANSI_ESC_RE.sub("", text)
+    text = _strip_ansi(text)
     text = _scrub_urls(text)
     text = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
     text = _SECRET_KV_RE.sub(r"\1[REDACTED]", text)
@@ -304,7 +546,7 @@ def _decode_strict_utf8(data: bytes, *, label: str) -> str:
 
 
 def _validate_home_path(raw: object, *, source: str) -> Path:
-    if not isinstance(raw, str):
+    if type(raw) is not str:
         raise SiteSyncError(f"{source} must be a non-empty absolute path string")
     if not raw or raw != raw.strip():
         raise SiteSyncError(f"{source} must be a non-empty absolute path without surrounding whitespace")
@@ -350,7 +592,7 @@ def _validate_subprocess_path_arg(path_str: str, *, label: str) -> None:
 
 
 def _split_safe_relpath(rel_path: str, *, label: str) -> tuple[str, ...]:
-    if not isinstance(rel_path, str) or not rel_path:
+    if type(rel_path) is not str or not rel_path:
         raise SiteSyncError(f"{label} must be a non-empty relative path")
     _validate_no_forbidden_unicode(rel_path, label=label)
     if "\\" in rel_path or rel_path.startswith("/") or rel_path.endswith("/"):
@@ -726,6 +968,93 @@ def _reject_nonfinite_json(raw: str) -> NoReturn:
     raise SiteSyncError(f"non-finite JSON constant rejected: {_scrub_text(raw)!r}")
 
 
+def _prescan_json_bounds(text: str, *, source: str) -> None:
+    """Single-pass O(N) pre-parse check for JSON depth, node count, and int digit limit."""
+    n = len(text)
+    i = 0
+    depth = 0
+    nodes = 0
+    scrubbed_source = _scrub_text(source)
+    while i < n:
+        ch = text[i]
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+            i += 1
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            if depth > _MAX_YAML_DEPTH:
+                raise SiteSyncError(f"JSON nesting depth exceeds {_MAX_YAML_DEPTH} in {scrubbed_source}")
+            nodes += 1
+            if nodes > _MAX_YAML_EXPANDED_NODES:
+                raise SiteSyncError(f"JSON document exceeds {_MAX_YAML_EXPANDED_NODES} nodes in {scrubbed_source}")
+            i += 1
+            continue
+        if ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if ch == '"':
+            nodes += 1
+            if nodes > _MAX_YAML_EXPANDED_NODES:
+                raise SiteSyncError(f"JSON document exceeds {_MAX_YAML_EXPANDED_NODES} nodes in {scrubbed_source}")
+            i += 1
+            while i < n:
+                cur = text[i]
+                if cur == "\\":
+                    i += 2
+                    continue
+                if cur == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-" or ("0" <= ch <= "9"):
+            nodes += 1
+            if nodes > _MAX_YAML_EXPANDED_NODES:
+                raise SiteSyncError(f"JSON document exceeds {_MAX_YAML_EXPANDED_NODES} nodes in {scrubbed_source}")
+            if ch == "-":
+                i += 1
+            int_start = i
+            while i < n and "0" <= text[i] <= "9":
+                i += 1
+            int_digits = i - int_start
+            is_float = False
+            if i < n and text[i] == ".":
+                is_float = True
+                i += 1
+                while i < n and "0" <= text[i] <= "9":
+                    i += 1
+            if i < n and (text[i] == "e" or text[i] == "E"):
+                is_float = True
+                i += 1
+                if i < n and (text[i] == "+" or text[i] == "-"):
+                    i += 1
+                while i < n and "0" <= text[i] <= "9":
+                    i += 1
+            if not is_float and int_digits > _MAX_INT_DIGITS:
+                raise SiteSyncError(f"JSON integer exceeds {_MAX_INT_DIGITS}-digit limit in {scrubbed_source}")
+            continue
+        if ch == "t" or ch == "f" or ch == "n":
+            nodes += 1
+            if nodes > _MAX_YAML_EXPANDED_NODES:
+                raise SiteSyncError(f"JSON document exceeds {_MAX_YAML_EXPANDED_NODES} nodes in {scrubbed_source}")
+            i += 1
+            while i < n and "a" <= text[i] <= "z":
+                i += 1
+            continue
+        i += 1
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SiteSyncError(f"duplicate JSON key rejected: {_scrub_text(repr(key))}")
+        result[key] = value
+    return result
+
+
 def _validate_parsed_structure(root: Any, *, source: str) -> None:
     stack: list[tuple[Any, int]] = [(root, 1)]
     nodes = 0
@@ -736,32 +1065,41 @@ def _validate_parsed_structure(root: Any, *, source: str) -> None:
         nodes += 1
         if nodes > _MAX_YAML_EXPANDED_NODES:
             raise SiteSyncError(f"document exceeds {_MAX_YAML_EXPANDED_NODES} nodes in {_scrub_text(source)}")
-        if isinstance(current, bool):
+        val_type = type(current)
+        if val_type is bool:
             continue
-        if isinstance(current, int):
+        if val_type is int:
             _check_int_bounds(current, source=source)
-        elif isinstance(current, float):
+        elif val_type is float:
             if not math.isfinite(current):
                 raise SiteSyncError(f"non-finite float rejected in {_scrub_text(source)}")
-        elif isinstance(current, str):
+        elif val_type is str:
             if _has_surrogate(current):
                 raise SiteSyncError(f"surrogate character rejected in {_scrub_text(source)}")
-        elif isinstance(current, dict):
+        elif val_type is dict:
             for key, val in current.items():
                 stack.append((key, depth + 1))
                 stack.append((val, depth + 1))
-        elif isinstance(current, (list, tuple, set)):
+        elif val_type in (list, tuple, set):
             for item in current:
                 stack.append((item, depth + 1))
 
 
 def _safe_load_json(text: str, *, source: str, max_bytes: int = _MAX_VERSION_JSON_BYTES) -> Any:
+    if type(text) is not str:
+        raise SiteSyncError(f"JSON {_scrub_text(source)} must be a string; got {type(text).__name__}")
     if "\x00" in text or _has_surrogate(text):
         raise SiteSyncError(f"invalid control or surrogate character in JSON {_scrub_text(source)}")
     if len(text.encode("utf-8")) > max_bytes:
         raise SiteSyncError(f"JSON {_scrub_text(source)} exceeds {max_bytes} bytes")
+    _prescan_json_bounds(text, source=source)
     try:
-        data = json.loads(text, parse_int=_parse_bounded_json_int, parse_constant=_reject_nonfinite_json)
+        data = json.loads(
+            text,
+            parse_int=_parse_bounded_json_int,
+            parse_constant=_reject_nonfinite_json,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except SiteSyncError:
         raise
     except (json.JSONDecodeError, ValueError, RecursionError, OverflowError) as exc:
@@ -862,9 +1200,44 @@ class _BoundedSafeLoader(yaml.SafeLoader):
         finally:
             self._depth -= 1
 
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise SiteSyncError(f"expected a YAML mapping node in {_scrub_text(self._source)}")
+        seen_keys: set[Any] = set()
+        seen_merge = False
+        for key_node, value_node in node.value:
+            if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                if seen_merge:
+                    raise SiteSyncError(f"duplicate YAML merge key in {_scrub_text(self._source)}")
+                seen_merge = True
+                if isinstance(value_node, yaml.MappingNode):
+                    self.construct_object(value_node, deep=deep)
+                elif isinstance(value_node, yaml.SequenceNode):
+                    for subnode in value_node.value:
+                        if isinstance(subnode, yaml.MappingNode):
+                            self.construct_object(subnode, deep=deep)
+                continue
+            key = self.construct_object(key_node, deep=deep)
+            key_type = type(key)
+            if key_type is int:
+                _check_int_bounds(key, source=self._source)
+            elif key_type is float and not math.isfinite(key):
+                raise SiteSyncError(f"non-finite float key rejected in {_scrub_text(self._source)}")
+            elif key_type is str and _has_surrogate(key):
+                raise SiteSyncError(f"surrogate character in YAML key rejected in {_scrub_text(self._source)}")
+            try:
+                if key in seen_keys:
+                    raise SiteSyncError(
+                        f"duplicate YAML mapping key {_scrub_text(repr(key))} in {_scrub_text(self._source)}"
+                    )
+                seen_keys.add(key)
+            except TypeError as exc:
+                raise SiteSyncError(f"unhashable YAML mapping key in {_scrub_text(self._source)}") from exc
+        return super().construct_mapping(node, deep=deep)
+
     def construct_yaml_int(self, node: Any) -> int:
         raw = node.value
-        if isinstance(raw, str):
+        if type(raw) is str:
             stripped = raw.lstrip("+-").replace("_", "")
             lowered = stripped.lower()
             if lowered.startswith("0x") and len(lowered[2:].lstrip("0")) > 3572:
@@ -891,7 +1264,7 @@ class _BoundedSafeLoader(yaml.SafeLoader):
             raise SiteSyncError(
                 f"invalid YAML integer in {_scrub_text(self._source)}: {_scrub_text(str(exc))}"
             ) from exc
-        if isinstance(value, int) and not isinstance(value, bool):
+        if type(value) is int:
             _check_int_bounds(value, source=self._source)
         return value
 
@@ -1042,10 +1415,10 @@ def load_product_version(product_root: Path | None = None) -> str:
         raise SiteSyncError(f"product version.json missing: {_scrub_text(str(path))}")
     text = _decode_strict_utf8(raw_bytes, label=f"product version.json {path}")
     data = _safe_load_json(text, source=str(path))
-    if not isinstance(data, dict):
+    if type(data) is not dict:
         raise SiteSyncError(f"product version.json root must be a mapping: {_scrub_text(str(path))}")
     version = data.get("version")
-    if not isinstance(version, str) or _has_forbidden_unicode(version) or not version.strip():
+    if type(version) is not str or _has_forbidden_unicode(version) or not version.strip():
         raise SiteSyncError(f"product version.json missing string 'version' field: {_scrub_text(str(path))}")
     cleaned = version.strip()
     if len(cleaned) > _MAX_METADATA_CHARS:
@@ -1075,7 +1448,7 @@ def load_product_commit(product_root: Path | None = None) -> str:
         raise SiteSyncError(
             f"cannot run git rev-parse in product checkout {_scrub_text(root_str)}: {_scrub_text(str(exc))}"
         ) from exc
-    if result.returncode != 0:
+    if type(result.returncode) is not int or result.returncode != 0:
         detail = _scrub_text((result.stderr or result.stdout or b"").decode("utf-8", errors="replace").strip())
         raise SiteSyncError(
             f"cannot determine product_commit (git rev-parse HEAD failed in {_scrub_text(root_str)}): {detail}"
@@ -1108,7 +1481,7 @@ def load_manifest(manifest_path: Path | None = None) -> SyncManifest:
         raw = _safe_load_yaml(text, source=str(path), max_bytes=_MAX_YAML_BYTES)
     except yaml.YAMLError as exc:
         raise SiteSyncError(f"cannot parse sync manifest {_scrub_text(str(path))}: {_scrub_text(str(exc))}") from exc
-    if not isinstance(raw, dict):
+    if type(raw) is not dict:
         raise SiteSyncError(f"sync manifest root must be a mapping: {_scrub_text(str(path))}")
 
     contract_version = raw.get("contract_version")
@@ -1118,26 +1491,26 @@ def load_manifest(manifest_path: Path | None = None) -> SyncManifest:
             f"{_scrub_text(str(path))}"
         )
     product = raw.get("product")
-    if not isinstance(product, str) or product != PRODUCT:
+    if type(product) is not str or product != PRODUCT:
         raise SiteSyncError(
             f"sync manifest product must be {PRODUCT!r} (got {_scrub_text(repr(product))}): {_scrub_text(str(path))}"
         )
     files_raw = raw.get("files")
-    if not isinstance(files_raw, list) or not files_raw:
+    if type(files_raw) is not list or not files_raw:
         raise SiteSyncError(f"sync manifest must list at least one file under 'files': {_scrub_text(str(path))}")
 
     entries: list[ManifestEntry] = []
     seen: set[str] = set()
     for index, item in enumerate(files_raw):
-        if not isinstance(item, dict):
+        if type(item) is not dict:
             raise SiteSyncError(f"sync manifest files[{index}] must be a mapping: {_scrub_text(str(path))}")
         rel_raw = item.get("path")
         template_raw = item.get("template")
-        if not isinstance(rel_raw, str) or not rel_raw.strip():
+        if type(rel_raw) is not str or not rel_raw.strip():
             raise SiteSyncError(
                 f"sync manifest files[{index}].path must be a non-empty string: {_scrub_text(str(path))}"
             )
-        if not isinstance(template_raw, str) or not template_raw.strip():
+        if type(template_raw) is not str or not template_raw.strip():
             raise SiteSyncError(
                 f"sync manifest files[{index}].template must be a non-empty string: {_scrub_text(str(path))}"
             )
@@ -1173,7 +1546,7 @@ def resolve_site_dir(
     environ: Mapping[str, str] = env if env is not None else os.environ
     _resolve_home_dir(environ)
 
-    if dir_path is not None and not isinstance(dir_path, str):
+    if dir_path is not None and type(dir_path) is not str:
         raise SiteSyncError(f"dir_path must be a string; got {type(dir_path).__name__}")
     if dir_path is not None:
         _validate_no_forbidden_unicode(dir_path, label="dir=")
@@ -1194,7 +1567,7 @@ def resolve_site_dir(
         private_ensured = False
     else:
         site_env_raw = environ.get("STAYTURGID_SITE_DIR", "")
-        if not isinstance(site_env_raw, str):
+        if type(site_env_raw) is not str:
             raise SiteSyncError(f"STAYTURGID_SITE_DIR must be a string; got {type(site_env_raw).__name__}")
         _validate_no_forbidden_unicode(site_env_raw, label="STAYTURGID_SITE_DIR")
         site_env = site_env_raw.strip()
@@ -1260,7 +1633,7 @@ def _load_lockfile_from_fd(site_fd: int, site_dir: Path) -> dict[str, Any] | Non
         raise SiteSyncError(f"cannot parse lockfile {_scrub_text(str(path))}: {_scrub_text(str(exc))}") from exc
     if data is None:
         return None
-    if not isinstance(data, dict):
+    if type(data) is not dict:
         raise SiteSyncError(f"lockfile root must be a mapping: {_scrub_text(str(path))}")
     return data
 
@@ -1281,17 +1654,17 @@ def lockfile_hashes(lockfile: dict[str, Any] | None) -> dict[str, str]:
     files = lockfile.get("files")
     if files is None:
         return {}
-    if not isinstance(files, list):
+    if type(files) is not list:
         raise SiteSyncError("lockfile 'files' must be a list")
     out: dict[str, str] = {}
     for index, item in enumerate(files):
-        if not isinstance(item, dict):
+        if type(item) is not dict:
             raise SiteSyncError(f"lockfile files[{index}] must be a mapping")
         path = item.get("path")
         digest = item.get("sha256")
-        if not isinstance(path, str) or _has_forbidden_unicode(path) or not path.strip():
+        if type(path) is not str or _has_forbidden_unicode(path) or not path.strip():
             raise SiteSyncError(f"lockfile files[{index}].path must be a non-empty string")
-        if not isinstance(digest, str) or _has_forbidden_unicode(digest) or not digest.strip():
+        if type(digest) is not str or _has_forbidden_unicode(digest) or not digest.strip():
             raise SiteSyncError(f"lockfile files[{index}].sha256 must be a non-empty string")
         out[path.strip()] = digest.strip().lower()
     return out
@@ -1309,7 +1682,7 @@ def _json_string_escape(value: object) -> str:
     into these fragments unescaped otherwise, which lets a crafted host name
     containing a quote inject or corrupt structure in the generated file.
     """
-    if isinstance(value, int) and not isinstance(value, bool):
+    if type(value) is int:
         _check_int_bounds(value, source="json_string_escape")
     try:
         text = str(value)
@@ -1327,7 +1700,7 @@ def _shell_quote(value: object) -> str:
     which lets a host name containing shell metacharacters break out of the
     intended single argument.
     """
-    if isinstance(value, int) and not isinstance(value, bool):
+    if type(value) is int:
         _check_int_bounds(value, source="shell_quote")
     try:
         text = str(value)
@@ -1348,7 +1721,7 @@ def _make_product_file_filter(product_root_path: Path | None):
     base = _make_abs_no_resolve(product_root_path or REPO_ROOT, label="product root")
 
     def _product_file(rel_path: str) -> str:
-        if not isinstance(rel_path, str) or not rel_path.strip():
+        if type(rel_path) is not str or not rel_path.strip():
             raise SiteSyncError("product_file path must be a non-empty string")
         _validate_no_forbidden_unicode(rel_path, label="product_file path")
         if "\\" in rel_path or rel_path.startswith("/") or rel_path.endswith("/"):
@@ -1489,7 +1862,7 @@ def _collect_inventory_hosts(doc: Any) -> list[dict[str, Any]]:
     ``all:``-rooted inventories — every projection saw zero hosts.)
     """
     out: list[dict[str, Any]] = []
-    if not isinstance(doc, dict):
+    if type(doc) is not dict:
         return out
 
     stack: list[tuple[Any, int]] = [(group, 1) for group in reversed(list(doc.values()))]
@@ -1497,7 +1870,7 @@ def _collect_inventory_hosts(doc: Any) -> list[dict[str, Any]]:
     visited = 0
     while stack:
         group, depth = stack.pop()
-        if not isinstance(group, dict):
+        if type(group) is not dict:
             continue
         if depth > _MAX_YAML_DEPTH:
             raise SiteSyncError(f"inventory group nesting depth exceeds {_MAX_YAML_DEPTH}")
@@ -1509,21 +1882,21 @@ def _collect_inventory_hosts(doc: Any) -> list[dict[str, Any]]:
         if visited > _MAX_YAML_NODES:
             raise SiteSyncError(f"inventory group count exceeds {_MAX_YAML_NODES}")
         hosts = group.get("hosts")
-        if isinstance(hosts, dict):
+        if type(hosts) is dict:
             for name, vars_raw in hosts.items():
-                if not isinstance(name, str):
+                if type(name) is not str:
                     raise SiteSyncError("inventory host name must be a string")
                 _validate_no_forbidden_unicode(name, label="inventory host name")
                 entry: dict[str, Any] = {"name": name}
-                if isinstance(vars_raw, dict):
+                if type(vars_raw) is dict:
                     for key, value in vars_raw.items():
-                        if not isinstance(key, str):
+                        if type(key) is not str:
                             raise SiteSyncError("inventory host variable key must be a string")
                         _validate_no_forbidden_unicode(key, label="inventory host variable key")
                         entry[key] = value
                 out.append(entry)
         children = group.get("children")
-        if isinstance(children, dict):
+        if type(children) is dict:
             for child in reversed(list(children.values())):
                 stack.append((child, depth + 1))
     return out
@@ -1534,30 +1907,29 @@ def _ports_by_service(ports_doc: dict[str, Any]) -> dict[str, int]:
     result: dict[str, int] = {}
 
     def _ingest(entries: Any) -> None:
-        if not isinstance(entries, list):
+        if type(entries) is not list:
             return
         for entry in entries:
-            if not isinstance(entry, dict):
+            if type(entry) is not dict:
                 continue
             service = entry.get("service")
             port = entry.get("port")
             if (
-                isinstance(service, str)
+                type(service) is str
                 and not _has_forbidden_unicode(service)
                 and service.strip()
-                and isinstance(port, int)
-                and not isinstance(port, bool)
+                and type(port) is int
                 and 1 <= port <= 65535
             ):
                 result[service.strip()] = port
 
     hosts = ports_doc.get("hosts")
-    if isinstance(hosts, dict):
+    if type(hosts) is dict:
         for host_data in hosts.values():
-            if isinstance(host_data, dict):
+            if type(host_data) is dict:
                 _ingest(host_data.get("ports"))
     product_defaults = ports_doc.get("product_defaults")
-    if isinstance(product_defaults, dict):
+    if type(product_defaults) is dict:
         for group_entries in product_defaults.values():
             _ingest(group_entries)
     return result
@@ -1603,7 +1975,7 @@ def _site_deploy_name(site_dir: Path, *, site_fd: int | None = None) -> str:
         raise SiteSyncError(
             f"cannot determine primary site checkout for {_scrub_text(site_str)}: {_scrub_text(str(exc))}"
         ) from exc
-    if result.returncode != 0:
+    if type(result.returncode) is not int or result.returncode != 0:
         detail = _scrub_text((result.stderr or result.stdout or b"").decode("utf-8", errors="replace").strip())
         raise SiteSyncError(f"cannot determine primary site checkout for {_scrub_text(site_str)}: {detail}")
     if len(result.stdout) > _MAX_SUBPROCESS_OUTPUT_BYTES:
@@ -1665,7 +2037,7 @@ def _site_render_context(
             site_map.path("inventory"),
             label="inventory",
         )
-        if isinstance(inventory, dict):
+        if type(inventory) is dict:
             context["inventory_loaded"] = "true"
             hosts = _collect_inventory_hosts(inventory)
             # Dedupe by name (a host may appear under multiple groups); first wins.
@@ -1673,13 +2045,13 @@ def _site_render_context(
             unique: list[dict[str, Any]] = []
             for host in hosts:
                 name_raw = host.get("name", "")
-                if not isinstance(name_raw, str):
+                if type(name_raw) is not str:
                     continue
                 _validate_no_forbidden_unicode(name_raw, label="inventory host name")
                 if not name_raw or name_raw in seen:
                     continue
                 label_raw = host.get("device_label")
-                if isinstance(label_raw, str):
+                if type(label_raw) is str:
                     _validate_no_forbidden_unicode(label_raw, label="inventory device_label")
                 seen.add(name_raw)
                 unique.append(host)
@@ -1693,9 +2065,9 @@ def _site_render_context(
             site_map.path("registry_ports"),
             label="registry_ports",
         )
-        if isinstance(ports_doc, dict):
+        if type(ports_doc) is dict:
             reg_product = ports_doc.get("product")
-            if isinstance(reg_product, str):
+            if type(reg_product) is str:
                 _validate_no_forbidden_unicode(reg_product, label="registry product")
                 context["registry_product"] = reg_product
             context["ports"] = _ports_by_service(ports_doc)
@@ -1706,7 +2078,7 @@ def _site_render_context(
             site_map.path("registry_paths"),
             label="registry_paths",
         )
-        if isinstance(paths_doc, dict) and isinstance(paths_doc.get("prefixes"), dict):
+        if type(paths_doc) is dict and type(paths_doc.get("prefixes")) is dict:
             # Expose as JSON string for templates that need it later; unused in C3.
             context["registry_has_paths"] = "true"
 
@@ -1729,9 +2101,9 @@ def _site_render_context(
                 fallback_gv,
                 label="inventory group_vars/all.yml",
             )
-        if isinstance(gv, dict):
+        if type(gv) is dict:
             public_hostname = gv.get("caddy_public_hostname")
-            if isinstance(public_hostname, str):
+            if type(public_hostname) is str:
                 _validate_no_forbidden_unicode(public_hostname, label="caddy_public_hostname")
                 if public_hostname.strip():
                     context["openobserve_http_prefix"] = "/oo"
@@ -2002,7 +2374,7 @@ def build_plan(
             lock_bytes = existing_lock_bytes
             lock_action: ActionKind = "skip"
             preserved = existing_lock.get("synced")
-            if isinstance(preserved, str) and not _has_forbidden_unicode(preserved) and preserved.strip():
+            if type(preserved) is str and not _has_forbidden_unicode(preserved) and preserved.strip():
                 synced_at = preserved.strip()
         else:
             lock_doc = build_lockfile_document(
@@ -2064,7 +2436,7 @@ def _plan_olivetin_projection(plan: SyncPlan, *, home: Path | None = None):
         )
     finally:
         _safe_close(site_fd)
-    if isinstance(ports_doc, dict):
+    if type(ports_doc) is dict:
         ports = _ports_by_service(ports_doc)
     fragment = next(
         (item.content for item in plan.files if item.relative_path == OLIVETIN_FRAGMENT_RELATIVE),
@@ -2325,7 +2697,7 @@ def _docs_markdown() -> str:
 
 
 def _parse_mode(value: str) -> Mode:
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise SiteSyncError(f"mode must be a string; got {type(value).__name__}")
     _validate_no_forbidden_unicode(value, label="mode")
     mode = value.strip().lower()
@@ -2343,7 +2715,7 @@ def _parse_bool_flag(value: str | bool | None) -> bool:
         return False
     if value is True:
         return True
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise SiteSyncError(f"force-generated must be a bool or string (0/1 or true/false); got {type(value).__name__}")
     _validate_no_forbidden_unicode(value, label="force-generated")
     text = value.strip().lower()
@@ -2502,11 +2874,11 @@ def _merge_assignments(
     assignments: Sequence[str],
 ) -> tuple[str, str, bool]:
     """Merge KEY=VALUE tokens (from the just wrapper) into flag values."""
-    if not isinstance(dir_path, str):
+    if type(dir_path) is not str:
         raise SiteSyncError(f"dir must be a string; got {type(dir_path).__name__}")
-    if not isinstance(mode, str):
+    if type(mode) is not str:
         raise SiteSyncError(f"mode must be a string; got {type(mode).__name__}")
-    if not isinstance(force_generated, bool):
+    if type(force_generated) is not bool:
         raise SiteSyncError(f"force_generated must be a bool; got {type(force_generated).__name__}")
     _validate_no_forbidden_unicode(dir_path, label="dir")
     _validate_no_forbidden_unicode(mode, label="mode")
@@ -2517,7 +2889,7 @@ def _merge_assignments(
         "force-generated": "1" if force_generated else "0",
     }
     for token in assignments:
-        if not isinstance(token, str):
+        if type(token) is not str:
             raise SiteSyncError(f"assignment must be a string; got {type(token).__name__}")
         _validate_no_forbidden_unicode(token, label="assignment")
         if "=" not in token:
