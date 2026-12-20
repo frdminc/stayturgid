@@ -19,6 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROFILES_JSON = REPO_ROOT / "control" / "lib" / "fleet_app_profiles.json"
 COLLECTION = REPO_ROOT / "ansible_collections" / "stayturgid" / "android_common"
 
+ADB_CONNECT_TIMEOUT_SEC = 15
+ADB_RUN_TIMEOUT_SEC = 30
+
 sys.path.insert(0, str(REPO_ROOT / "control" / "lib"))
 sys.path.insert(0, str(COLLECTION / "plugins" / "module_utils"))
 import fleet_privileges as fp
@@ -26,15 +29,33 @@ import stayturgid_device as dev
 
 
 def load_profiles() -> list[dict]:
-    if not PROFILES_JSON.is_file():
-        raise SystemExit("missing %s" % PROFILES_JSON)
-    return json.loads(PROFILES_JSON.read_text())
+    try:
+        if not PROFILES_JSON.is_file():
+            raise SystemExit(f"missing {PROFILES_JSON}")
+        raw = PROFILES_JSON.read_text()
+    except OSError as exc:
+        raise SystemExit(f"cannot read {PROFILES_JSON}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid JSON in {PROFILES_JSON}: {exc}") from exc
+    if not isinstance(data, list):
+        raise SystemExit(f"expected JSON list in {PROFILES_JSON}, got {type(data).__name__}")
+    return data
 
 
 def adb_run(cmd: list[str], **kwargs) -> tuple[int, str, str]:
-    if cmd and cmd[0] == "adb":
-        cmd[0] = dev.adb_bin()
-    result = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    argv = list(cmd)
+    if argv and argv[0] == "adb":
+        argv[0] = dev.adb_bin()
+    kwargs.setdefault("timeout", ADB_RUN_TIMEOUT_SEC)
+    kwargs.setdefault("check", False)
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, **kwargs)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"adb timed out after {kwargs['timeout']}s"
+    except OSError as exc:
+        return 1, "", str(exc)
     return result.returncode, result.stdout, result.stderr
 
 
@@ -66,7 +87,16 @@ def main(argv: list[str] | None = None) -> int:
 
     alias = argv[0]
     serial = dev.resolve_adb(alias)
-    subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True)
+    try:
+        subprocess.run(
+            [dev.adb_bin(), "connect", serial],
+            capture_output=True,
+            text=True,
+            timeout=ADB_CONNECT_TIMEOUT_SEC,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"WARNING: adb connect {serial} failed: {exc}", file=sys.stderr)
 
     profiles = load_profiles()
     print("Hardening %d fleet app profile(s) on %s..." % (len(profiles), alias))
