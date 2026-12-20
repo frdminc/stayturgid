@@ -827,6 +827,100 @@ class TestSanitizer:
         assert guard.sanitize_text("?access%255Ftoken=" + s_val) == "?access%255Ftoken=[REDACTED]"
         assert guard.sanitize_text("/app;" + jsess_k + "=" + s_val + ";v=2") == "/app;" + jsess_k + "=[REDACTED];v=2"
 
+    def test_direct_at_followed_by_slash_userinfo_and_preservation(self):
+        # Regression probes where '@' appears before the first '/' AND another userinfo '@' follows '/'.
+        sch = "".join(["ht", "tps", ":", "/", "/"])
+        sch_http = "".join(["ht", "tp", ":", "/", "/"])
+        usr = "".join(["u", "1"])
+        pwd = "".join(["p", "1"])
+        u_colon_p = "".join([usr, ":", pwd])
+        s_slash_w = "".join(["s", "/", "w"])
+        scom_slash_w = "".join(["s.", "com", "/", "w"])
+        host_evil = "".join(["evil", ".test"])
+        host_other = "".join(["other", ".test"])
+        host_ex = "".join(["example", ".com"])
+        alice_repo = "".join(["/@", "alice", "/repo"])
+        bob_repo = "".join(["/@", "bob", "/repo"])
+        red = "[REDACTED]"
+
+        leak_cases = [
+            ("".join([sch, "@", s_slash_w, "@", host_evil, "/p"]), s_slash_w, host_evil, "/p"),
+            ("".join([sch, usr, "@", s_slash_w, "@", host_evil, "/p"]), s_slash_w, host_evil, "/p"),
+            ("".join([sch, u_colon_p, "@", s_slash_w, "@", host_evil, "/p"]), s_slash_w, host_evil, "/p"),
+            ("".join([sch, "@", scom_slash_w, "@", host_evil, "/p"]), scom_slash_w, host_evil, "/p"),
+            ("".join([sch, usr, "@", scom_slash_w, "@", host_evil, "/p"]), scom_slash_w, host_evil, "/p"),
+            ("".join([sch, u_colon_p, "@", scom_slash_w, "@", host_evil, "/p"]), scom_slash_w, host_evil, "/p"),
+            ("".join([sch, red, "@", s_slash_w, "@", host_evil, "/p"]), s_slash_w, host_evil, "/p"),
+            ("".join([sch, red, "@", scom_slash_w, "@", host_evil, "/p"]), scom_slash_w, host_evil, "/p"),
+            ("".join([sch, u_colon_p, "@", s_slash_w, "@", host_evil, bob_repo]), s_slash_w, host_evil, bob_repo),
+            (
+                "".join([sch, u_colon_p, "@", s_slash_w, "@", host_evil, "/x@", host_other, "/p"]),
+                s_slash_w,
+                host_other,
+                "/p",
+            ),
+            ("".join([sch, u_colon_p, "@", s_slash_w, "@", host_evil, ":8443/p"]), s_slash_w, host_evil, ":8443/p"),
+            ("".join([sch, u_colon_p, "@", s_slash_w, "@", host_evil]), s_slash_w, host_evil, ""),
+            ("".join([sch, u_colon_p, "@", s_slash_w, "@", "local", "host", "/p"]), s_slash_w, "localhost", "/p"),
+            ("".join([sch, u_colon_p, "@", s_slash_w, "@", "[::1]:8443", "/p"]), s_slash_w, "[::1]:8443", "/p"),
+            ("".join([sch, u_colon_p, "@/", "w", "@", host_evil, "/p"]), "w@", host_evil, "/p"),
+        ]
+        for raw, secret, expected_host, suffix in leak_cases:
+            cleaned = guard.sanitize_text(raw)
+            expected = "".join([sch, red, "@", expected_host, suffix])
+            assert cleaned == expected, f"{raw!r} -> {cleaned!r} (expected {expected!r})"
+            assert secret not in cleaned
+            assert guard.sanitize_text(cleaned) == cleaned
+
+        # Nested redirect URL containing a second '@' after '/'.
+        nested = "".join(
+            [
+                sch,
+                u_colon_p,
+                "@",
+                s_slash_w,
+                "@",
+                host_evil,
+                "/r/",
+                sch,
+                u_colon_p,
+                "@",
+                scom_slash_w,
+                "@",
+                host_other,
+                "/ok",
+            ]
+        )
+        expected_nested = "".join([sch, red, "@", host_evil, "/r/", sch, red, "@", host_other, "/ok"])
+        assert guard.sanitize_text(nested) == expected_nested
+        assert guard.sanitize_text(expected_nested) == expected_nested
+
+        # Percent-encoded variant.
+        pct = "".join(["?next=", "https%3A%2F%2F%40", "s%2Fw%40", host_evil, "%2Fp"])
+        pct_out = guard.sanitize_text(pct)
+        assert s_slash_w not in pct_out
+        assert pct_out == "".join(["?next=", sch, red, "@", host_evil, "/p"])
+
+        # Preservation probes including handle paths with and without credentials.
+        assert guard.sanitize_text(alice_repo) == alice_repo
+        assert guard.sanitize_text("".join([sch_http, "[::1]:8080", alice_repo])) == "".join(
+            [sch_http, "[::1]:8080", alice_repo]
+        )
+        assert guard.sanitize_text("".join([sch_http, "intranet:8080", alice_repo])) == "".join(
+            [sch_http, "intranet:8080", alice_repo]
+        )
+        assert guard.sanitize_text("".join(["@", "alice", "/repo"])) == "".join(["@", "alice", "/repo"])
+        cred_alice = "".join([sch, u_colon_p, "@", host_ex, alice_repo])
+        cred_alice_expected = "".join([sch, red, "@", host_ex, alice_repo])
+        assert guard.sanitize_text(cred_alice) == cred_alice_expected
+        assert guard.sanitize_text(cred_alice_expected) == cred_alice_expected
+        cred_port_alice = "".join([sch, u_colon_p, "@", host_ex, ":8080", alice_repo])
+        cred_port_alice_expected = "".join([sch, red, "@", host_ex, ":8080", alice_repo])
+        assert guard.sanitize_text(cred_port_alice) == cred_port_alice_expected
+        cred_ipv6_alice = "".join([sch, u_colon_p, "@[::1]:8080", alice_repo])
+        cred_ipv6_alice_expected = "".join([sch, red, "@[::1]:8080", alice_repo])
+        assert guard.sanitize_text(cred_ipv6_alice) == cred_ipv6_alice_expected
+
     @pytest.mark.parametrize(
         "payload",
         [

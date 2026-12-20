@@ -810,8 +810,8 @@ def _is_host_after_at(host_part: str) -> bool:
     return len(labels) >= 2 and all(_HOST_LABEL_RE.fullmatch(label) is not None for label in labels)
 
 
-def _find_slash_userinfo_at(cand: str, first_slash: int) -> int:
-    has_invalid = _has_invalid_port(cand[:first_slash])
+def _find_slash_userinfo_at(cand: str, first_slash: int, *, host_start: int = 0) -> int:
+    has_invalid = _has_invalid_port(cand[host_start:first_slash])
     seg_start = first_slash
     cand_len = len(cand)
     matched_at = -1
@@ -926,15 +926,15 @@ def _redact_url_userinfo(text: str) -> str:
             continue
         before_slash = cand if first_slash < 0 else cand[:first_slash]
         direct_at = before_slash.rfind("@")
-        if direct_at >= 0:
+        slash_at = (
+            _find_slash_userinfo_at(cand, first_slash, host_start=direct_at + 1 if direct_at >= 0 else 0)
+            if first_slash >= 0 and cand.find("@", first_slash) >= 0
+            else -1
+        )
+        best_at = slash_at if slash_at >= 0 else direct_at
+        if best_at >= 0:
             out.append(_REDACTED)
-            out.append(before_slash[direct_at:])
-            pos = auth_start + len(before_slash)
-            continue
-        slash_at = _find_slash_userinfo_at(cand, first_slash)
-        if slash_at >= 0:
-            out.append(_REDACTED)
-            out.append(cand[slash_at:])
+            out.append(cand[best_at:])
         else:
             out.append(cand)
         pos = tok_end
