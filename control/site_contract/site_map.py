@@ -69,7 +69,6 @@ _SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+_.-")
 _HOST_CHARS = frozenset(string.ascii_letters + string.digits + ".-")
 _IPV6_CHARS = frozenset(string.hexdigits + ":.%")
 _PEM_LABEL_CHARS = frozenset(string.ascii_letters + string.digits + " _-")
-_URL_STOP_CHARS = frozenset(" \n\"'<>)]}`")
 _AUTH_DELIM_CHARS = frozenset(" \n,;)]}\"'")
 _ENCODED_SPLIT_CHARS = frozenset(" \n\"'<>()[]{}`&,;")
 _ANSI_STRING_STARTERS = frozenset("]PX^_")
@@ -138,6 +137,7 @@ _SECRET_KV_SUFFIXES = (
     "_signature",
 )
 _CONTROL_OR_ESC_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+_URL_STOP_RE = re.compile(r"[ \n\"'<>)\]}`]")
 
 
 def _is_control_char(ch: str) -> bool:
@@ -473,6 +473,9 @@ def _scrub_urls_and_fragments(text: str) -> str:
     n = len(text)
     out: list[str] = []
     i = 0
+    next_stop = -1
+    next_q = text.find("?", 0)
+    next_h = text.find("#", 0)
     while i < n:
         pos = text.find("://", i)
         if pos == -1:
@@ -486,37 +489,43 @@ def _scrub_urls_and_fragments(text: str) -> str:
             i = pos + 3
             continue
         out.append(text[i:scheme_start])
-        url_end = pos + 3
-        while url_end < n and text[url_end] not in _URL_STOP_CHARS:
-            url_end += 1
-        q_pos = text.find("?", pos + 3, url_end)
-        h_pos = text.find("#", pos + 3, url_end)
+        body_start = pos + 3
+        if next_stop < body_start:
+            stop_match = _URL_STOP_RE.search(text, body_start)
+            next_stop = n if stop_match is None else stop_match.start()
+        url_end = next_stop
+        if next_q != -1 and next_q < body_start:
+            next_q = text.find("?", body_start)
+        if next_h != -1 and next_h < body_start:
+            next_h = text.find("#", body_start)
+        q_pos = next_q if next_q != -1 and next_q < url_end else -1
+        h_pos = next_h if next_h != -1 and next_h < url_end else -1
         if q_pos == -1:
             qf_pos = url_end if h_pos == -1 else h_pos
         elif h_pos == -1:
             qf_pos = q_pos
         else:
             qf_pos = min(q_pos, h_pos)
-        scan = pos + 3
+        scan = body_start
         while True:
             next_sep = text.find("://", scan, qf_pos)
             if next_sep == -1:
                 break
             next_scheme = next_sep
-            while next_scheme > pos + 3 and text[next_scheme - 1] in _SCHEME_CHARS:
+            while next_scheme > body_start and text[next_scheme - 1] in _SCHEME_CHARS:
                 next_scheme -= 1
-            if next_scheme > pos + 3 and next_scheme < next_sep and text[next_scheme - 1] in _URL_SPLIT_PREDECESSORS:
-                before = text[pos + 3 : next_scheme - 1]
+            if next_scheme > body_start and next_scheme < next_sep and text[next_scheme - 1] in _URL_SPLIT_PREDECESSORS:
+                before = text[body_start : next_scheme - 1]
                 if _should_split_url_before(before):
                     url_end = next_scheme - 1
-                    q_pos = text.find("?", pos + 3, url_end)
-                    h_pos = text.find("#", pos + 3, url_end)
+                    q_pos = next_q if next_q != -1 and next_q < url_end else -1
+                    h_pos = next_h if next_h != -1 and next_h < url_end else -1
                     break
             scan = next_sep + 3
 
-        raw_rest = text[pos + 3 : url_end]
-        rel_q = -1 if q_pos == -1 else q_pos - (pos + 3)
-        rel_h = -1 if h_pos == -1 else h_pos - (pos + 3)
+        raw_rest = text[body_start:url_end]
+        rel_q = -1 if q_pos == -1 else q_pos - body_start
+        rel_h = -1 if h_pos == -1 else h_pos - body_start
         if rel_q == -1:
             split_idx = len(raw_rest) if rel_h == -1 else rel_h
         elif rel_h == -1:
@@ -552,7 +561,7 @@ def _scrub_urls_and_fragments(text: str) -> str:
             if semi_idx != -1:
                 authority_and_path = authority_and_path[: semi_idx + 1] + "<redacted>"
 
-        out.append(text[scheme_start : pos + 3])
+        out.append(text[scheme_start:body_start])
         out.append(authority_and_path)
         if has_query:
             out.append("?<redacted>")
@@ -567,6 +576,7 @@ def _scrub_urls_and_fragments(text: str) -> str:
     m = len(joined)
     frag_out: list[str] = []
     j = 0
+    next_stop = -1
     next_q = joined.find("?", 0)
     next_h = joined.find("#", 0)
     while j < m:
@@ -584,11 +594,12 @@ def _scrub_urls_and_fragments(text: str) -> str:
             frag_out.append(joined[j:])
             break
         marker = joined[pos]
-        end_pos = pos + 1
-        while end_pos < m and joined[end_pos] not in _URL_STOP_CHARS:
-            if marker == "?" and joined[end_pos] == "#":
-                break
-            end_pos += 1
+        if next_stop < pos + 1:
+            stop_match = _URL_STOP_RE.search(joined, pos + 1)
+            next_stop = m if stop_match is None else stop_match.start()
+        end_pos = next_stop
+        if marker == "?" and next_h != -1 and next_h < end_pos:
+            end_pos = next_h
         if end_pos > pos + 1 and _has_secret_kv(joined, lower, pos + 1, end_pos):
             frag_out.append(joined[j:pos])
             frag_out.append(marker + "<redacted>")

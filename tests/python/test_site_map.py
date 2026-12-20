@@ -661,6 +661,23 @@ def test_sanitizer_url_credentials_queries_fragments_and_encodings() -> None:
         assert leaked not in out_multi
     assert out_multi.count("<redacted>@") == 3
 
+    # Comma/semicolon inside passwords across comma/semicolon-separated cred+cred and clean+cred URLs
+    pw_comma = "s" + "1," + "x"
+    pw_semi = "s" + "2;" + "y"
+    u_comma_pw = _build_url("https", "a.example.test", user="u1", pass_part=pw_comma, path="/p")
+    u_semi_pw = _build_url("https", "b.example.test", user="u2", pass_part=pw_semi, path="/p")
+    for sep in (",", ";"):
+        out_cc = str(sm.SiteMapError(u_comma_pw + sep + u_semi_pw))
+        for leaked in ("u1", "u2", pw_comma, pw_semi, "s1", "s2"):
+            assert leaked not in out_cc
+        assert out_cc == f"https://<redacted>@a.example.test/p{sep}https://<redacted>@b.example.test/p"
+    out_clean_comma = str(sm.SiteMapError("https://a.example.test," + u_comma_pw))
+    assert "u1" not in out_clean_comma and pw_comma not in out_clean_comma and "s1" not in out_clean_comma
+    assert out_clean_comma == "https://a.example.test,https://<redacted>@a.example.test/p"
+    out_clean_semi = str(sm.SiteMapError("https://a.example.test;" + u_semi_pw))
+    assert "u2" not in out_clean_semi and pw_semi not in out_clean_semi and "s2" not in out_clean_semi
+    assert out_clean_semi == "https://a.example.test;https://<redacted>@b.example.test/p"
+
     # Slash-only credential and @ with /
     slash_cred = "/"
     dbl_slash_cred = "/" + "/"
@@ -872,6 +889,10 @@ def test_sanitizer_auth_headers_pem_and_ansi() -> None:
 def test_sanitizer_linear_time_benchmarks() -> None:
     auth_hdr = "Auth" + "orization: "
     acc_kv = "access_" + "tok" + "en=" + "S" + "EC1"
+    comma_url = "https://" + "a.example.test/x,"
+    semi_url = "https://" + "a.example.test/x;"
+    at_url = "https://" + "a" + "@" + "b.test/,"
+    rep_cred_url = _build_url("https", "a.example.test", user="u" + "1", pass_part="p" + "w," + "1", path="/x") + ","
     payloads = [
         "a://" * 25_000,
         ("-" * 5 + "BEGIN ") * 10_000,
@@ -884,6 +905,10 @@ def test_sanitizer_linear_time_benchmarks() -> None:
         "?" * 50_000,
         "#" * 50_000,
         "?" * 50_000 + acc_kv,
+        comma_url * 2_000,
+        semi_url * 2_000,
+        at_url * 2_800,
+        rep_cred_url * 1_600,
     ]
     for payload in payloads:
         t0 = time.perf_counter()
@@ -891,3 +916,10 @@ def test_sanitizer_linear_time_benchmarks() -> None:
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.1, f"sanitizer took {elapsed:.3f}s on {payload[:32]!r}"
         _assert_no_controls(result)
+    assert "<redacted>@b.test/," in str(sm.SiteMapError(at_url * 2_800))
+    assert "a@b.test" not in str(sm.SiteMapError(at_url * 2_800))
+    assert "pw,1" not in str(sm.SiteMapError(rep_cred_url * 1_600))
+    assert sm._scrub_urls_and_fragments(comma_url * 2_000) == comma_url * 2_000
+    assert (
+        sm._scrub_urls_and_fragments(semi_url * 2_000) == semi_url * 1_999 + "https://" + "a.example.test/x;<redacted>"
+    )
