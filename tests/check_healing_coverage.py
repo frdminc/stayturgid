@@ -18,6 +18,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import re
 import sys
@@ -44,6 +45,7 @@ class CheckResult:
     drift_ids: set[str] = field(default_factory=set)
     unknown_mechs: set[str] = field(default_factory=set)
     no_must_defined: list[str] = field(default_factory=list)
+    missing_files: list[tuple[str, str]] = field(default_factory=list)
     errors: int = 0
 
 
@@ -69,36 +71,53 @@ def extract_ids_from_file(filepath: Path) -> set[str]:
     return ids
 
 
-def resolve_files(patterns: list[str]) -> list[Path]:
+def resolve_files_checked(patterns: list[str], *, root: Path = REPO) -> tuple[list[Path], list[str]]:
+    """Resolve file paths and globs relative to root, returning (files, missing_patterns)."""
     paths: list[Path] = []
+    missing: list[str] = []
     seen: set[str] = set()
     for pat in patterns:
-        if "*" in pat or "?" in pat:
-            for p in sorted(REPO.glob(pat)):
+        if not pat.strip():
+            missing.append(pat)
+            continue
+        if glob.has_magic(pat):
+            matches = [p for p in sorted(root.glob(pat)) if p.is_file()]
+            if not matches:
+                missing.append(pat)
+                continue
+            for p in matches:
                 if str(p) not in seen:
                     seen.add(str(p))
                     paths.append(p)
         else:
-            p = REPO / pat
-            if p.is_file() and str(p) not in seen:
+            p = root / pat
+            if not p.is_file():
+                missing.append(pat)
+                continue
+            if str(p) not in seen:
                 seen.add(str(p))
                 paths.append(p)
+    return paths, missing
+
+
+def resolve_files(patterns: list[str]) -> list[Path]:
+    paths, _ = resolve_files_checked(patterns)
     return paths
 
 
-def load_registry() -> dict[str, Any]:
+def load_registry(registry_path: Path = REGISTRY_PATH) -> dict[str, Any]:
     try:
-        with open(REGISTRY_PATH, encoding="utf-8") as f:
+        with open(registry_path, encoding="utf-8") as f:
             return json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         print(f"# registry load error: {e}", file=sys.stderr)
         return {}
 
 
-def run_check() -> CheckResult:
+def run_check(registry_path: Path = REGISTRY_PATH, repo_root: Path = REPO) -> CheckResult:
     """Run the full cross-reference check. Returns result without printing TAP."""
     r = CheckResult()
-    reg = load_registry()
+    reg = load_registry(registry_path=registry_path)
     r.registry_loaded = bool(reg)
     if not reg:
         r.errors += 1
@@ -117,9 +136,13 @@ def run_check() -> CheckResult:
     mech_ids: dict[str, set[str]] = {}
 
     for mech_name, mech_conf in sorted(mechanisms.items()):
-        files = resolve_files(mech_conf.get("files", []))
+        files, missing = resolve_files_checked(mech_conf.get("files", []), root=repo_root)
+        for pat in missing:
+            r.missing_files.append((mech_name, pat))
+        r.errors += len(missing)
         if not files:
-            r.errors += 1
+            if not missing:
+                r.errors += 1
             mech_ids[mech_name] = set()
             continue
         combined: set[str] = set()
@@ -205,6 +228,12 @@ def emit_tap(r: CheckResult) -> int:
     for mech_name, count in sorted(r.mech_counts.items()):
         ok(f"mechanism '{mech_name}': {count} healing ID(s) declared")
 
+    for mech_name, pat in sorted(r.missing_files):
+        fail(
+            f"mechanism '{mech_name}': missing source file or unmatched pattern '{pat}'",
+            "Remove the stale entry from tests/healing_registry.json or restore the file",
+        )
+
     for state_id, mech in sorted(r.missing_must):
         fail(
             f"state '{state_id}': missing from must_cover mechanism '{mech}'",
@@ -240,6 +269,8 @@ def emit_summary(r: CheckResult) -> int:
         return 0
 
     parts = []
+    if r.missing_files:
+        parts.append(f"{len(r.missing_files)} missing mechanism file(s)")
     if r.missing_must:
         parts.append(f"{len(r.missing_must)} must_cover gap(s)")
     if r.uncovered_states:
@@ -269,7 +300,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    r = run_check()
+    r = run_check(registry_path=REGISTRY_PATH, repo_root=REPO)
     if args.summary:
         return emit_summary(r)
     return emit_tap(r)
