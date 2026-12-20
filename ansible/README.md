@@ -31,7 +31,7 @@ The deployed `~/.stayturgid/bin/stayturgid_agent_presence.py` includes the conse
 
 ## Prerequisites
 
-- Ansible 2.14+ on the Mac (`brew install ansible` or `just deploy-mac --tags prereqs`)
+- Ansible 2.16+ on the Mac (`brew install ansible` or `just deploy-mac --tags prereqs`)
 - `ansible.posix` + `community.general` collections (`ansible-galaxy collection install -r ansible/requirements.yml -p .ansible/collections`; `just collections` or `just deploy-mac`)
 - SSH to Termux working (`ssh oneui-device` or USB forward to port 8022)
 - `~/.ssh/termux_key` authorized on the device (bootstrap once with `ssh-copy-id`; `termux_userland` role manages keys on every deploy)
