@@ -103,6 +103,18 @@ FIRERPA_LIFECYCLE = os.environ.get(
     "STAYTURGID_FIRERPA_LIFECYCLE",
     os.path.join(FIRERPA_ROOT, "firerpa_lifecycle.py"),
 )
+# Upper bound for `firerpa_lifecycle.py start` at its default --timeout=30.0.
+# Launch + 4 _wait_for phases = 12 + 4*30 = 132s. Adding every declared shell
+# command timeout along the worst-case path: validate() 4*15 (60s), active
+# sha256 + _port_open + flapping-port driver_pids + _port_open (15+5+10+5=35s),
+# signed _copy_atomic (15s), launch+wait (12+30=42s), original-helpers wait
+# (30s), patched _copy_atomic + kill (15+15=30s), replacement wait + remaining
+# driver_pids + kill -9 + retry wait + final _port_open (30+10+15+30+5=90s)
+# = 302s (292s cold start). 320s gives margin while matching the ~5 min
+# scale used by _run_repair_pass (300s; a dead shell still fails fast via _run's
+# 15s timeout). Note: _wait_for calls its predicate once more after deadline,
+# so theoretical worst-case probe overrun is +70s (372s) if every probe stalls.
+FIRERPA_LIFECYCLE_TIMEOUT_SEC = 320
 RISH = os.path.join(BIN, "rish")
 
 
@@ -453,7 +465,7 @@ def _launch_firerpa_via_shell(reason: str) -> bool:
         lifecycle_cmd.extend(["--adb-target", "localhost:5555"])
     else:
         lifecycle_cmd.extend(["--rish", RISH])
-    rc = _run(lifecycle_cmd, timeout=75)
+    rc = _run(lifecycle_cmd, timeout=FIRERPA_LIFECYCLE_TIMEOUT_SEC)
     if rc == 0:
         _boot_log(f"FIRERPA secure {reason} with accessibility coexistence activated via {transport}")
         return True
