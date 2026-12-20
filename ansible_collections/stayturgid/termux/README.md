@@ -3,7 +3,7 @@
 Termux package management over SSH.
 
 - **Modules:** `stayturgid.termux.termux_pkg`, `termux_sshd`, `termux_ssh_bootstrap`,
-  `termux_ssh_probe`
+  `termux_ssh_probe`, `stayturgid_repair_check`, `termux_screen_ready`
 - **Role:** `stayturgid.termux.termux_userland` (in this collection)
 - **Docs:** [termux_pkg.md](../../../docs/ansible/collections/modules/termux_pkg.md),
   [termux_ssh_bootstrap.md](../../../docs/ansible/collections/modules/termux_ssh_bootstrap.md),
