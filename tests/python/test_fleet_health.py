@@ -1512,8 +1512,13 @@ def test_sshd_tasker_still_fires_on_adb_fallback_when_tailscale_up(tmp_path, mon
     [
         (["sshd -D -e"], "sshd=ok"),
         (["/data/data/com.termux/files/usr/bin/sshd -D -e"], "sshd=ok"),
+        (["sshd: /data/data/com.termux/files/usr/bin/sshd [listener] 0 of 10-100 startups"], "sshd=ok"),
+        (["sshd: [listener] 0 of 10-100 startups"], "sshd=ok"),
         (["sshd-session: u0_a601@pts/0"], "sshd=down"),
+        (["sshd-session: u0_a601 [priv]"], "sshd=down"),
         (["sshd-auth: u0_a601 [net]"], "sshd=down"),
+        (["sshd: u0_a601 [priv]"], "sshd=down"),
+        (["sshd: u0_a601 [net]"], "sshd=down"),
         (["sshd: u0_a601@pts/0"], "sshd=down"),
     ],
 )

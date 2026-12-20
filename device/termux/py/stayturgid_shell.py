@@ -436,9 +436,9 @@ def _ere_escape(text: str) -> str:
 
 
 def sshd_liveness_pattern(prefix: str | None = None) -> str:
-    """POSIX ERE matching the sshd listener cmdline (bare or re-exec'd), not sshd-session (#341)."""
+    """POSIX ERE matching the sshd listener cmdline (bare, re-exec'd, or setproctitle), not sshd-session (#341)."""
     p = PREFIX if prefix is None else prefix
-    return "^(%s/bin/)?sshd( |$)" % _ere_escape(p)
+    return "^((%s/bin/)?sshd( |$)|sshd: (.* )?\\[listener\\]( |$))" % _ere_escape(p)
 
 
 def ensure_lib_path():

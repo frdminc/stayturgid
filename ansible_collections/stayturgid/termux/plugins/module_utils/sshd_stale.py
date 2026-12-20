@@ -24,6 +24,15 @@ a missing pidfile or an unreadable /proc entry is not evidence of a stale
 listener. Staleness compares the listener's `/proc/PID/exe` link for ` (deleted)`
 and its `dev:inode` against `$PREFIX/bin/sshd` instead of ctime/mtime, so a
 `chmod` or `touch` never kills a healthy unsupervised listener.
+
+Residual gap: a running listener holds no open fd or mapping to
+`$PREFIX/libexec/sshd-session` (it forks/execs it per connection), so this
+read-only inode check cannot observe a split/partial rebuild that replaces only
+`sshd-session` while keeping `bin/sshd`'s inode. Checking `ctime`/`mtime` would
+false-positive on `chmod`/`touch`, and checking running `sshd-session` children's
+`/proc/*/exe` would false-positive on pre-upgrade sessions that survived a
+listener restart. Termux ships `sshd` and `sshd-session` in the same `openssh`
+package, so normal upgrades always replace `bin/sshd`'s inode.
 """
 
 from __future__ import absolute_import, division, print_function
@@ -62,6 +71,8 @@ case "$exe_id" in ''|*[!0-9:]*|*:*:*) verdict unknown exe-stat-unreadable;; ?*:?
 bin_id="$("$STATCMD" -L -c '%d:%i' "$PREFIX/bin/sshd" 2>/dev/null)"
 case "$bin_id" in ''|*[!0-9:]*|*:*:*) verdict unknown no-binary-id;; ?*:?*) ;; *) verdict unknown no-binary-id;; esac
 if [ "$exe_id" != "$bin_id" ]; then verdict stale binary-replaced; fi
+# Note: libexec/sshd-session is not mapped into the listener process, so inode
+# comparison cannot detect an sshd-session-only replacement (see module docstring).
 verdict fresh
 """
 
@@ -86,8 +97,8 @@ def _ere_escape(text):
 
 
 def sshd_listener_pattern(prefix=TERMUX_PREFIX):
-    """POSIX ERE matching the sshd listener cmdline (bare or re-exec'd), not sshd-session."""
-    return "^(%s/bin/)?sshd( |$)" % _ere_escape(prefix)
+    """POSIX ERE matching the sshd listener cmdline (bare, re-exec'd, or setproctitle), not sshd-session or session children."""
+    return "^((%s/bin/)?sshd( |$)|sshd: (.* )?\\[listener\\]( |$))" % _ere_escape(prefix)
 
 
 def _prefix_line(prefix):

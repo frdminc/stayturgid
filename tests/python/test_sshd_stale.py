@@ -278,3 +278,38 @@ def test_the_check_script_never_writes_or_kills():
 def test_parse_verdict(output, state, reason, supervised):
     v = ss.parse_verdict(output)
     assert (v.state, v.reason, v.supervised) == (state, reason, supervised)
+
+
+def test_sshd_session_only_replacement_stays_fresh_and_is_documented(phone):
+    phone.listener()
+    phone.session_bin.unlink()
+    phone.session_bin.write_bytes(b"session-v2")
+    phone.session_bin.chmod(0o755)
+    v = phone.verdict()
+    assert v.fresh and not v.stale
+    assert "sshd-session" in ss.__doc__
+    assert "Residual gap" in ss.__doc__
+
+
+@pytest.mark.parametrize(
+    ("cmdline", "expected"),
+    [
+        ("sshd", True),
+        ("sshd -D -e", True),
+        ("/data/data/com.termux/files/usr/bin/sshd -D -e", True),
+        ("sshd: /data/data/com.termux/files/usr/bin/sshd [listener] 0 of 10-100 startups", True),
+        ("sshd: [listener] 0 of 10-100 startups", True),
+        ("sshd-session: u0_a601@pts/0", False),
+        ("sshd-session: u0_a601 [priv]", False),
+        ("sshd-session: /data/data/com.termux/files/usr/bin/sshd [listener]", False),
+        ("sshd-auth: u0_a601 [net]", False),
+        ("sshd: u0_a601 [priv]", False),
+        ("sshd: u0_a601 [net]", False),
+        ("sshd: u0_a601@pts/0", False),
+    ],
+)
+def test_sshd_listener_pattern_matches_setproctitle_and_excludes_children(cmdline, expected):
+    import re
+
+    pat = ss.sshd_listener_pattern("/data/data/com.termux/files/usr")
+    assert bool(re.search(pat, cmdline)) is expected

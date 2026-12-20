@@ -171,10 +171,16 @@ def test_restart_on_change_quotes_prefix_and_matches_reexecd_listener(mocker, tm
     inner_chk = subprocess.run(["bash", "-n"], input=inner, text=True, capture_output=True, check=False)
     assert inner_chk.returncode == 0, inner_chk.stderr
     assert "pkill -x sshd" not in inner
-    assert "pkill -f" in inner
+    expected_pkill = shlex.quote(f"{prefix}/bin/pkill")
+    assert f"if [ -x {expected_pkill} ]; then {expected_pkill} -f " in inner
+    assert "; else pkill -f " in inner
     inner_tokens = shlex.split(inner)
     pat = inner_tokens[inner_tokens.index("-f") + 1].rstrip(";")
     assert re.search(pat, f"{prefix}/bin/sshd -D -e")
     assert re.search(pat, "sshd -D -e")
+    assert re.search(pat, f"sshd: {prefix}/bin/sshd [listener] 0 of 10-100 startups")
+    assert re.search(pat, "sshd: [listener] 0 of 10-100 startups")
     assert not re.search(pat, "sshd-session: u0_a601@pts/0")
+    assert not re.search(pat, "sshd: u0_a601 [priv]")
+    assert not re.search(pat, "sshd: u0_a601 [net]")
     assert not re.search(pat, nohup_cmd)

@@ -217,15 +217,18 @@ def main():
         sv = os.path.join(prefix, "bin", "sv")
         svdir = os.path.join(prefix, "var", "service")
         sshd_bin = os.path.join(prefix, "bin", "sshd")
+        pkill = os.path.join(prefix, "bin", "pkill")
         pattern = sshd_listener_pattern(prefix)
         restart = (
             "sleep 5; "
             "if [ -x %(sv)s ] && SVDIR=%(svdir)s %(sv)s status sshd >/dev/null 2>&1; "
             "then SVDIR=%(svdir)s %(sv)s restart sshd; "
-            "else pkill -f %(pattern)s; sleep 1; %(sshd)s; fi"
+            "else if [ -x %(pkill)s ]; then %(pkill)s -f %(pattern)s; else pkill -f %(pattern)s; fi; "
+            "sleep 1; %(sshd)s; fi"
         ) % {
             "sv": shlex.quote(sv),
             "svdir": shlex.quote(svdir),
+            "pkill": shlex.quote(pkill),
             "pattern": shlex.quote(pattern),
             "sshd": shlex.quote(sshd_bin),
         }

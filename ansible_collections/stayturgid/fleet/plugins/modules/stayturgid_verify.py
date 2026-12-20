@@ -135,7 +135,7 @@ def _file_hash(path):
 
 def _sshd_liveness_pattern(prefix=TERMUX_PREFIX):
     escaped = re.sub(r"([\\.^$*+?()[\]{}|])", r"\\\1", prefix)
-    return "^(%s/bin/)?sshd( |$)" % escaped
+    return "^((%s/bin/)?sshd( |$)|sshd: (.* )?\\[listener\\]( |$))" % escaped
 
 
 def check_sshd():
