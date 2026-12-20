@@ -34,6 +34,7 @@ from __future__ import annotations
 import datetime
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -915,6 +916,27 @@ ET_MAC_HEAL_STATE = os.path.join(ROOT, "state", "et-mac-ensure")
 ET_MAC_HEAL_COOLDOWN_SEC = 30 * 60  # re-sync fleet keys on Mac at most 2×/hour
 FIRERPA_HEAL_COOLDOWN_SEC = 30 * 60  # try FIRERPA heal at most 2×/hour per host
 CFENGINE_HEAL_COOLDOWN_SEC = 30 * 60  # try CFEngine heal at most 2×/hour per host
+# Strictly greater than cf-runagent.cf.j2's 30 s protocol timeout so CFEngine
+# surfaces its own timeout cleanly instead of being killed mid-handshake.
+CFENGINE_RUNAGENT_TIMEOUT_SEC = 35
+CFENGINE_LOG_SNIPPET_CHARS = 300
+
+
+_CF_CONTROL_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f-\x9f]")
+
+
+def _cf_log_snippet(text: str | bytes | None, limit: int = CFENGINE_LOG_SNIPPET_CHARS) -> str:
+    """Sanitize, collapse whitespace, and truncate so cf-runagent logs stay single-line."""
+    if text is None:
+        return ""
+    s = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else text
+    s = _CF_CONTROL_RE.sub(" ", s)
+    collapsed = " ".join(s.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    if limit <= 3:
+        return collapsed[:limit]
+    return collapsed[: max(0, limit - 3)] + "..."
 
 
 def _cf_runagent_cmd(cf_runagent: str, cf_config: str, ts_ip: str) -> list:
@@ -959,30 +981,45 @@ def _try_cf_runagent_repair(name: str, ts_ip: str) -> None:
             return
     except OSError:
         pass
-    # Stamp now so every early-return below (missing config, etc.) is also
+    # Stamp now so every early-return below (missing config/binary, etc.) is also
     # rate-limited and does not re-probe port 5308 each health cycle.
     write_state(state_file, int(time.time()))
 
     _fleet_log(INFO, "trigger %s cfengine-heal fallback (ADB+SSH down, 5308 reachable)" % name)
 
-    cf_runagent = "/opt/homebrew/bin/cf-runagent"
-    if not os.path.isfile(cf_runagent):
-        cf_runagent = "cf-runagent"
-
     cf_config = os.path.join(ROOT, "cfengine", "cf-runagent.cf")
     if not os.path.isfile(cf_config):
-        _fleet_log(INFO, "cf-runagent missing config %s" % cf_config)
+        _fleet_log(WARNING, "cf-runagent missing config %s" % cf_config)
         return
+
+    cf_runagent = "/opt/homebrew/bin/cf-runagent"
+    if not (os.path.isfile(cf_runagent) and os.access(cf_runagent, os.X_OK)):
+        resolved = shutil.which("cf-runagent")
+        if not resolved:
+            _fleet_log(WARNING, "cf-runagent binary not found at %s or on PATH" % cf_runagent)
+            return
+        cf_runagent = resolved
 
     cmd = _cf_runagent_cmd(cf_runagent, cf_config, ts_ip)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if r.returncode == 0:
-            _fleet_log(INFO, "cf-runagent %s success: %s" % (name, r.stdout.strip()[:100]))
-        else:
-            _fleet_log(INFO, "cf-runagent %s failed (rc=%s): %s" % (name, r.returncode, r.stderr.strip()[:100]))
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=CFENGINE_RUNAGENT_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as e:
+        _stats_event("heal_triggered", name, heal="cfengine")
+        detail = _cf_log_snippet(e.stderr) or _cf_log_snippet(e.stdout)
+        suffix = (": %s" % detail) if detail else ""
+        _fleet_log(WARNING, "cf-runagent %s timed out after %ss%s" % (name, CFENGINE_RUNAGENT_TIMEOUT_SEC, suffix))
     except Exception as e:
-        _fleet_log(INFO, "cf-runagent %s error: %s" % (name, e))
+        # Includes FileNotFoundError/PermissionError when the subprocess never started.
+        _fleet_log(WARNING, "cf-runagent %s error: %s" % (name, _cf_log_snippet(str(e))))
+    else:
+        _stats_event("heal_triggered", name, heal="cfengine")
+        if r.returncode == 0:
+            _fleet_log(INFO, "cf-runagent %s success: %s" % (name, _cf_log_snippet(r.stdout)))
+        else:
+            # CFEngine often writes EXEC denials and refusals to stdout rather than stderr.
+            parts = [p for p in (_cf_log_snippet(r.stderr), _cf_log_snippet(r.stdout)) if p]
+            detail = _cf_log_snippet(" | ".join(parts))
+            _fleet_log(WARNING, "cf-runagent %s failed (rc=%s): %s" % (name, r.returncode, detail))
 
 
 def _try_firerpa_heal_fallback(name: str, ts_ip: str) -> None:
