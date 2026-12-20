@@ -4,10 +4,9 @@
 from __future__ import annotations
 
 import os
-import re
 import stat
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 _MAX_FILE_BYTES = 1 * 1024 * 1024
@@ -52,7 +51,7 @@ def _validate_body(body: object) -> str:
         if "\x00" in body:
             raise ValueError("body must not contain NUL bytes")
         return body.strip("\n")
-    if isinstance(body, (bytes, bytearray, memoryview)) or not isinstance(body, Iterable):
+    if isinstance(body, (bytes, bytearray, memoryview, Mapping)) or not isinstance(body, Iterable):
         raise TypeError("body must be str or Iterable[str]")
     lines: list[str] = []
     for line in body:
@@ -90,14 +89,16 @@ def replace_marked_block(
 
     block = begin_line + "\n" + (body_text + "\n" if body_text else "") + end_line + "\n"
 
-    # Match an existing line-anchored block (non-greedy, multiline).
-    pattern = re.compile(
-        r"^" + re.escape(begin_line) + r"\n(?:.*?\n)?" + re.escape(end_line) + r"(?:\n|$)",
-        re.MULTILINE | re.DOTALL,
-    )
-    if pattern.search(existing):
-        # Use a callable replacement so backslashes/group references in block stay literal.
-        new_text = pattern.sub(lambda _match: block, existing, count=1)
+    # Linear LF-only line scan: matches the first exact begin line and first following end line.
+    lines = existing.split("\n")
+    try:
+        start = lines.index(begin_line)
+        end_idx = lines.index(end_line, start + 1)
+    except ValueError:
+        pass
+    else:
+        lines[start : end_idx + 1] = [block.removesuffix("\n")]
+        new_text = "\n".join(lines)
         if not new_text.endswith("\n") and new_text:
             new_text += "\n"
         return new_text, new_text != existing

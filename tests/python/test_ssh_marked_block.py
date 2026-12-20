@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,59 @@ def test_replace_marked_block_line_anchored_matching():
     assert updated3.endswith(f"{BEGIN}\nreal\n{END}\n")
 
 
+def test_replace_marked_block_repeated_unclosed_begin_is_linear():
+    text = f"{BEGIN}\n" * 5000
+    t0 = time.perf_counter()
+    updated, changed = smb.replace_marked_block(text, begin=BEGIN, end=END, body="real")
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert changed is True
+    assert updated == f"{text}\n{BEGIN}\nreal\n{END}\n"
+
+
+def test_replace_marked_block_repeated_begin_matches_first_to_first_end():
+    text = f"before\n{BEGIN}\nfirst\n{BEGIN}\nsecond\n{END}\nafter\n{BEGIN}\nother\n{END}\n"
+    updated, changed = smb.replace_marked_block(text, begin=BEGIN, end=END, body="real")
+    assert changed is True
+    assert updated == f"before\n{BEGIN}\nreal\n{END}\nafter\n{BEGIN}\nother\n{END}\n"
+
+
+def test_replace_marked_block_empty_block_with_and_without_trailing_newline():
+    with_nl = f"{BEGIN}\n{END}\n"
+    updated, changed = smb.replace_marked_block(with_nl, begin=BEGIN, end=END, body="new")
+    assert changed is True
+    assert updated == f"{BEGIN}\nnew\n{END}\n"
+
+    same, changed_same = smb.replace_marked_block(with_nl, begin=BEGIN, end=END, body="")
+    assert changed_same is False
+    assert same == with_nl
+
+    without_nl = f"{BEGIN}\n{END}"
+    updated_eof, changed_eof = smb.replace_marked_block(without_nl, begin=BEGIN, end=END, body="new")
+    assert changed_eof is True
+    assert updated_eof == f"{BEGIN}\nnew\n{END}\n"
+
+    same_eof, changed_same_eof = smb.replace_marked_block(without_nl, begin=BEGIN, end=END, body="")
+    assert changed_same_eof is True
+    assert same_eof == f"{BEGIN}\n{END}\n"
+
+
+def test_replace_marked_block_non_exact_begin_and_crlf_preserved():
+    for non_exact in (
+        f"{BEGIN} \nkeep\n{END}\n",
+        f"prefix {BEGIN}\nkeep\n{END}\n",
+        f"prefix\r{BEGIN}\nkeep\n{END}\n",
+    ):
+        updated, changed = smb.replace_marked_block(non_exact, begin=BEGIN, end=END, body="real")
+        assert changed is True
+        assert updated == f"{non_exact}\n{BEGIN}\nreal\n{END}\n"
+
+    crlf_outside = f"top\r\n{BEGIN}\nold\n{END}\nbottom\r\n"
+    updated_crlf, changed_crlf = smb.replace_marked_block(crlf_outside, begin=BEGIN, end=END, body="real")
+    assert changed_crlf is True
+    assert updated_crlf == f"top\r\n{BEGIN}\nreal\n{END}\nbottom\r\n"
+
+
 @pytest.mark.parametrize("bad", [None, 123, b"# BEGIN"])
 def test_replace_marked_block_rejects_non_str_markers(bad: Any):
     with pytest.raises(TypeError):
@@ -146,6 +200,7 @@ def test_replace_marked_block_rejects_invalid_text(bad_text: Any):
         None,
         ["ok", 42],
         ["ok", b"bytes"],
+        {"k": "v"},
     ],
 )
 def test_replace_marked_block_rejects_invalid_body_types(bad_body: Any):
