@@ -85,14 +85,37 @@ _COMPONENT_LEFT_DELIMS = frozenset(" \t=:{[(,")
 _COMPONENT_RIGHT_DELIMS = frozenset(" \t\r\n}],")
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _ASCII_ALPHA = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _URL_STOP_CHARS = frozenset(" \t\r\n\"'<>")
+_BARE_STOP_CHARS = _URL_STOP_CHARS | frozenset(")]},")
+_BARE_STOP_RE = re.compile(r"[ \t\r\n\"'<>)\]},]")
 _URL_DELIM_CHARS = frozenset("/\\?#")
 _ASCII_DIGITS = frozenset("0123456789")
 _IPV6_HOST_CHARS = frozenset("0123456789abcdefABCDEF:.")
 _DOUBLE_SLASH_PREFIXES = ("//", "\\\\", "/\\", "\\/")
 _PCT_SCHEME_PREFIX_CODES = frozenset({"20", "23", "2c", "2f", "3b", "3d", "3f"})
+_MAX_PCT_DECODE_PASSES = 4
+_PCT_KEEP_ENCODED_CHARS = frozenset(" \"'<>")
+_PCT_HEX_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _build_pct_hex_tables() -> tuple[dict[str, str], dict[str, str]]:
+    all_map: dict[str, str] = {}
+    safe_map: dict[str, str] = {}
+    for code in range(128):
+        ch = chr(code)
+        hx = f"{code:02x}"
+        is_safe = code >= 0x20 and code != 0x7F and ch not in _PCT_KEEP_ENCODED_CHARS
+        for c0 in (hx[0], hx[0].upper()):
+            for c1 in (hx[1], hx[1].upper()):
+                tok = "%" + c0 + c1
+                all_map[tok] = ch
+                if is_safe:
+                    safe_map[tok] = ch
+    return all_map, safe_map
+
+
+_PCT_HEX_ALL, _PCT_HEX_SAFE = _build_pct_hex_tables()
 _BARE_DELIM_RE = re.compile(r"[#?;]|%(?:25)?(?:23|3[fb])")
 
 _INPUT_EVENTS = frozenset(
@@ -444,31 +467,27 @@ def _redact_auth_headers(text: str) -> str:
     return "".join(out)
 
 
-def _decode_pct_bounded(text: str, passes: int = 2) -> str:
+def _decode_pct_bounded(
+    text: str,
+    passes: int = _MAX_PCT_DECODE_PASSES,
+    *,
+    keep_unsafe: bool = False,
+) -> str:
     """Decode ASCII percent-escapes up to *passes* times in O(N) time."""
+    table = _PCT_HEX_SAFE if keep_unsafe else _PCT_HEX_ALL
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        return table.get(tok, tok)
+
     cur = text
     for _ in range(passes):
         if "%" not in cur:
             break
-        out: list[str] = []
-        i = 0
-        n = len(cur)
-        changed = False
-        while i < n:
-            if cur[i] == "%" and i + 2 < n and cur[i + 1] in _HEX_CHARS and cur[i + 2] in _HEX_CHARS:
-                code = int(cur[i + 1 : i + 3], 16)
-                if code < 128:
-                    out.append(chr(code))
-                    changed = True
-                else:
-                    out.append(cur[i : i + 3])
-                i += 3
-                continue
-            out.append(cur[i])
-            i += 1
-        if not changed:
+        nxt = _PCT_HEX_RE.sub(_repl, cur)
+        if nxt == cur:
             break
-        cur = "".join(out)
+        cur = nxt
     return cur
 
 
@@ -821,7 +840,38 @@ def _next_bare_delim(token: str, token_lower: str, start: int) -> tuple[int, str
     return match.start(), norm, raw_len
 
 
-def _redact_bare_token(token: str, prev_ch: str) -> str:
+def _redact_bare_proto_rel_assignments(token: str) -> str:
+    """Redact protocol-relative URLs assigned via '=//' inside a bare token in O(len(token))."""
+    eq_idx = token.find("=//")
+    if eq_idx == -1:
+        return token
+    n = len(token)
+    out: list[str] = []
+    pos = 0
+    while eq_idx != -1:
+        body_start = eq_idx + 3
+        nxt_eq = token.find("=//", body_start)
+        body_end = n if nxt_eq == -1 else nxt_eq
+        body = token[body_start:body_end]
+        split_idx = len(body)
+        for d in _URL_DELIM_CHARS:
+            d_idx = body.find(d)
+            if d_idx != -1 and d_idx < split_idx:
+                split_idx = d_idx
+        auth = body[:split_idx]
+        if body and ("@" in body or ("." in auth and ("?" in body or "#" in body or ";" in body or "%" in body))):
+            out.append(token[pos:body_start])
+            out.append(_redact_url_body(body))
+        else:
+            out.append(token[pos:body_end])
+        pos = body_end
+        eq_idx = nxt_eq
+    if pos < n:
+        out.append(token[pos:])
+    return "".join(out)
+
+
+def _redact_bare_token(token: str, prev_ch: str, *, _allow_pct_decode: bool = True) -> str:
     """Redact protocol-relative URLs and bare #/?/; secrets in a single token in O(len(token))."""
     if token.startswith("//") and (not prev_ch or prev_ch in _URL_STOP_CHARS or prev_ch in ("(", "[", "{", "=")):
         trimmed_end = _trim_url_end(token, 2, len(token))
@@ -836,8 +886,23 @@ def _redact_bare_token(token: str, prev_ch: str) -> str:
         if "@" in body or ("." in auth and ("?" in body or "#" in body or ";" in body or "%" in body)):
             return "//" + _redact_url_body(body) + suffix
 
-    if "#" not in token and "?" not in token and ";" not in token and "%" not in token:
+    if "#" not in token and "?" not in token and ";" not in token and "%" not in token and "=//" not in token:
         return token
+    if _allow_pct_decode and "%" in token:
+        decoded_tok = _decode_pct_bounded(token, passes=_MAX_PCT_DECODE_PASSES, keep_unsafe=True)
+        if decoded_tok != token:
+            redacted_tok = _redact_urls(decoded_tok)
+            redacted_tok = _redact_bare_url_secrets(
+                redacted_tok,
+                _allow_pct_decode=False,
+                _initial_prev_ch=prev_ch,
+            )
+            if redacted_tok != decoded_tok:
+                return redacted_tok
+            if "=" not in decoded_tok and "#" not in decoded_tok:
+                return token
+    if "=//" in token:
+        token = _redact_bare_proto_rel_assignments(token)
     if "=" not in token and "%" not in token:
         if "#" not in token:
             return token
@@ -891,7 +956,7 @@ def _redact_bare_token(token: str, prev_ch: str) -> str:
         frag = token[val_start:chunk_end]
         should_redact = False
         if frag:
-            decoded = _decode_pct_bounded(frag, passes=2) if "%" in frag else frag
+            decoded = _decode_pct_bounded(frag, passes=_MAX_PCT_DECODE_PASSES) if "%" in frag else frag
             if tok == "#":
                 if "=" in decoded and _has_sensitive_kv(decoded, "&"):
                     should_redact = True
@@ -927,24 +992,33 @@ def _redact_bare_token(token: str, prev_ch: str) -> str:
     return "".join(out)
 
 
-def _redact_bare_url_secrets(text: str) -> str:
+def _redact_bare_url_secrets(
+    text: str,
+    *,
+    _allow_pct_decode: bool = True,
+    _initial_prev_ch: str = "",
+) -> str:
     """Redact protocol-relative URLs and bare #/?/; secrets while preserving prose."""
     if "//" not in text and "#" not in text and "?" not in text and ";" not in text and "%" not in text:
         return text
     n = len(text)
     out: list[str] = []
     i = 0
-    stop_chars = _URL_STOP_CHARS | frozenset(")]},")
     while i < n:
-        if text[i] in stop_chars:
+        if text[i] in _BARE_STOP_CHARS:
             out.append(text[i])
             i += 1
             continue
-        end = i
-        while end < n and text[end] not in stop_chars:
-            end += 1
-        prev_ch = text[i - 1] if i > 0 else ""
-        out.append(_redact_bare_token(text[i:end], prev_ch))
+        scan = i
+        while True:
+            match = _BARE_STOP_RE.search(text, scan)
+            end = n if match is None else match.start()
+            if end < n and text[end] == "]" and end - i >= 9 and text[end - 9 : end] == "[REDACTED":
+                scan = end + 1
+                continue
+            break
+        prev_ch = text[i - 1] if i > 0 else _initial_prev_ch
+        out.append(_redact_bare_token(text[i:end], prev_ch, _allow_pct_decode=_allow_pct_decode))
         i = end
     return "".join(out)
 

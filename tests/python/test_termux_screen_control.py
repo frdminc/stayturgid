@@ -1027,6 +1027,238 @@ def test_sanitizer_url_boundary_and_slash_authority_regressions() -> None:
         assert sc._sanitize_text(cleaned, max_len=None) == cleaned
 
 
+def test_sanitizer_percent_encoded_nested_urls_and_proto_rel() -> None:
+    host = "example.test"
+    host2 = "example.org"
+    s1 = "".join(["EX", "ID1"])
+    s2 = "".join(["EX", "ID2"])
+    u1 = "".join(["al", "ice"])
+    u2 = "".join(["b", "ob"])
+    enc_sch = "".join(["ht", "tps%3A%2F%2F"])
+    dbl_sch = "".join(["ht", "tps%253A%252F%252F"])
+    tri_sch = "".join(["ht", "tps%25253A%25252F%25252F"])
+    quad_sch = "".join(["ht", "tps%2525253A%2525252F%2525252F"])
+    sch = "".join(["ht", "tps://"])
+    q_tok = "".join(["tok", "en"])
+    q_id_tok = "".join(["id_", "tok", "en"])
+
+    clean_preserved = [
+        "".join(["next=", enc_sch, host, "%2Fdocs%2Fpage"]),
+        "".join(["?next=", enc_sch, host, "%2Fdocs%2Fpage"]),
+        "".join(["next=", enc_sch, host, "%2F%40djbclark"]),
+        "".join(["next=", enc_sch, host, "%3A8443%2Fv1%2Fstatus"]),
+        "".join(["next=", enc_sch, host, "%2Fdocs%3F"]),
+        "".join(["next=", enc_sch, host, "%2Fapi%3B"]),
+        "".join(["next=", enc_sch, host, "%2Fp%29"]),
+        "".join(["next=", enc_sch, host, "%2Fp?[REDACTED]"]),
+        "".join(["next=//", host, "/docs"]),
+        "".join(["next=//[::1]:8080/@", u1, "/repo"]),
+        "hello%20world",
+        "msg=hello%2C%20world",
+        "50%25",
+        "100% done",
+        "path=/a%2Fb%2Fc",
+        "ref=PR%20%23360",
+        "ref=PR%20%23" + "1" * 24,
+        "a%2520b",
+        "a%253Ffoo%253D1",
+        "a%3bfoo%3D1",
+        "?page=2&sort=asc",
+        "".join(["msg=see%20", enc_sch, host, "%20ok"]),
+    ]
+    for sample in clean_preserved:
+        assert sc._sanitize_text(sample, max_len=None) == sample
+
+    mixed_nested = "".join(
+        [
+            "next=",
+            enc_sch,
+            host,
+            "%2Fp%3Fnext2%3D",
+            dbl_sch,
+            u1,
+            "%253A",
+            s1,
+            "%2540",
+            host2,
+            "%252Fq%253Fcode%253D",
+            s2,
+        ]
+    )
+    cases = [
+        # Single-encoded next= and ?next= with credentials, query, fragment, and matrix params.
+        (
+            "".join(["next=", enc_sch, u1, "%3A", s1, "%40", host, "%2Fp"]),
+            "".join(["next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["?next=", enc_sch, u1, "%3A", s1, "%40", host, "%2Fp"]),
+            "".join(["?next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3F", q_tok, "%3D", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["?next=", enc_sch, host, "%2Fp%3F", q_tok, "%3D", s1]),
+            "".join(["?next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3Ffoo%3D", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["?next=", enc_sch, host, "%2Fp%3F", s1]),
+            "".join(["?next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%23", s1]),
+            "".join(["next=", sch, host, "/p#[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["?next=", enc_sch, host, "%2Fp%23", q_id_tok, "%3D", s1]),
+            "".join(["?next=", sch, host, "/p#[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3Bfoo%3D", s1]),
+            "".join(["next=", sch, host, "/p;[REDACTED]"]),
+            (s1,),
+        ),
+        # Double-, triple-, quadruple-, and mixed-encoded nested URLs.
+        (
+            "".join(["next=", dbl_sch, u1, "%253A", s1, "%2540", host, "%252Fp"]),
+            "".join(["next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["?next=", dbl_sch, u1, "%253A", s1, "%2540", host, "%252Fp"]),
+            "".join(["?next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["next=", dbl_sch, host, "%252Fp%253F", q_tok, "%253D", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", dbl_sch, host, "%252Fp%2523", s1]),
+            "".join(["next=", sch, host, "/p#[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", tri_sch, host, "%25252Fp%25253F", q_tok, "%25253D", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", quad_sch, u1, "%2525253A", s1, "%25252540", host, "%2525252Fp"]),
+            "".join(["next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["?next=", enc_sch, host, "%2Fp%3F%25252574oken%2525253D", s1]),
+            "".join(["?next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            mixed_nested,
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (u1, s1, s2),
+        ),
+        # Spaces, quotes, controls, ANSI, lowercase hex, encoded '=', and [REDACTED] smuggling.
+        (
+            "".join(["next=", enc_sch, u1, "%3Ap%20", s1, "%40", host, "%2Fp"]),
+            "".join(["next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3F", q_tok, "%3D", s1, "%20", s2]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1, s2),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3F", q_tok, "%3D", s1, "%22%20", s2]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1, s2),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3Ft%00oken%3D", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3F%1b[31m", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next=", enc_sch, host, "%2Fp%3F[REDACTED]%26", q_tok, "%3D", s1]),
+            "".join(["next=", sch, host, "/p?[REDACTED]"]),
+            (s1,),
+        ),
+        (
+            "".join(["next%3D", dbl_sch, u1, "%253A", s1, "%2540", host, "%252Fp"]),
+            "".join(["next=", sch, "[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["?a=1&next=", enc_sch, u1, "%3A", s1, "%40", host, "%2Fp&b=2"]),
+            "".join(["?a=1&next=", sch, "[REDACTED]@", host, "/p&b=2"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["?", q_tok, "=", s1, "&next=", enc_sch, u2, "%3A", s2, "%40", host, "%2Fp"]),
+            "?[REDACTED]",
+            (s1, u2, s2),
+        ),
+        (
+            "".join(["err: GET ?next=", enc_sch, u1, "%3A", s1, "%40", host, "%2Fp failed"]),
+            "".join(["err: GET ?next=", sch, "[REDACTED]@", host, "/p failed"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["cb?%2520", q_tok, "=", s1]),
+            "cb?[REDACTED]",
+            (s1,),
+        ),
+        # Protocol-relative =// assignments (raw and percent-encoded).
+        (
+            "".join(["next=%2F%2F", u1, "%3A", s1, "%40", host, "%2Fp"]),
+            "".join(["next=//[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["?next=%2F%2F", u1, "%3A", s1, "%40", host, "%2Fp"]),
+            "".join(["?next=//[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+        (
+            "".join(["next=//", u1, ":", s1, "@", host, "/p&next2=//", u2, ":", s2, "@", host2, "/q"]),
+            "".join(["next=//[REDACTED]@", host, "/p&next2=//[REDACTED]@", host2, "/q"]),
+            (u1, s1, u2, s2),
+        ),
+        (
+            "".join(["%2F%2F", u1, "%3A", s1, "%40", host, "%2Fp"]),
+            "".join(["//[REDACTED]@", host, "/p"]),
+            (u1, s1),
+        ),
+    ]
+    for raw, expected, secrets in cases:
+        cleaned = sc._sanitize_text(raw, max_len=None)
+        assert cleaned == expected, f"raw={raw!r} got={cleaned!r} expected={expected!r}"
+        for secret in secrets:
+            assert secret not in cleaned, f"leaked {secret!r} in {cleaned!r}"
+        assert sc._sanitize_text(cleaned, max_len=None) == cleaned
+
+
 def test_50k_adversarial_benchmarks() -> None:
     pem_prefix = "-----" + "BEG" + "IN "
     auth_prefix = _hdr_auth() + ": "
