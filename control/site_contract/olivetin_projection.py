@@ -24,8 +24,15 @@ D6 renders it only when absent; site-sync owns every subsequent write.
 
 from __future__ import annotations
 
+import errno
+import math
+import os
 import re
-from dataclasses import dataclass
+import secrets
+import stat
+import sys
+import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -38,7 +45,31 @@ USER_PREFIX = "user_"
 PAGE_TITLE = "Stayturgid Fleet Control"
 FRAGMENT_RELATIVE = f"generated/{PRODUCT}/fragments/olivetin/stayturgid_actions.yaml"
 USER_ACTIONS_RELATIVE = "olivetin/user-actions.yaml"
-_ID_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
+_ID_PATTERN = re.compile(r"[a-z][a-z0-9_]*\Z", re.ASCII)
+_SITE_NS_PATTERN = re.compile(r"[a-z][a-z0-9_-]*\Z", re.ASCII)
+
+_MAX_YAML_BYTES = 2 * 1024 * 1024
+_MAX_LIVE_CONFIG_BYTES = 8 * 1024 * 1024
+_MAX_HEADER_BYTES = 64 * 1024
+_MAX_YAML_DEPTH = 32
+_MAX_YAML_NODES = 50_000
+_MAX_YAML_EXPANDED_NODES = 50_000
+_MAX_YAML_ALIASES = 100
+_READ_CHUNK_BYTES = 65_536
+_TEMP_CREATE_ATTEMPTS = 32
+
+_STRICT_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ALLOWED_VALUE_CONTROL_CHARS = frozenset({"\n", "\t"})
+_SAFE_CONFIG_MODE_MASK = 0o644
+_DARWIN_ROOT_SYMLINKS: dict[str, tuple[str, ...]] = {
+    "var": ("private", "var"),
+    "tmp": ("private", "tmp"),
+    "etc": ("private", "etc"),
+}
+
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_LEAF_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_TEMP_WRITE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 ProjectionAction = Literal["overwrite", "skip", "noop"]
 
@@ -51,16 +82,410 @@ class ProjectionPlan:
     live_path: Path | None
     content: bytes | None
     reason: str
+    exc: type[Exception] | None = field(default=None, repr=False, compare=False)
+    foreign_exc: type[Exception] | None = field(default=None, repr=False, compare=False)
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass rejecting duplicate mapping keys, deep nesting, and alias storms."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._compose_depth = 0
+        self._node_count = 0
+        self._alias_count = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        self._compose_depth += 1
+        try:
+            if self._compose_depth > _MAX_YAML_DEPTH:
+                mark = self.peek_event().start_mark if self.check_event() else None
+                raise yaml.constructor.ConstructorError(
+                    None,
+                    None,
+                    f"YAML nesting depth exceeds {_MAX_YAML_DEPTH}",
+                    mark,
+                )
+            if self.check_event(yaml.AliasEvent):
+                self._alias_count += 1
+                if self._alias_count > _MAX_YAML_ALIASES:
+                    raise yaml.constructor.ConstructorError(
+                        None,
+                        None,
+                        f"YAML alias count exceeds {_MAX_YAML_ALIASES}",
+                        self.peek_event().start_mark,
+                    )
+            else:
+                self._node_count += 1
+                if self._node_count > _MAX_YAML_NODES:
+                    mark = self.peek_event().start_mark if self.check_event() else None
+                    raise yaml.constructor.ConstructorError(
+                        None,
+                        None,
+                        f"YAML node count exceeds {_MAX_YAML_NODES}",
+                        mark,
+                    )
+            return super().compose_node(parent, index)
+        finally:
+            self._compose_depth -= 1
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                None,
+                None,
+                f"expected a mapping node, but found {node.id}",
+                node.start_mark,
+            )
+        seen_keys: dict[Any, None] = {}
+        saw_nan = False
+        saw_merge = False
+        for key_node, _value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                if saw_merge:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        "found duplicate key '<<'",
+                        key_node.start_mark,
+                    )
+                saw_merge = True
+                continue
+            key = self.construct_object(key_node, deep=True)
+            try:
+                hash(key)
+            except TypeError as error:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found unhashable key ({error})",
+                    key_node.start_mark,
+                ) from error
+            if isinstance(key, float) and math.isnan(key):
+                if saw_nan:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"found duplicate key {key!r}",
+                        key_node.start_mark,
+                    )
+                saw_nan = True
+                continue
+            if key in seen_keys:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen_keys[key] = None
+
+        self.flatten_mapping(node)
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                hash(key)
+            except TypeError as error:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found unhashable key ({error})",
+                    key_node.start_mark,
+                ) from error
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _safe_close(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    """Read up to ``max_bytes`` from ``fd`` without exceeding the cap."""
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    while remaining > 0:
+        chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _validate_strict_text(
+    value: Any,
+    *,
+    label: str,
+    exc: type[Exception],
+    source: str | None = None,
+) -> str:
+    """Validate identifier/header/path strings against control/format/surrogate/whitespace issues."""
+    suffix = f" in {source}" if source is not None else ""
+    if not isinstance(value, str) or not value:
+        raise exc(f"{label} must be a non-empty string{suffix}")
+    if value != value.strip():
+        raise exc(f"{label} must not have leading or trailing whitespace{suffix}: {value!r}")
+    for ch in value:
+        if ch == "\x00" or unicodedata.category(ch) in _STRICT_FORBIDDEN_CATEGORIES:
+            raise exc(f"{label} contains forbidden control or format character {ch!r}{suffix}")
+    return value
+
+
+def _validate_value_text(value: str, *, source: str, exc: type[Exception]) -> None:
+    """Validate general YAML string values while allowing newlines and tabs in shell blocks."""
+    for ch in value:
+        if ch == "\x00":
+            raise exc(f"YAML string value contains NUL byte in {source}")
+        if ch in _ALLOWED_VALUE_CONTROL_CHARS:
+            continue
+        if unicodedata.category(ch) in _STRICT_FORBIDDEN_CATEGORIES:
+            raise exc(f"YAML string value contains forbidden control or format character {ch!r} in {source}")
+
+
+def _validate_yaml_tree(doc: Any, *, source: str, exc: type[Exception]) -> None:
+    """Iteratively validate YAML depth, expanded node count, cycles, keys, and scalar types."""
+    stack: list[tuple[Any, int, int | None]] = [(doc, 0, None)]
+    active_containers: set[int] = set()
+    visited_nodes = 0
+
+    while stack:
+        node, depth, exit_id = stack.pop()
+        if exit_id is not None:
+            active_containers.discard(exit_id)
+            continue
+        visited_nodes += 1
+        if visited_nodes > _MAX_YAML_EXPANDED_NODES:
+            raise exc(f"YAML document exceeds maximum expanded node count ({_MAX_YAML_EXPANDED_NODES}) in {source}")
+        if isinstance(node, dict):
+            if depth > _MAX_YAML_DEPTH:
+                raise exc(f"YAML nesting depth exceeds {_MAX_YAML_DEPTH} in {source}")
+            obj_id = id(node)
+            if obj_id in active_containers:
+                raise exc(f"YAML document contains a cyclic reference in {source}")
+            active_containers.add(obj_id)
+            stack.append((None, depth, obj_id))
+            for key, value in node.items():
+                _validate_strict_text(key, label="YAML mapping key", source=source, exc=exc)
+                stack.append((value, depth + 1, None))
+        elif isinstance(node, list):
+            if depth > _MAX_YAML_DEPTH:
+                raise exc(f"YAML nesting depth exceeds {_MAX_YAML_DEPTH} in {source}")
+            obj_id = id(node)
+            if obj_id in active_containers:
+                raise exc(f"YAML document contains a cyclic reference in {source}")
+            active_containers.add(obj_id)
+            stack.append((None, depth, obj_id))
+            for item in node:
+                stack.append((item, depth + 1, None))
+        elif isinstance(node, str):
+            _validate_value_text(node, source=source, exc=exc)
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise exc(f"YAML document contains non-finite float {node!r} in {source}")
+        elif isinstance(node, (bool, int, type(None))):
+            continue
+        else:
+            raise exc(f"YAML document contains unsupported value type {type(node).__name__} in {source}")
+
+
+def _validate_site_ns(site_ns: Any, *, exc: type[Exception]) -> str:
+    ns = _validate_strict_text(site_ns, label="site_ns", exc=exc)
+    if "/" in ns or "\\" in ns or ns in (".", "..") or ".." in ns:
+        raise exc(f"site_ns must not contain path traversal segments (got {ns!r})")
+    if not _SITE_NS_PATTERN.fullmatch(ns):
+        raise exc(f"site_ns must match [a-z][a-z0-9_-]* (got {ns!r})")
+    return ns
+
+
+def _validate_port(port: Any, *, exc: type[Exception]) -> int:
+    if port is None:
+        raise exc(
+            "olivetin port missing from the site port registry; register service 'olivetin' "
+            "in registry/ports.yml before projecting the live config"
+        )
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise exc(f"olivetin port must be an integer between 1 and 65535 (got {port!r})")
+    return port
+
+
+def _validate_abs_path(path: Any, *, label: str, exc: type[Exception]) -> Path:
+    if not isinstance(path, Path):
+        raise exc(f"{label} must be a Path instance")
+    _validate_strict_text(str(path), label=label, exc=exc)
+    if not path.is_absolute():
+        raise exc(f"{label} must be an absolute path: {path}")
+    if ".." in path.parts:
+        raise exc(f"{label} must not contain '..' path traversal components: {path}")
+    return path
+
+
+def _resolve_home(home: Path | None, *, exc: type[Exception]) -> Path:
+    if home is not None:
+        return _validate_abs_path(home, label="home", exc=exc)
+    if "HOME" in os.environ:
+        raw_home = _validate_strict_text(os.environ["HOME"], label="HOME", exc=exc)
+        return _validate_abs_path(Path(raw_home), label="HOME", exc=exc)
+    try:
+        resolved = Path.home()
+    except (RuntimeError, OSError) as error:
+        raise exc(f"cannot determine HOME directory for olivetin projection: {error}") from error
+    return _validate_abs_path(resolved, label="HOME", exc=exc)
+
+
+def _normalize_target_path(path: Path, *, label: str, exc: type[Exception], require_abs: bool) -> Path:
+    if not isinstance(path, Path):
+        raise exc(f"{label} must be a Path instance")
+    _validate_strict_text(str(path), label=label, exc=exc)
+    if ".." in path.parts:
+        raise exc(f"{label} must not contain '..' path traversal components: {path}")
+    if path.is_absolute():
+        return path
+    if require_abs:
+        raise exc(f"{label} must be an absolute path: {path}")
+    try:
+        cwd = Path.cwd()
+    except OSError as error:
+        raise exc(f"cannot determine current working directory for {label}: {error}") from error
+    return _validate_abs_path(cwd / path, label=label, exc=exc)
+
+
+def _validate_leaf_name(path: Path, *, label: str, exc: type[Exception]) -> str:
+    name = path.name
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise exc(f"{label} must name a regular file without traversal segments: {path}")
+    _validate_strict_text(name, label=f"{label} filename", exc=exc)
+    return name
+
+
+def _bytes_have_generated_header(data: bytes) -> bool:
+    text = data.decode("utf-8", errors="replace")
+    return GENERATED_MARKER in "\n".join(text.splitlines()[:3])
+
+
+def _open_parent_dir_fd(parent: Path, *, allow_missing: bool = False) -> int | None:
+    """Walk ``parent`` from ``/`` using dir_fd-pinned O_DIRECTORY|O_NOFOLLOW opens.
+
+    On macOS (``sys.platform == "darwin"``), allow only root-owned top-level
+    ``/var``, ``/tmp``, and ``/etc`` symlinks targeting ``private/*``.
+    """
+    if not parent.is_absolute() or ".." in parent.parts:
+        raise OSError(errno.EINVAL, f"refusing non-absolute or traversing directory path: {parent}")
+    raw_text = str(parent)
+    if "\x00" in raw_text or any(unicodedata.category(ch) in _STRICT_FORBIDDEN_CATEGORIES for ch in raw_text):
+        raise OSError(errno.EINVAL, f"refusing directory path with forbidden characters: {parent}")
+    parts = [part for part in parent.parts[1:] if part not in ("", ".")]
+
+    fd = os.open("/", _DIR_OPEN_FLAGS)
+    try:
+        for index, part in enumerate(parts):
+            if index == 0 and sys.platform == "darwin" and part in _DARWIN_ROOT_SYMLINKS:
+                try:
+                    st = os.lstat(part, dir_fd=fd)
+                except FileNotFoundError:
+                    if allow_missing:
+                        _safe_close(fd)
+                        return None
+                    raise
+                if stat.S_ISLNK(st.st_mode):
+                    expected_parts = _DARWIN_ROOT_SYMLINKS[part]
+                    expected_rel = "/".join(expected_parts)
+                    target = os.readlink(part, dir_fd=fd)
+                    if st.st_uid != 0 or target not in (expected_rel, f"/{expected_rel}"):
+                        raise OSError(errno.ELOOP, f"refusing unexpected root symlink /{part} -> {target!r}")
+                    for sub_part in expected_parts:
+                        try:
+                            next_fd = os.open(sub_part, _DIR_OPEN_FLAGS, dir_fd=fd)
+                        except FileNotFoundError:
+                            if allow_missing:
+                                _safe_close(fd)
+                                return None
+                            raise
+                        _safe_close(fd)
+                        fd = next_fd
+                    continue
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if allow_missing:
+                    _safe_close(fd)
+                    return None
+                raise
+            _safe_close(fd)
+            fd = next_fd
+        return fd
+    except BaseException:
+        _safe_close(fd)
+        raise
+
+
+def _read_optional_file_nofollow(path: Path, *, max_bytes: int, exc: type[Exception]) -> str | None:
+    """Read an optional regular UTF-8 file via dir_fd-pinned O_NOFOLLOW; fail closed on anomalies."""
+    normalized = _normalize_target_path(path, label="user actions path", exc=exc, require_abs=False)
+    leaf_name = _validate_leaf_name(normalized, label="user actions path", exc=exc)
+    try:
+        dir_fd = _open_parent_dir_fd(normalized.parent, allow_missing=True)
+    except OSError as error:
+        raise exc(f"refusing symlinked or inaccessible parent for {path}: {error}") from error
+    if dir_fd is None:
+        return None
+    leaf_fd: int | None = None
+    try:
+        try:
+            leaf_fd = os.open(leaf_name, _LEAF_READ_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise exc(f"cannot safely open {path}: {error}") from error
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise exc(f"user actions file must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise exc(f"user actions file exceeds {max_bytes} bytes: {path}")
+        data = _read_fd_bounded(leaf_fd, max_bytes + 1)
+    except OSError as error:
+        raise exc(f"cannot read {path}: {error}") from error
+    finally:
+        if leaf_fd is not None:
+            _safe_close(leaf_fd)
+        _safe_close(dir_fd)
+
+    if len(data) > max_bytes:
+        raise exc(f"user actions file exceeds {max_bytes} bytes: {path}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise exc(f"user actions file is not valid UTF-8: {path}: {error}") from error
 
 
 def _load_action_list(text: str, *, source: str, required_prefix: str, exc: type[Exception]) -> list[dict[str, Any]]:
     """Parse an actions YAML document and enforce the id prefix contract."""
+    if not isinstance(text, str):
+        raise exc(f"OliveTin actions input must be text in {source}")
+    if len(text) > _MAX_YAML_BYTES:
+        raise exc(f"OliveTin actions input exceeds {_MAX_YAML_BYTES} bytes in {source}")
     try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as error:
+        encoded_size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise exc(f"OliveTin actions input contains invalid Unicode in {source}: {error}") from error
+    if encoded_size > _MAX_YAML_BYTES:
+        raise exc(f"OliveTin actions input exceeds {_MAX_YAML_BYTES} bytes in {source}")
+
+    loader = _UniqueKeySafeLoader(text)
+    try:
+        doc = loader.get_single_data()
+    except (yaml.YAMLError, RecursionError) as error:
         raise exc(f"cannot parse OliveTin actions from {source}: {error}") from error
+    finally:
+        loader.dispose()
+
     if doc is None:
         return []
+    _validate_yaml_tree(doc, source=source, exc=exc)
     if not isinstance(doc, dict):
         raise exc(f"OliveTin actions document must be a mapping with an 'actions' list: {source}")
     actions_raw = doc.get("actions")
@@ -72,10 +497,10 @@ def _load_action_list(text: str, *, source: str, required_prefix: str, exc: type
     for index, item in enumerate(actions_raw):
         if not isinstance(item, dict):
             raise exc(f"actions[{index}] must be a mapping in {source}")
-        action_id = item.get("id")
-        if not isinstance(action_id, str) or not action_id.strip():
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
             raise exc(f"actions[{index}] is missing a string 'id' in {source}")
-        action_id = action_id.strip()
+        action_id = _validate_strict_text(raw_id, label=f"actions[{index}].id", source=source, exc=exc)
         if not _ID_PATTERN.fullmatch(action_id):
             raise exc(f"action id {action_id!r} must match [a-z][a-z0-9_]* in {source}")
         if not action_id.startswith(required_prefix):
@@ -98,6 +523,11 @@ def merge_config(
     exc: type[Exception] = ValueError,
 ) -> bytes:
     """Deterministically merge product + user actions into the live config bytes."""
+    clean_listen = _validate_strict_text(listen_address, label="listen_address", exc=exc)
+    clean_webui = _validate_strict_text(webui_dir, label="webui_dir", exc=exc)
+    clean_version = _validate_strict_text(product_version, label="product_version", exc=exc)
+    _validate_strict_text(product_commit, label="product_commit", exc=exc)
+
     product_actions = _load_action_list(
         fragment_text, source=FRAGMENT_RELATIVE, required_prefix=PRODUCT_PREFIX, exc=exc
     )
@@ -108,14 +538,14 @@ def merge_config(
     )
     seen: set[str] = set()
     for item in [*product_actions, *user_actions]:
-        action_id = str(item["id"]).strip()
+        action_id = str(item["id"])
         if action_id in seen:
             raise exc(f"duplicate OliveTin action id {action_id!r} across product + user actions")
         seen.add(action_id)
 
     document = {
-        "ListenAddressSingleHTTPFrontend": listen_address,
-        "WebUIDir": webui_dir,
+        "ListenAddressSingleHTTPFrontend": clean_listen,
+        "WebUIDir": clean_webui,
         "pageTitle": PAGE_TITLE,
         "actions": [*product_actions, *user_actions],
     }
@@ -123,20 +553,65 @@ def merge_config(
         f"# {GENERATED_MARKER} site-sync — DO NOT EDIT (single-writer projection; see design §2)\n"
         "# projection: control/site_contract/olivetin_projection.py "
         f"({FRAGMENT_RELATIVE} + optional {USER_ACTIONS_RELATIVE})\n"
-        f"# product_version: {product_version}\n"
+        f"# product_version: {clean_version}\n"
     )
-    body = yaml.safe_dump(document, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    try:
+        body = yaml.safe_dump(document, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError) as error:
+        raise exc(f"cannot serialize merged OliveTin config: {error}") from error
+    if not isinstance(body, str):
+        raise exc("serialized OliveTin config must be a string")
     if not body.endswith("\n"):
         body += "\n"
-    return (header + body).encode("utf-8")
+    try:
+        encoded = (header + body).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise exc(f"cannot encode merged OliveTin config as UTF-8: {error}") from error
+    if len(encoded) > _MAX_LIVE_CONFIG_BYTES:
+        raise exc(f"merged OliveTin config exceeds {_MAX_LIVE_CONFIG_BYTES} bytes")
+    if b"\x00" in encoded:
+        raise exc("merged OliveTin config contains unexpected NUL byte")
+    if not _bytes_have_generated_header(encoded):
+        raise exc("merged OliveTin config is missing required generated header")
+    return encoded
 
 
 def _has_generated_header(path: Path) -> bool:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        normalized = _normalize_target_path(path, label="live config path", exc=ValueError, require_abs=False)
+        leaf_name = _validate_leaf_name(normalized, label="live config path", exc=ValueError)
+        dir_fd = _open_parent_dir_fd(normalized.parent, allow_missing=True)
+    except (OSError, ValueError):
+        return False
+    if dir_fd is None:
+        return False
+    leaf_fd: int | None = None
+    try:
+        leaf_fd = os.open(leaf_name, _LEAF_READ_FLAGS, dir_fd=dir_fd)
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        data = _read_fd_bounded(leaf_fd, _MAX_HEADER_BYTES)
     except OSError:
         return False
-    return GENERATED_MARKER in "\n".join(text.splitlines()[:3])
+    finally:
+        if leaf_fd is not None:
+            _safe_close(leaf_fd)
+        _safe_close(dir_fd)
+    return _bytes_have_generated_header(data)
+
+
+def _fd_content_equals(fd: int, prefix: bytes, expected: bytes) -> bool:
+    """Compare already-opened file contents against ``expected`` without reopening."""
+    if len(prefix) < _MAX_HEADER_BYTES:
+        return prefix == expected
+    if len(expected) < len(prefix):
+        return False
+    if prefix != expected[: len(prefix)]:
+        return False
+    remaining_needed = len(expected) - len(prefix) + 1
+    remainder = _read_fd_bounded(fd, remaining_needed)
+    return len(prefix) + len(remainder) == len(expected) and prefix + remainder == expected
 
 
 def build_projection(
@@ -158,7 +633,8 @@ def build_projection(
     callers pass typed errors carrying their exit codes.
     """
     foreign = foreign_exc if foreign_exc is not None else exc
-    home_path = home if home is not None else Path.home()
+    home_path = _resolve_home(home, exc=exc)
+    validated_site_dir = _normalize_target_path(site_dir, label="site_dir", exc=exc, require_abs=False)
 
     # site_ns is a site fact (inventory/group_vars/all.yml). Sites that never
     # ran D1 (no site_ns) have no site-namespace olivetin — nothing to project.
@@ -166,61 +642,214 @@ def build_projection(
     from control.site_contract.serverapps import ServerAppsError, load_site_ns
 
     try:
-        site_ns = load_site_ns(site_dir, site_map)
+        raw_site_ns = load_site_ns(validated_site_dir, site_map)
     except ServerAppsError:
         return ProjectionPlan(
-            action="noop", live_path=None, content=None, reason="site_ns unavailable; olivetin projection skipped"
+            action="noop",
+            live_path=None,
+            content=None,
+            reason="site_ns unavailable; olivetin projection skipped",
+            exc=exc,
+            foreign_exc=foreign,
         )
+    site_ns = _validate_site_ns(raw_site_ns, exc=exc)
 
     live_path = home_path / ".config" / site_ns / "olivetin" / "config.yaml"
-    if not live_path.is_file():
+    try:
+        dir_fd = _open_parent_dir_fd(live_path.parent, allow_missing=True)
+    except OSError as error:
+        raise exc(f"refusing symlinked or inaccessible parent for live olivetin config {live_path}: {error}") from error
+    if dir_fd is None:
         return ProjectionPlan(
             action="noop",
             live_path=live_path,
             content=None,
             reason="live olivetin config absent (bootstrap pending); projection skipped",
+            exc=exc,
+            foreign_exc=foreign,
         )
-    if fragment_content is None:
+
+    leaf_fd: int | None = None
+    try:
+        try:
+            leaf_fd = os.open(live_path.name, _LEAF_READ_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return ProjectionPlan(
+                action="noop",
+                live_path=live_path,
+                content=None,
+                reason="live olivetin config absent (bootstrap pending); projection skipped",
+                exc=exc,
+                foreign_exc=foreign,
+            )
+        except OSError as error:
+            raise exc(f"refusing unsafe live olivetin config {live_path}: {error}") from error
+
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise exc(f"live olivetin config must be a regular file: {live_path}")
+
+        if fragment_content is None:
+            return ProjectionPlan(
+                action="noop",
+                live_path=live_path,
+                content=None,
+                reason="olivetin fragment not in manifest; projection skipped",
+                exc=exc,
+                foreign_exc=foreign,
+            )
+
+        port = _validate_port(olivetin_port, exc=exc)
+
+        header_prefix = _read_fd_bounded(leaf_fd, _MAX_HEADER_BYTES)
+        if not _bytes_have_generated_header(header_prefix):
+            raise foreign(
+                f"live olivetin config {live_path} does not carry the generated header — "
+                "foreign file; refusing to overwrite (single-writer projection). "
+                "Move it aside (e.g. to olivetin/user-actions.yaml with user_ ids) and re-run."
+            )
+
+        if not isinstance(fragment_content, bytes):
+            raise exc("olivetin fragment content must be bytes")
+        if len(fragment_content) > _MAX_YAML_BYTES:
+            raise exc(f"olivetin fragment exceeds {_MAX_YAML_BYTES} bytes")
+        try:
+            fragment_text = fragment_content.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise exc(f"olivetin fragment is not valid UTF-8: {error}") from error
+
+        user_text = _read_optional_file_nofollow(
+            validated_site_dir / USER_ACTIONS_RELATIVE,
+            max_bytes=_MAX_YAML_BYTES,
+            exc=exc,
+        )
+
+        content = merge_config(
+            fragment_text=fragment_text,
+            user_text=user_text,
+            listen_address=f"127.0.0.1:{port}",
+            webui_dir=str(home_path / ".local" / "share" / "olivetin" / "webui"),
+            product_version=product_version,
+            product_commit=product_commit,
+            exc=exc,
+        )
+        if _fd_content_equals(leaf_fd, header_prefix, content):
+            return ProjectionPlan(
+                action="skip",
+                live_path=live_path,
+                content=content,
+                reason="live config up to date",
+                exc=exc,
+                foreign_exc=foreign,
+            )
         return ProjectionPlan(
-            action="noop",
+            action="overwrite",
             live_path=live_path,
-            content=None,
-            reason="olivetin fragment not in manifest; projection skipped",
+            content=content,
+            reason="projected content changed",
+            exc=exc,
+            foreign_exc=foreign,
         )
-    if olivetin_port is None:
-        raise exc(
-            "olivetin port missing from the site port registry; register service 'olivetin' "
-            "in registry/ports.yml before projecting the live config"
-        )
-    if not _has_generated_header(live_path):
-        raise foreign(
-            f"live olivetin config {live_path} does not carry the generated header — "
-            "foreign file; refusing to overwrite (single-writer projection). "
-            "Move it aside (e.g. to olivetin/user-actions.yaml with user_ ids) and re-run."
-        )
-
-    user_path = site_dir / USER_ACTIONS_RELATIVE
-    user_text = user_path.read_text(encoding="utf-8") if user_path.is_file() else None
-
-    content = merge_config(
-        fragment_text=fragment_content.decode("utf-8"),
-        user_text=user_text,
-        listen_address=f"127.0.0.1:{olivetin_port}",
-        webui_dir=str(home_path / ".local" / "share" / "olivetin" / "webui"),
-        product_version=product_version,
-        product_commit=product_commit,
-        exc=exc,
-    )
-    if live_path.read_bytes() == content:
-        return ProjectionPlan(action="skip", live_path=live_path, content=content, reason="live config up to date")
-    return ProjectionPlan(action="overwrite", live_path=live_path, content=content, reason="projected content changed")
+    except OSError as error:
+        raise exc(f"cannot read live olivetin config {live_path}: {error}") from error
+    finally:
+        if leaf_fd is not None:
+            _safe_close(leaf_fd)
+        _safe_close(dir_fd)
 
 
 def apply_projection(plan: ProjectionPlan) -> None:
-    """Write the planned content. The write set is exactly the one live path."""
+    """Atomically replace an existing generated live config under a pinned dir_fd."""
     if plan.action != "overwrite":
         return
     if plan.live_path is None or plan.content is None:
         raise ValueError("internal error: overwrite projection without path/content")
-    plan.live_path.parent.mkdir(parents=True, exist_ok=True)
-    plan.live_path.write_bytes(plan.content)
+    error_exc = plan.exc if plan.exc is not None else ValueError
+    foreign_exc = plan.foreign_exc if plan.foreign_exc is not None else ValueError
+
+    live_path = _validate_abs_path(plan.live_path, label="live_path", exc=error_exc)
+    target_name = _validate_leaf_name(live_path, label="live_path", exc=error_exc)
+    if not isinstance(plan.content, bytes):
+        raise error_exc("overwrite projection content must be bytes")
+    if len(plan.content) > _MAX_LIVE_CONFIG_BYTES:
+        raise error_exc(f"overwrite projection content exceeds {_MAX_LIVE_CONFIG_BYTES} bytes")
+
+    try:
+        dir_fd = _open_parent_dir_fd(live_path.parent, allow_missing=False)
+    except OSError as error:
+        raise error_exc(
+            f"refusing symlinked or inaccessible parent for live olivetin config {live_path}: {error}"
+        ) from error
+    assert dir_fd is not None
+
+    target_fd: int | None = None
+    tmp_fd: int | None = None
+    tmp_name: str | None = None
+    replaced = False
+    try:
+        try:
+            target_fd = os.open(target_name, _LEAF_READ_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError as error:
+            raise error_exc(f"live olivetin config disappeared before write: {live_path}") from error
+        except OSError as error:
+            raise error_exc(f"refusing unsafe live olivetin config {live_path}: {error}") from error
+
+        st = os.fstat(target_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise error_exc(f"live olivetin config must be a regular file: {live_path}")
+        header_bytes = _read_fd_bounded(target_fd, _MAX_HEADER_BYTES)
+        if not _bytes_have_generated_header(header_bytes):
+            raise foreign_exc(
+                f"live olivetin config {live_path} does not carry the generated header — "
+                "foreign file; refusing to overwrite (single-writer projection)."
+            )
+
+        target_mode = st.st_mode & _SAFE_CONFIG_MODE_MASK
+        for _attempt in range(_TEMP_CREATE_ATTEMPTS):
+            candidate = f".{target_name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+            try:
+                tmp_fd = os.open(candidate, _TEMP_WRITE_FLAGS, 0o600, dir_fd=dir_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd is None or tmp_name is None:
+            raise error_exc(f"unable to allocate unique temporary file for {live_path}")
+
+        view = memoryview(plan.content)
+        written = 0
+        while written < len(view):
+            count = os.write(tmp_fd, view[written:])
+            if count <= 0:
+                raise OSError(errno.EIO, f"short write returned {count} bytes for {live_path}")
+            written += count
+        os.fchmod(tmp_fd, target_mode)
+        os.fsync(tmp_fd)
+        fd_to_close = tmp_fd
+        tmp_fd = None
+        os.close(fd_to_close)
+
+        try:
+            post_st = os.lstat(target_name, dir_fd=dir_fd)
+        except OSError as error:
+            raise error_exc(f"live olivetin config disappeared or changed before replace: {live_path}") from error
+        if not stat.S_ISREG(post_st.st_mode) or (post_st.st_dev, post_st.st_ino) != (st.st_dev, st.st_ino):
+            raise error_exc(f"live olivetin config changed concurrently before replace: {live_path}")
+
+        os.replace(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        os.fsync(dir_fd)
+    except BaseException:
+        if tmp_fd is not None:
+            _safe_close(tmp_fd)
+            tmp_fd = None
+        if tmp_name is not None and not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if target_fd is not None:
+            _safe_close(target_fd)
+        _safe_close(dir_fd)
