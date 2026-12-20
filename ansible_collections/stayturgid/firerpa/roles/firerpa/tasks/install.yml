@@ -2,7 +2,9 @@
 # FIRERPA install: all operations delegate to localhost (Mac → adb).
 
 - name: Check adb reachable for FIRERPA deploy
-  ansible.builtin.command: "adb -s {{ _firerpa_adb_target }} shell echo ok"
+  ansible.builtin.command:
+    cmd: "adb -s {{ _firerpa_adb_target }} shell echo ok"
+    expand_argument_vars: false
   delegate_to: localhost
   changed_when: false
   register: _firerpa_adb_check
@@ -194,6 +196,7 @@
       mkdir -p {{ firerpa_install_dir }}/overrides '&&'
       rm -f {{ firerpa_install_dir }}/overrides/service.jar.signed
       {{ firerpa_install_dir }}/overrides/service.jar.patched
+    expand_argument_vars: false
   delegate_to: localhost
   changed_when: true
   when: _firerpa_install_required | bool
@@ -240,6 +243,7 @@
     cmd: >-
       adb -s {{ _firerpa_adb_target }} shell chmod 0755
       {{ firerpa_install_dir }}/firerpa_lifecycle.py
+    expand_argument_vars: false
   delegate_to: localhost
   changed_when: true
 
@@ -248,6 +252,7 @@
     cmd: >-
       adb -s {{ _firerpa_adb_target }}
       shell test -x {{ firerpa_install_dir }}/server/bin/python3 && echo OK || echo MISSING
+    expand_argument_vars: false
   delegate_to: localhost
   changed_when: false
   register: _firerpa_verify

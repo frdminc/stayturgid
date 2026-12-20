@@ -9,6 +9,7 @@
       - "{{ lookup('stayturgid.android_common.adb_device', inventory_hostname) }}"
       - shell
       - dumpsys trust; dumpsys window policy
+    expand_argument_vars: false
   register: _post_ui_lock_state
   changed_when: false
   until: >-

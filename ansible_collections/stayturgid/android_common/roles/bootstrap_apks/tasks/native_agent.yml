@@ -24,6 +24,7 @@
       - org.stayturgid.agent.action.PEER_START_NOW
       - -n
       - "{{ stayturgid_native_agent_package }}/org.stayturgid.agent.PeerStartReceiver"
+    expand_argument_vars: false
   changed_when: false
   when:
     - not ansible_check_mode
