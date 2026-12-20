@@ -16,6 +16,7 @@ import base64
 import datetime
 import errno
 import fcntl
+import ipaddress
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import unquote
 
 # Syslog-style severity levels
 EMERG, ALERT, CRIT, ERR, WARNING, NOTICE, INFO, DEBUG = range(8)
@@ -57,10 +59,18 @@ _PUBLIC_FILE_MODE = 0o644
 _LOCKFILE_MODE = 0o600
 _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MACOS_ROOT_SYMLINKS = frozenset({"var", "tmp", "etc"})
-_PID_RE = re.compile(r"^[1-9][0-9]*$")
+_PID_RE = re.compile(r"\A[1-9][0-9]*\Z")
 _SHELL_UNSAFE_PATH_CHARS = frozenset('"`$\\;\n\r\t')
 _REDACT_HEADER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authorization\s{0,16}:\s{0,16}(?:bearer|basic|token)\s{1,16})[^\s,;\"]+"
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"((?:proxy-)?authorization\s{0,16}:\s{0,16})"
+    r"(?:"
+    r"((?:bearer|basic|token|digest|apikey|oauth|mac|bot|ssws|negotiate|ntlm|hmac|hawk|sharedkey|aws4-hmac-sha256)\s{1,16})"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"|"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"(?:\s{1,16}[^\s,;\"':=]+={0,2}(?=[\s,;\"']|\Z))?"
+    r")"
 )
 _REDACT_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(bearer\s{1,16})[A-Za-z0-9._~+/=-]+")
 _REDACT_TOKEN_PREFIX_RE = re.compile(
@@ -81,7 +91,11 @@ _REDACT_KV_RE = re.compile(
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
 )
 _URL_SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
-_URL_STOP_CHARS = frozenset(" \t\r\n'\"<>()[]{}`")
+_URL_STOP_CHARS = frozenset(" \t\r\n'\"<>()[]{}`,;")
+_HOST_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+_SENSITIVE_FRAGMENT_RE = re.compile(
+    r"(?i)(?:access|id|refresh|auth|api|client|session|private|csrf|xsrf|bearer|oauth|passwd|password|pwd|secret|token|key|sig|signature|code|jwt|cookie|credential)"
+)
 _LEGACY_ET_HEADER = "# MacBook Air via Tailscale"
 _LEGACY_ET_FOOTER_RE = re.compile(r"^    IdentitiesOnly yes[ \t]*\r?\n?$")
 _PEM_BEGIN_MARKER = "-----BEGIN "
@@ -93,7 +107,11 @@ _OPEN_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 def _is_strict_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
+    return type(value) is int
+
+
+def _is_rc_ok(rc):
+    return type(rc) is int and rc == 0
 
 
 def _has_forbidden_chars(text, allow_newlines_tabs=False):
@@ -106,7 +124,7 @@ def _has_forbidden_chars(text, allow_newlines_tabs=False):
 
 
 def _is_nonempty_clean_str(value, max_chars=None):
-    if not isinstance(value, str) or not value or not value.strip():
+    if type(value) is not str or not value or not value.strip():
         return False
     if max_chars is not None and len(value) > max_chars:
         return False
@@ -114,7 +132,7 @@ def _is_nonempty_clean_str(value, max_chars=None):
 
 
 def _validate_path_string(value, label="path", reject_tilde=False):
-    if not isinstance(value, str):
+    if type(value) is not str:
         raise ValueError("%s must be a string" % label)
     if not value or value != value.strip():
         raise ValueError("%s must be non-empty without surrounding whitespace" % label)
@@ -197,7 +215,7 @@ def _strip_ansi_linear(text):
                     j += 1
                 i = j
                 continue
-            if 0x20 <= nxt_code <= 0x2F:
+            if 0x20 <= nxt_code <= 0x2E:
                 j = i + 1
                 while j < n and 0x20 <= ord(text[j]) <= 0x2F:
                     j += 1
@@ -254,17 +272,28 @@ def _scrub_pem_blocks(text):
     out = []
     pos = 0
     n = len(text)
+    begin_len = len(_PEM_BEGIN_MARKER)
+    end_prefix_len = len(_PEM_END_PREFIX)
+    end_suffix_len = len(_PEM_END_SUFFIX)
     while pos < n:
         start = text.find(_PEM_BEGIN_MARKER, pos)
         if start == -1:
             out.append(text[pos:])
             break
-        line_end = text.find("\n", start)
-        header_end = n if line_end == -1 else line_end
+        scan_start = start + begin_len
+        scan_limit = min(n, start + 128)
+        line_end = text.find("\n", scan_start, scan_limit)
+        close_pos = text.find(_PEM_END_SUFFIX, scan_start, scan_limit)
+        if close_pos != -1 and (line_end == -1 or close_pos < line_end):
+            header_end = close_pos + end_suffix_len
+        elif line_end != -1:
+            header_end = line_end
+        else:
+            header_end = scan_limit
         header = text[start:header_end]
         if _PEM_PRIVATE_KEY_TAG not in header:
-            out.append(text[pos : start + len(_PEM_BEGIN_MARKER)])
-            pos = start + len(_PEM_BEGIN_MARKER)
+            out.append(text[pos:scan_start])
+            pos = scan_start
             continue
         out.append(text[pos:start])
         out.append("[REDACTED_PRIVATE_KEY]")
@@ -272,11 +301,11 @@ def _scrub_pem_blocks(text):
         if end_start == -1:
             pos = n
             break
-        end_close = text.find(_PEM_END_SUFFIX, end_start + len(_PEM_END_PREFIX))
+        end_close = text.find(_PEM_END_SUFFIX, end_start + end_prefix_len)
         if end_close == -1:
             pos = n
             break
-        pos = end_close + len(_PEM_END_SUFFIX)
+        pos = end_close + end_suffix_len
     return "".join(out)
 
 
@@ -292,54 +321,288 @@ def _neutralize_controls(text):
     return "".join(out)
 
 
+def _is_valid_port(port_str):
+    if not port_str or len(port_str) > 5 or not (port_str.isascii() and port_str.isdigit()):
+        return False
+    if port_str.startswith("0"):
+        return False
+    return 1 <= int(port_str) <= 65535
+
+
+def _is_valid_ipv6_inner(inner):
+    if not inner or len(inner) > 64 or ":" not in inner or any(ch.isspace() for ch in inner):
+        return False
+    try:
+        ipaddress.IPv6Address(inner)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_ipv4(host):
+    if not host or len(host) > 15:
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_hostname_like(host):
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    if not all(ch in _HOST_CHARS for ch in host):
+        return False
+    return all(lbl and not lbl.startswith("-") and not lbl.endswith("-") for lbl in host.split("."))
+
+
+def _split_host_and_port(hostport):
+    if hostport.startswith("["):
+        close_idx = hostport.find("]")
+        if close_idx <= 1 or not _is_valid_ipv6_inner(hostport[1:close_idx]):
+            return None, None, False
+        host = hostport[: close_idx + 1]
+        after = hostport[close_idx + 1 :]
+        if not after:
+            return host, None, True
+        if after.startswith(":"):
+            port = after[1:]
+            return host, port, _is_valid_port(port)
+        return None, None, False
+    if ":" in hostport:
+        if hostport.count(":") != 1:
+            return None, None, False
+        host, port = hostport.split(":", 1)
+        if not _is_valid_hostname_like(host):
+            return None, None, False
+        return host, port, _is_valid_port(port)
+    if not _is_valid_hostname_like(hostport):
+        return None, None, False
+    return hostport, None, True
+
+
+def _is_host_shaped_target(segment):
+    if not segment or len(segment) > 253:
+        return False
+    if segment.lower() == "localhost":
+        return True
+    if segment.startswith("["):
+        _host, _port, ok = _split_host_and_port(segment)
+        return ok
+    if ":" in segment:
+        _host, port, ok = _split_host_and_port(segment)
+        return ok and port is not None
+    if "." in segment:
+        if _is_valid_ipv4(segment):
+            return True
+        if not _is_valid_hostname_like(segment):
+            return False
+        final_label = segment.rsplit(".", 1)[1]
+        return bool(final_label) and final_label[0].isascii() and final_label[0].isalpha()
+    return False
+
+
+def _unquote_bounded(text, max_passes=3):
+    cur = text
+    for _ in range(max_passes):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _should_redact_fragment(fragment):
+    if not fragment:
+        return False
+    decoded = _unquote_bounded(fragment)
+    if "=" in decoded:
+        return True
+    return ":" in decoded and _SENSITIVE_FRAGMENT_RE.search(decoded) is not None
+
+
+def _find_scheme_start(text, colon_idx, floor):
+    scan_floor = max(floor, colon_idx - 32)
+    scheme_start = colon_idx
+    while scheme_start > scan_floor and text[scheme_start - 1] in _URL_SCHEME_CHARS:
+        scheme_start -= 1
+    scheme = text[scheme_start:colon_idx]
+    preceded = scheme_start > 0 and text[scheme_start - 1] in _URL_SCHEME_CHARS
+    if not scheme or not scheme[0].isascii() or not scheme[0].isalpha() or preceded:
+        return -1
+    return scheme_start
+
+
+def _skip_bracketed_ipv6(text, pos, limit):
+    if pos < limit and text[pos] == "[":
+        close_idx = text.find("]", pos + 1, min(limit, pos + 66))
+        if close_idx != -1 and _is_valid_ipv6_inner(text[pos + 1 : close_idx]):
+            return close_idx + 1
+    return pos
+
+
+def _scrub_url_authority(path_part):
+    if "@" not in path_part:
+        return path_part
+    first_slash = path_part.find("/")
+    if first_slash == -1:
+        return "[REDACTED]@" + path_part.rsplit("@", 1)[1]
+    before_slash = path_part[:first_slash]
+    if not before_slash:
+        return path_part
+    has_at_before = "@" in before_slash
+    effective_at = before_slash.rfind("@") if has_at_before else -1
+    after_first_at = before_slash[effective_at + 1 :] if has_at_before else before_slash
+    host_before, port_before, valid_hostport = _split_host_and_port(after_first_at)
+    is_ipv6_before = after_first_at.startswith("[")
+    is_single_label = (
+        valid_hostport
+        and not is_ipv6_before
+        and port_before is None
+        and "." not in host_before
+        and host_before.lower() != "localhost"
+    )
+    is_bare_dotted_host = valid_hostport and not is_ipv6_before and port_before is None and "." in host_before
+
+    search_pos = first_slash
+    seg_end = -1
+    n = len(path_part)
+    while search_pos < n:
+        at_pos = path_part.find("@", search_pos)
+        if at_pos == -1:
+            break
+        seg_start = at_pos + 1
+        if seg_end <= at_pos:
+            next_slash = path_part.find("/", seg_start)
+            seg_end = n if next_slash == -1 else next_slash
+        host_shaped = seg_end - seg_start <= 253 and _is_host_shaped_target(path_part[seg_start:seg_end])
+        ends_with_slash = path_part[at_pos - 1] == "/"
+        if has_at_before:
+            if host_shaped:
+                effective_at = at_pos
+            elif not ends_with_slash and (not valid_hostport or is_single_label):
+                effective_at = at_pos
+        else:
+            if not valid_hostport:
+                if effective_at == -1 or host_shaped:
+                    effective_at = at_pos
+                    if host_shaped:
+                        break
+            elif port_before is not None and not is_ipv6_before:
+                if host_shaped:
+                    effective_at = at_pos
+                    break
+            elif is_single_label:
+                if host_shaped:
+                    effective_at = at_pos
+                    break
+            elif is_bare_dotted_host:
+                if host_shaped and not ends_with_slash:
+                    effective_at = at_pos
+                    break
+        search_pos = seg_start
+    if effective_at != -1:
+        return "[REDACTED]@" + path_part[effective_at + 1 :]
+    return path_part
+
+
 def _scrub_urls(text):
     if "://" not in text:
         return text
     out = []
     pos = 0
     n = len(text)
-    while pos < n:
-        idx = text.find("://", pos)
-        if idx == -1:
-            out.append(text[pos:])
-            break
-        scan_floor = max(pos, idx - 32)
-        scheme_start = idx
-        while scheme_start > scan_floor and text[scheme_start - 1] in _URL_SCHEME_CHARS:
-            scheme_start -= 1
-        scheme = text[scheme_start:idx]
-        preceded_by_scheme_char = scheme_start > 0 and text[scheme_start - 1] in _URL_SCHEME_CHARS
-        if not scheme or not scheme[0].isascii() or not scheme[0].isalpha() or preceded_by_scheme_char:
+    next_sep = text.find("://", 0)
+    while pos < n and next_sep != -1:
+        idx = next_sep
+        scheme_start = _find_scheme_start(text, idx, pos)
+        if scheme_start == -1:
             out.append(text[pos : idx + 3])
             pos = idx + 3
+            next_sep = text.find("://", pos)
             continue
+        scheme = text[scheme_start:idx]
         url_start = idx + 3
-        url_end = url_start
-        while url_end < n and text[url_end] not in _URL_STOP_CHARS:
-            url_end += 1
+        scan_from = url_start
+        nested_sep = text.find("://", url_start)
+        url_end = n
+        split_at_nested = False
+        while True:
+            bound = nested_sep if nested_sep != -1 else n
+            i = scan_from
+            if i == url_start:
+                i = _skip_bracketed_ipv6(text, i, bound)
+            while i < bound:
+                ch = text[i]
+                if ch == "@" and i + 1 < bound and text[i + 1] == "[":
+                    j = _skip_bracketed_ipv6(text, i + 1, bound)
+                    if j > i + 1:
+                        i = j
+                        continue
+                if ch in _URL_STOP_CHARS:
+                    break
+                i += 1
+            if i < bound or nested_sep == -1:
+                url_end = i
+                break
+            nested_scheme_start = _find_scheme_start(text, nested_sep, url_start)
+            if nested_scheme_start != -1:
+                q_before = text.find("?", url_start, nested_scheme_start)
+                if q_before != -1:
+                    j = nested_sep + 3
+                    while j < n and text[j] not in _URL_STOP_CHARS:
+                        j += 1
+                    url_end = j
+                    nested_sep = text.find("://", url_end)
+                    break
+                h_before = text.find("#", url_start, nested_scheme_start)
+                if h_before != -1 and _should_redact_fragment(text[h_before + 1 : nested_scheme_start]):
+                    j = nested_sep + 3
+                    while j < n and text[j] not in _URL_STOP_CHARS:
+                        j += 1
+                    url_end = j
+                    nested_sep = text.find("://", url_end)
+                    break
+                url_end = nested_scheme_start
+                split_at_nested = True
+                break
+            scan_from = nested_sep + 3
+            nested_sep = text.find("://", scan_from)
         rest = text[url_start:url_end]
-        auth_end = len(rest)
-        for sep in ("/", "?", "#"):
-            sep_idx = rest.find(sep)
-            if sep_idx != -1 and sep_idx < auth_end:
-                auth_end = sep_idx
-        authority = rest[:auth_end]
-        tail = rest[auth_end:]
-        if "@" in authority:
-            authority = "[REDACTED]@" + authority.rsplit("@", 1)[1]
-        q_idx = tail.find("?")
-        h_idx = tail.find("#")
+        q_idx = rest.find("?")
+        h_idx = rest.find("#")
         if q_idx != -1 and (h_idx == -1 or q_idx < h_idx):
-            tail = tail[:q_idx] + "?[REDACTED]"
+            path_part = rest[:q_idx]
+            suffix = "?[REDACTED]"
         elif h_idx != -1:
-            tail = tail[:h_idx] + "#[REDACTED]"
+            path_part = rest[:h_idx]
+            frag = rest[h_idx + 1 :]
+            suffix = "#[REDACTED]" if _should_redact_fragment(frag) else "#" + frag
+        else:
+            path_part = rest
+            suffix = ""
         out.append(text[pos:scheme_start])
         out.append(scheme)
         out.append("://")
-        out.append(authority)
-        out.append(tail)
+        out.append(_scrub_url_authority(path_part))
+        out.append(suffix)
         pos = url_end
+        if nested_sep == -1:
+            next_sep = -1
+        elif split_at_nested or nested_sep >= url_end:
+            next_sep = nested_sep
+        else:
+            next_sep = text.find("://", url_end)
+    if pos < n:
+        out.append(text[pos:])
     return "".join(out)
+
+
+def _replace_auth_header(match):
+    return match.group(1) + (match.group(2) or "") + "[REDACTED]"
 
 
 def _sanitize_log_text(value, max_chars=_MAX_SANITIZE_CHARS):
@@ -349,14 +612,14 @@ def _sanitize_log_text(value, max_chars=_MAX_SANITIZE_CHARS):
     cap = (
         _MAX_SANITIZE_CHARS if not _is_strict_int(max_chars) or max_chars <= 0 else min(max_chars, _MAX_SANITIZE_CHARS)
     )
-    text = value if isinstance(value, str) else str(value)
+    text = value if type(value) is str else str(value)
     if len(text) > cap:
         text = text[:cap]
     text = _strip_ansi_linear(text)
     text = _scrub_pem_blocks(text)
     text = _neutralize_controls(text)
     text = _scrub_urls(text)
-    text = _REDACT_HEADER_RE.sub(r"\1[REDACTED]", text)
+    text = _REDACT_HEADER_RE.sub(_replace_auth_header, text)
     text = _REDACT_BEARER_RE.sub(r"\1[REDACTED]", text)
     text = _REDACT_TOKEN_PREFIX_RE.sub("[REDACTED]", text)
     text = _REDACT_KV_RE.sub(r"\1\2[REDACTED]", text)
@@ -402,6 +665,7 @@ def _open_dir_nofollow(dir_path, create=False, mode=_PRIVATE_DIR_MODE):
     cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | _OPEN_CLOEXEC)
     try:
         for idx, part in enumerate(parts):
+            created = False
             try:
                 next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _OPEN_CLOEXEC, dir_fd=cur_fd)
             except OSError as exc:
@@ -415,6 +679,7 @@ def _open_dir_nofollow(dir_path, create=False, mode=_PRIVATE_DIR_MODE):
                 elif exc.errno == errno.ENOENT and create:
                     try:
                         os.mkdir(part, mode, dir_fd=cur_fd)
+                        created = True
                     except FileExistsError:
                         pass
                     next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _OPEN_CLOEXEC, dir_fd=cur_fd)
@@ -424,6 +689,13 @@ def _open_dir_nofollow(dir_path, create=False, mode=_PRIVATE_DIR_MODE):
                 st = os.fstat(next_fd)
                 if not stat.S_ISDIR(st.st_mode):
                     raise OSError(errno.ENOTDIR, "path component is not a directory")
+                if created:
+                    os.fchmod(next_fd, mode)
+                    try:
+                        os.fsync(cur_fd)
+                    except OSError as fsync_exc:
+                        if fsync_exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+                            raise
             except BaseException:
                 try:
                     os.close(next_fd)
@@ -575,6 +847,11 @@ def _safe_atomic_write_text(path, content, mode=_PRIVATE_FILE_MODE, dir_mode=_PR
         fd = None
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+                raise
     finally:
         if fd is not None:
             try:
@@ -735,6 +1012,15 @@ def _precheck_json_text(text, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEP
         i += 1
 
 
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON object key rejected")
+        obj[key] = value
+    return obj
+
+
 def _validate_json_tree(obj, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEPTH):
     stack = [(obj, 0)]
     seen = 0
@@ -745,34 +1031,39 @@ def _validate_json_tree(obj, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEPT
             raise ValueError("JSON node limit exceeded")
         if depth > max_depth:
             raise ValueError("JSON nesting depth limit exceeded")
-        if isinstance(node, dict):
+        if type(node) is dict:
             for k, v in node.items():
-                if not isinstance(k, str):
+                if type(k) is not str:
                     raise ValueError("JSON object key must be str")
                 if any(0xD800 <= ord(ch) <= 0xDFFF for ch in k):
                     raise ValueError("surrogate in JSON key")
                 stack.append((v, depth + 1))
-        elif isinstance(node, list):
+        elif type(node) is list:
             for item in node:
                 stack.append((item, depth + 1))
-        elif isinstance(node, float):
+        elif type(node) is float:
             if not math.isfinite(node):
                 raise ValueError("non-finite float in JSON")
-        elif isinstance(node, str):
+        elif type(node) is str:
             if any(0xD800 <= ord(ch) <= 0xDFFF for ch in node):
                 raise ValueError("surrogate in JSON string")
-        elif node is not None and not isinstance(node, (bool, int)):
+        elif node is not None and type(node) is not bool and type(node) is not int:
             raise ValueError("unexpected JSON value type")
 
 
 def _safe_load_json(raw_bytes, max_bytes=_MAX_JSON_BYTES, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEPTH):
-    if not isinstance(raw_bytes, (bytes, bytearray)):
+    if type(raw_bytes) is not bytes and type(raw_bytes) is not bytearray:
         raise ValueError("JSON payload must be bytes")
     if len(raw_bytes) > max_bytes:
         raise ValueError("JSON payload exceeds byte cap")
     text = raw_bytes.decode("utf-8")
     _precheck_json_text(text, max_nodes=max_nodes, max_depth=max_depth)
-    data = json.loads(text, parse_constant=_reject_json_constant, parse_int=_parse_json_int)
+    data = json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_int=_parse_json_int,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
     _validate_json_tree(data, max_nodes=max_nodes, max_depth=max_depth)
     return data
 
@@ -780,11 +1071,11 @@ def _safe_load_json(raw_bytes, max_bytes=_MAX_JSON_BYTES, max_nodes=_MAX_JSON_NO
 def _safe_read_json_dict(path, max_bytes=_MAX_JSON_BYTES):
     raw = _safe_read_bytes(path, max_bytes=max_bytes)
     data = _safe_load_json(raw, max_bytes=max_bytes)
-    return data if isinstance(data, dict) else {}
+    return data if type(data) is dict else {}
 
 
 def _parse_strict_uint(value):
-    if not isinstance(value, str) or not value or len(value) > _JSON_MAX_STR_DIGITS:
+    if type(value) is not str or not value or len(value) > _JSON_MAX_STR_DIGITS:
         return None
     if not (value.isascii() and value.isdigit()):
         return None
@@ -795,7 +1086,7 @@ def _parse_strict_uint(value):
 
 
 def _parse_finite_float(value):
-    if not isinstance(value, str):
+    if type(value) is not str:
         return None
     stripped = value.strip()
     if not stripped or len(stripped) > 64 or not stripped.isascii():
@@ -808,11 +1099,11 @@ def _parse_finite_float(value):
 
 
 def _validate_run_args(args):
-    if not isinstance(args, (list, tuple)) or not args:
+    if (type(args) is not list and type(args) is not tuple) or not args:
         raise ValueError("command args must be a non-empty list or tuple")
     validated = []
     for idx, arg in enumerate(args):
-        if not isinstance(arg, str):
+        if type(arg) is not str:
             raise ValueError("command arg must be a string")
         if "\x00" in arg or any(0xD800 <= ord(ch) <= 0xDFFF for ch in arg):
             raise ValueError("command arg contains NUL or surrogate")
@@ -823,9 +1114,13 @@ def _validate_run_args(args):
 
 
 def _validate_timeout(timeout):
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+    if type(timeout) is not int and type(timeout) is not float:
         raise ValueError("timeout must be a positive finite number")
-    if not math.isfinite(timeout) or timeout <= 0:
+    try:
+        numeric = float(timeout)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ValueError("timeout must be a positive finite number") from exc
+    if not math.isfinite(numeric) or numeric <= 0:
         raise ValueError("timeout must be a positive finite number")
     return timeout
 
@@ -1082,7 +1377,8 @@ def run(args, timeout=15):
             timeout=safe_timeout,
             close_fds=True,
         )
-        return p.returncode, p.stdout or ""
+        rc = p.returncode if type(p.returncode) is int else 126
+        return rc, p.stdout or ""
     except OSError:
         return 127, ""
     except subprocess.TimeoutExpired:
@@ -1092,7 +1388,7 @@ def run(args, timeout=15):
 def sh_adb(cmd, timeout=15):
     """adb -s localhost:5555 shell <cmd> — cmd is one string, matching $SH "...".
     Returns (rc, stdout without CR)."""
-    if not isinstance(cmd, str) or "\x00" in cmd or any(0xD800 <= ord(ch) <= 0xDFFF for ch in cmd):
+    if type(cmd) is not str or "\x00" in cmd or any(0xD800 <= ord(ch) <= 0xDFFF for ch in cmd):
         return 126, ""
     rc, out = run(["adb", "-s", "localhost:5555", "shell", cmd], timeout=timeout)
     return rc, out.replace("\r", "")
@@ -1100,10 +1396,10 @@ def sh_adb(cmd, timeout=15):
 
 def sshd_listening():
     rc, out = run(["ss", "-tln"])
-    if rc == 0 and ":8022 " in out:
+    if _is_rc_ok(rc) and ":8022 " in out:
         return True
     rc, out = run(["netstat", "-tln"])
-    return rc == 0 and ":8022 " in out
+    return _is_rc_ok(rc) and ":8022 " in out
 
 
 def _sshd_liveness_pattern():
@@ -1121,11 +1417,11 @@ def sshd_up():
     svc = os.path.join(PREFIX, "var", "service", "sshd")
     if _safe_file_exists_nofollow(sv) and os.access(sv, os.X_OK) and not svc.startswith("-"):
         rc, out = run([sv, "status", svc])
-        if rc == 0 and any(line.startswith("run:") for line in (out or "").splitlines()):
+        if _is_rc_ok(rc) and any(line.startswith("run:") for line in (out or "").splitlines()):
             return True
     pattern = _sshd_liveness_pattern()
-    if isinstance(pattern, str) and pattern and not pattern.startswith("-"):
-        if run(["pgrep", "-f", pattern])[0] == 0:
+    if type(pattern) is str and pattern and not pattern.startswith("-"):
+        if _is_rc_ok(run(["pgrep", "-f", pattern])[0]):
             return True
     return sshd_listening()
 
@@ -1149,7 +1445,7 @@ def sv_up_sshd():
     # -f with the service dir, not -x: a runsvdir started by absolute path
     # shows a truncated path as its process name, so -x misses it and a second
     # supervisor gets started.
-    if run(["pgrep", "-f", "[r]unsvdir " + safe_svdir])[0] != 0:
+    if not _is_rc_ok(run(["pgrep", "-f", "[r]unsvdir " + safe_svdir])[0]):
         # LOGDIR: the services' svlogd needs it (see boot/00-start-services.sh).
         run(
             [
@@ -1168,7 +1464,7 @@ def sv_up_sshd():
             os.environ.pop("SVDIR", None)
         else:
             os.environ["SVDIR"] = env_svdir
-    return rc == 0
+    return _is_rc_ok(rc)
 
 
 _adb_auth_state = {"last": None}
@@ -1323,7 +1619,7 @@ def ensure_shizuku_watchdog():
     watchdog_pgrep_pattern = _WATCHDOG_SCRIPT_PATH.replace("/s", "/[s]", 1)
     rc, pids = sh_adb("pgrep -f " + watchdog_pgrep_pattern)
     replaced = False
-    if rc == 0:
+    if _is_rc_ok(rc):
         # A loop left over from an older deploy keeps running its old body
         # forever. When the server's process name changed (ShizukuTendCF's
         # shizuku_plus_server) the old loop could no longer see the server
@@ -1341,16 +1637,16 @@ def ensure_shizuku_watchdog():
     rc, out = sh_adb(
         "echo {b64} | base64 -d > {path} && chmod 755 {path}".format(b64=encoded, path=_WATCHDOG_SCRIPT_PATH)
     )
-    if rc != 0:
+    if not _is_rc_ok(rc):
         return "spawn FAILED (write): " + _sanitize_log_text(out.strip())
     rc, out = sh_adb(
         "nohup setsid sh {path} </dev/null >>{log} 2>&1 &".format(path=_WATCHDOG_SCRIPT_PATH, log=_WATCHDOG_LOG)
     )
-    if rc != 0:
+    if not _is_rc_ok(rc):
         return "spawn FAILED (exec): " + _sanitize_log_text(out.strip())
     time.sleep(2)
     rc, out = sh_adb("pgrep -f " + watchdog_pgrep_pattern)
-    if rc != 0:
+    if not _is_rc_ok(rc):
         return "spawn FAILED (did not stay up): " + _sanitize_log_text(out.strip())
     return "replaced stale loop" if replaced else "spawned"
 
@@ -1396,7 +1692,7 @@ def shizuku_staleness():
     """Run the staleness probe: (yes|no|unknown, server_start, package_updated)."""
     rc, out = sh_adb(SHIZUKU_STALENESS_PROBE, timeout=20)
     fields = {}
-    for line in out.splitlines() if rc == 0 else []:
+    for line in out.splitlines() if _is_rc_ok(rc) else []:
         key, sep, value = line.strip().partition("=")
         if sep:
             fields[key] = value.strip()
@@ -1410,7 +1706,7 @@ def _shizuku_running():
     _rc, out = sh_adb("am broadcast -a %s.HEADLESS_STATUS -p %s 2>/dev/null" % (SHIZUKU_PKG, SHIZUKU_PKG))
     if "result=1" in out:
         return True
-    return sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0] == 0
+    return _is_rc_ok(sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0])
 
 
 def _shizuku_state(status_out=None):
@@ -1420,19 +1716,19 @@ def _shizuku_state(status_out=None):
         )
     if "result=1" in status_out:
         return "up"
-    if sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0] == 0:
+    if _is_rc_ok(sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0]):
         return "up"
     return "starting" if "result=0" in status_out else "down"
 
 
 def shizuku_auth_unanswered(status_out):
     """True when a HEADLESS_STATUS reply carries the unanswered-dialog marker."""
-    return isinstance(status_out, str) and SHIZUKU_AUTH_UNANSWERED in status_out
+    return type(status_out) is str and SHIZUKU_AUTH_UNANSWERED in status_out
 
 
 def shizuku_start_withheld(start_out):
     """True when a HEADLESS_START reply says the start was withheld (result 4)."""
-    out = start_out if isinstance(start_out, str) else ""
+    out = start_out if type(start_out) is str else ""
     return SHIZUKU_AUTH_UNANSWERED in out or re.search(r"\bresult=4\b", out) is not None
 
 
@@ -1645,7 +1941,7 @@ def _device_command(args, have_sh=False, timeout=15):
 
 def _tailscale_installed(have_sh=False):
     rc, out = _device_command(["pm", "path", TAILSCALE_PACKAGE], have_sh)
-    return rc == 0 and "package:" in out
+    return _is_rc_ok(rc) and "package:" in out
 
 
 def _tailscale_runtime_up(have_sh=False):
@@ -1681,8 +1977,8 @@ def _tailscale_runtime_up(have_sh=False):
     # tun0; excludes tunl0 (IP-IP tunnel kernel module, never a VPN) since a
     # letter follows "tun" there instead of a digit.
     rc, out = sh_adb("grep -oE '(tailscale0|tun[0-9]+)' /proc/net/dev 2>/dev/null | sort -u")
-    tunnel = rc == 0 and bool(out.strip())
-    return tunnel and run(["ping", "-c", "2", "-W", "3", TAILSCALE_CONTROL_HOST], timeout=8)[0] == 0
+    tunnel = _is_rc_ok(rc) and bool(out.strip())
+    return tunnel and _is_rc_ok(run(["ping", "-c", "2", "-W", "3", TAILSCALE_CONTROL_HOST], timeout=8)[0])
 
 
 def _tailscale_policy_up(have_sh=False):
@@ -1731,7 +2027,7 @@ def _previous_repair_field(key):
     try:
         data = _safe_read_json_dict(STATE_JSON)
         repair_data = data.get("repair")
-        return repair_data.get(key) if isinstance(repair_data, dict) else None
+        return repair_data.get(key) if type(repair_data) is dict else None
     except (OSError, ValueError):
         return None
 
@@ -1815,7 +2111,7 @@ _SHIZUKU_TENDCF_VERSION_RE = re.compile(r"ShizukuTendCF\s+[0-9]+(?:\.[0-9]+)*\.r
 
 def shizuku_tendcf_revision(text):
     """The rNNNN of a ShizukuTendCF versionName in *text*, or None."""
-    if not isinstance(text, str):
+    if type(text) is not str:
         return None
     if len(text) > _MAX_SANITIZE_CHARS:
         text = text[:_MAX_SANITIZE_CHARS]
@@ -1858,7 +2154,7 @@ def ensure_wireless_debugging():
     # adbwifi."), and a uid-2000 write brings it back on t2e (Android 16,
     # verified 2026-09-29). Where the write is blocked (some Pixel builds) it
     # is a harmless no-op and the live shell still counts as up.
-    if _rc == 0:
+    if _is_rc_ok(_rc):
         sh_adb("settings put global adb_wifi_enabled 1")
         if sh_adb("settings get global adb_wifi_enabled")[1].strip() in ("1", "true"):
             log("wireless debugging was off -> re-enabled adb_wifi_enabled")
@@ -1897,13 +2193,13 @@ def duplicate_branch():
             shizuku = "up"
         else:
             shizuku_rc, _ = sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")
-            shizuku = "up" if shizuku_rc == 0 else "down"
+            shizuku = "up" if _is_rc_ok(shizuku_rc) else "down"
         wifi = "up" if sh_adb("settings get global adb_wifi_enabled")[1].strip() in ("1", "true") else "down"
     else:
         # Port 5555 down — fall back to Termux-native pgrep for Shizuku.
         port, sh = "CLOSED_NO_SHELL", False
         rc, _ = run(["pgrep", "-f", "[s]hizuku_(plus_)?server"])
-        shizuku = "up" if rc == 0 else "down"
+        shizuku = "up" if _is_rc_ok(rc) else "down"
         wifi = "unknown"
     # Contention path never mutates SSH config; report presence only.
     share = os.path.join(STG, "share", "ssh-config-control-et")
@@ -2260,7 +2556,7 @@ def ensure_pkg_upgrade_daily():
             close_fds=True,
             env=env,
         )
-        rc = p.returncode
+        rc = p.returncode if type(p.returncode) is int else 126
     except subprocess.TimeoutExpired:
         log("daily pkg upgrade TIMEOUT")
         return "FAILED"
@@ -2268,7 +2564,7 @@ def ensure_pkg_upgrade_daily():
         log("daily pkg upgrade ERROR: %s" % _sanitize_log_text(e))
         return "FAILED"
 
-    if rc == 0:
+    if _is_rc_ok(rc):
         try:
             _safe_atomic_write_text(PKG_UPGRADE_STAMP, "ok %s\n" % now_ts, mode=_PRIVATE_FILE_MODE)
         except (OSError, ValueError):
@@ -2304,7 +2600,7 @@ ERROR_RATE_NOTIFY_STAMP = os.path.join(STG, "state", "watchdog-error-rate-notify
 
 def _parse_watchdog_line_epoch(line):
     """Return epoch seconds for a 'YYYY-MM-DD HH:MM:SS [repair] ...' line, or None."""
-    if not isinstance(line, str) or len(line) < 19:
+    if type(line) is not str or len(line) < 19:
         return None
     try:
         return datetime.datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S").timestamp()
@@ -2371,7 +2667,7 @@ def maybe_notify_error_rate(tapi_module=None):
                 # The id is a positional argument. `--id` is termux-notification's
                 # flag; termux-notification-remove rejects it and removes nothing.
                 removed = tapi.notify(["termux-notification-remove", "stayturgid-error-rate"])
-                if removed is None or removed.returncode != 0:
+                if removed is None or not _is_rc_ok(removed.returncode):
                     return "ok"
                 try:
                     _safe_unlink_nofollow(ERROR_RATE_NOTIFY_STAMP)
@@ -2526,7 +2822,7 @@ def main():
             # trigger (when a transport is reachable), don't already cover. See
             # docs/operations/sessions/session-2026-07-25-k1-verification.md.
             shizuku_rc, _ = run(["pgrep", "-f", "[s]hizuku_(plus_)?server"])
-            if shizuku_rc == 0:
+            if _is_rc_ok(shizuku_rc):
                 shizuku = "up"
                 # Shizuku is up, so its installed rish client can restore TCP
                 # adbd headlessly. Never launch FleetProfileActivity here: that
@@ -2610,7 +2906,7 @@ def main():
             # device.json: using generic fallback loses tap coordinates.
             prof = read_device_profile()
             has_id = _is_nonempty_clean_str(prof.get("id"))
-            has_comment = isinstance(prof.get("_comment"), str) and bool(prof["_comment"].strip())
+            has_comment = type(prof.get("_comment")) is str and bool(prof["_comment"].strip())
             if not has_id and not has_comment:
                 device_profile = "MISSING"
         # --- 9. Env file presence (STAYTURGID_SD, NO_LOCAL_ADB, etc.) ---
