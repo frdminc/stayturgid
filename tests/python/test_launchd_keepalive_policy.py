@@ -182,6 +182,10 @@ def validate_keepalive_policy(plist: dict[str, Any], *, source: str = "<plist>")
         raise AssertionError(f"{source}: KeepAlive must be a dict with SuccessfulExit=false, got {keep_alive!r}")
     if keep_alive.get("SuccessfulExit") is not False:
         raise AssertionError(f"{source}: KeepAlive.SuccessfulExit must be explicitly False, got {keep_alive!r}")
+    if set(keep_alive.keys()) != {"SuccessfulExit"}:
+        raise AssertionError(
+            f"{source}: KeepAlive must equal {{'SuccessfulExit': False}} without extra keys, got {keep_alive!r}"
+        )
     throttle = plist.get("ThrottleInterval")
     if not isinstance(throttle, int) or isinstance(throttle, bool) or throttle < MIN_THROTTLE_INTERVAL:
         raise AssertionError(
@@ -281,6 +285,23 @@ def test_optional_jinja_branches_render_valid_keepalive_plists() -> None:
         (
             "    <key>KeepAlive</key>\n    <dict/>\n    <key>ThrottleInterval</key>\n    <integer>10</integer>",
             "SuccessfulExit must be explicitly False",
+        ),
+        (
+            "    <key>KeepAlive</key>\n    <dict><key>SuccessfulExit</key><integer>0</integer></dict>\n"
+            "    <key>ThrottleInterval</key>\n    <integer>10</integer>",
+            "SuccessfulExit must be explicitly False",
+        ),
+        (
+            "    <key>KeepAlive</key>\n    <dict><key>SuccessfulExit</key><false/>"
+            "<key>NetworkState</key><true/></dict>\n"
+            "    <key>ThrottleInterval</key>\n    <integer>10</integer>",
+            "without extra keys",
+        ),
+        (
+            "    <key>KeepAlive</key>\n    <dict><key>SuccessfulExit</key><false/>"
+            "<key>Crashed</key><true/></dict>\n"
+            "    <key>ThrottleInterval</key>\n    <integer>10</integer>",
+            "without extra keys",
         ),
         (
             "    <key>KeepAlive</key>\n    <dict><key>SuccessfulExit</key><false/></dict>",
