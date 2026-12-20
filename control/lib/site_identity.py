@@ -25,11 +25,18 @@ module.
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
+import math
 import os
 import re
+import secrets
+import shutil
+import stat
 import subprocess
+import tempfile
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Mapping
@@ -37,11 +44,371 @@ from typing import Mapping
 import ansible_context as ac
 
 # ---------------------------------------------------------------------------
+# Security constants & portable open flags
+# ---------------------------------------------------------------------------
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+_MAX_CACHE_BYTES = 4 * 1024 * 1024
+_MAX_INVENTORY_FILE_BYTES = 4 * 1024 * 1024
+_MAX_SUBPROCESS_JSON_BYTES = 16 * 1024 * 1024
+_MAX_JSON_DEPTH = 64
+_SUBPROCESS_TIMEOUT_SECONDS = 30.0
+_MAX_READ_CHUNK_BYTES = 65536
+_MAX_SANITIZE_INPUT_CHARS = 65536
+_TEMP_CREATE_ATTEMPTS = 16
+
+_UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ALIAS_RE = re.compile(r"\A[a-z][a-z0-9_-]*\Z")
+_PHONE_RE = re.compile(r"\A\+[1-9]\d{1,14}\Z")
+_HOSTNAME_LABEL_RE = re.compile(r"\A(?!-)[A-Za-z0-9-]{1,63}(?<!-)\Z")
+_ASCII_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)((?:\[[0-9A-Fa-f:.%]+\]|[^\s'\"<>\]\)])+)")
+
+_ALLOWED_CACHE_KEYS = frozenset(
+    {
+        "inventory_path",
+        "inventory_paths",
+        "telegram_allowed_users",
+        "telegram_home_channel",
+        "devices",
+        "control_node",
+    }
+)
+_REQUIRED_CACHE_KEYS = frozenset(
+    {
+        "telegram_allowed_users",
+        "telegram_home_channel",
+        "devices",
+        "control_node",
+    }
+)
+_DEVICE_KEYS = frozenset(
+    {
+        "alias",
+        "ansible_host",
+        "device_usb_serial",
+        "device_lan_ip",
+        "device_label",
+        "ansible_port",
+        "ansible_user",
+        "stayturgid_automation_mode",
+        "device_phone_number",
+    }
+)
+_CONTROL_NODE_KEYS = frozenset({"ssh_user", "lan_ip", "tailscale_ip"})
+
+
+# ---------------------------------------------------------------------------
+# Safe character, path, and JSON helpers
+# ---------------------------------------------------------------------------
+
+
+def _has_unsafe_chars(value: str) -> bool:
+    return any(ch == "\x00" or unicodedata.category(ch) in _UNSAFE_UNICODE_CATEGORIES for ch in value)
+
+
+def _strip_unsafe_chars(value: str) -> str:
+    out: list[str] = []
+    for ch in value:
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif ch != "\x00" and unicodedata.category(ch) not in _UNSAFE_UNICODE_CATEGORIES:
+            out.append(ch)
+    return "".join(out)
+
+
+def _redact_url_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    rest = match.group(2)
+    cut = len(rest)
+    for sep in ("?", "#"):
+        idx = rest.find(sep)
+        if idx != -1 and idx < cut:
+            cut = idx
+    without_qf = rest[:cut]
+    slash_idx = without_qf.find("/")
+    if slash_idx == -1:
+        authority = without_qf
+        path = ""
+    else:
+        authority = without_qf[:slash_idx]
+        path = without_qf[slash_idx:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    return f"{scheme}{authority}{path}"
+
+
+def _sanitize_output(value: object, max_len: int = 500) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        text = str(value)
+    if len(text) > _MAX_SANITIZE_INPUT_CHARS:
+        text = text[:_MAX_SANITIZE_INPUT_CHARS]
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _strip_unsafe_chars(text)
+    text = _URL_RE.sub(_redact_url_match, text)
+    return text[:max_len]
+
+
+def _safe_close(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _safe_home() -> Path | None:
+    """Return validated absolute HOME path without falling back to pwd."""
+    raw = os.environ.get("HOME")
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        return None
+    if _has_unsafe_chars(raw) or not os.path.isabs(raw):
+        return None
+    return Path(raw)
+
+
+def _open_dir_secure(directory: Path, *, create: bool) -> int:
+    """Open *directory* anchored by dir_fd, refusing symlinked ancestors."""
+    if not directory.is_absolute() or ".." in directory.parts:
+        raise OSError(f"Refusing non-canonical directory path: {directory}")
+    if _has_unsafe_chars(str(directory)):
+        raise OSError(f"Refusing unsafe directory path: {directory}")
+
+    # Validate every existing ancestor before creating any missing component.
+    current = Path(directory.anchor)
+    for part in directory.parts[1:]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            if not create:
+                raise
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Refusing symlinked path component: {current}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Refusing non-directory path component: {current}")
+
+    dir_fd = os.open(directory.anchor, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        for part in directory.parts[1:]:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+            old_fd = dir_fd
+            dir_fd = next_fd
+            _safe_close(old_fd)
+        return dir_fd
+    except BaseException:
+        _safe_close(dir_fd)
+        raise
+
+
+def _read_regular_fd(fd: int, max_bytes: int) -> bytes:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Refusing non-regular file")
+    if st.st_size > max_bytes:
+        raise ValueError(f"File exceeds maximum allowed size of {max_bytes} bytes")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = (max_bytes + 1) - total
+        chunk = os.read(fd, min(_MAX_READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"File exceeds maximum allowed size of {max_bytes} bytes")
+    return b"".join(chunks)
+
+
+def _read_regular_file_from_dir_fd(dir_fd: int, name: str, max_bytes: int) -> bytes:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    if not name or name in (".", "..") or "/" in name or _has_unsafe_chars(name):
+        raise OSError(f"Refusing unsafe filename: {name!r}")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(name, flags, dir_fd=dir_fd)
+    try:
+        return _read_regular_fd(fd, max_bytes)
+    finally:
+        _safe_close(fd)
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    raw_path = str(path)
+    if not raw_path or "\x00" in raw_path:
+        raise OSError("Refusing unsafe file path")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(raw_path, flags)
+    try:
+        return _read_regular_fd(fd, max_bytes)
+    finally:
+        _safe_close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("Short write while writing file")
+        written += n
+
+
+def _write_file_exclusive_dir_fd(dir_fd: int, name: str, data: bytes) -> None:
+    if not name or name in (".", "..") or "/" in name or _has_unsafe_chars(name):
+        raise OSError(f"Refusing unsafe filename: {name!r}")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW | _O_CLOEXEC
+    fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600)
+        _write_all(fd, data)
+    except BaseException:
+        _safe_close(fd)
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+
+
+def _create_unique_temp_file(dir_fd: int, prefix: str) -> tuple[int, str]:
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW | _O_CLOEXEC
+    pid = os.getpid()
+    for _ in range(_TEMP_CREATE_ATTEMPTS):
+        candidate = f"{prefix}.{pid}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate, flags, 0o600, dir_fd=dir_fd)
+            return fd, candidate
+        except FileExistsError:
+            continue
+    raise OSError("Could not create unique temporary cache file")
+
+
+def _check_json_depth(raw: str, max_depth: int = _MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in raw:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum of {max_depth}")
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unbalanced JSON closing delimiter")
+
+
+def _no_dup_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON object key rejected: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"Non-standard JSON constant rejected: {token}")
+
+
+def _parse_strict_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number rejected: {token}")
+    return value
+
+
+def _reject_lone_surrogates(value: object) -> None:
+    stack: list[object] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in item):
+                raise ValueError("Lone surrogate in JSON string rejected")
+        elif isinstance(item, dict):
+            for key, val in item.items():
+                stack.append(key)
+                stack.append(val)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _loads_strict_json(raw: str, *, max_bytes: int) -> object:
+    """Parse JSON strictly with byte/depth caps and no non-finite/dup/surrogate values."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    if not isinstance(raw, str):
+        raise ValueError("JSON input must be a string")
+    if len(raw) > max_bytes:
+        raise ValueError(f"JSON input exceeds maximum allowed size of {max_bytes} bytes")
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Lone surrogate in JSON input rejected") from exc
+    if len(encoded) > max_bytes:
+        raise ValueError(f"JSON input exceeds maximum allowed size of {max_bytes} bytes")
+    _check_json_depth(raw, _MAX_JSON_DEPTH)
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=_no_dup_object_pairs,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_strict_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded recursion limit") from exc
+    _reject_lone_surrogates(parsed)
+    return parsed
+
+
+# ---------------------------------------------------------------------------
 # Cache location
 # ---------------------------------------------------------------------------
 
-_CACHE_DIR = Path.home() / ".config" / "stayturgid"
-_CACHE_FILE = _CACHE_DIR / ".identity_cache.json"
+_HOME = _safe_home()
+_CACHE_DIR: Path | None = (_HOME / ".config" / "stayturgid") if _HOME is not None else None
+_CACHE_FILE: Path | None = (_CACHE_DIR / ".identity_cache.json") if _CACHE_DIR is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +477,8 @@ def _find_repo_root() -> Path:
 
 
 def _valid_ip(address: str) -> bool:
+    if not isinstance(address, str) or not address or address != address.strip() or _has_unsafe_chars(address):
+        return False
     try:
         ipaddress.ip_address(address)
         return True
@@ -119,11 +488,54 @@ def _valid_ip(address: str) -> bool:
 
 def _valid_hostname(name: str) -> bool:
     """Accept DNS labels and MagicDNS names (non-IP ansible_host values)."""
-    if not name or len(name) > 255:
+    if not isinstance(name, str) or not name or name != name.strip() or _has_unsafe_chars(name):
         return False
-    name = name.rstrip(".")
-    label = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
-    return all(label.match(part) for part in name.split("."))
+    if len(name) > 255:
+        return False
+    if name.endswith("."):
+        name = name[:-1]
+    if not name:
+        return False
+    return all(_HOSTNAME_LABEL_RE.fullmatch(part) for part in name.split("."))
+
+
+def _require_safe_str(value: object, label: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Expected string for '{label}', got {type(value).__name__}")
+    if _has_unsafe_chars(value):
+        raise ValueError(f"Unsafe control or format characters in '{label}'")
+    if not allow_empty and not value.strip():
+        raise ValueError(f"Empty value for '{label}'")
+    return value
+
+
+def _validate_port(raw_port: object, host: str, *, strict_int: bool) -> int:
+    if isinstance(raw_port, bool):
+        raise ValueError(f"Host '{host}' has non-integer 'ansible_port': '{raw_port}'")
+    if type(raw_port) is int:
+        port = raw_port
+    elif not strict_int and isinstance(raw_port, str):
+        if _has_unsafe_chars(raw_port):
+            raise ValueError(f"Host '{host}' has invalid 'ansible_port': '{raw_port}'")
+        stripped = raw_port.strip()
+        if not _ASCII_DIGITS_RE.fullmatch(stripped):
+            raise ValueError(f"Host '{host}' has non-integer 'ansible_port': '{raw_port}'")
+        port = int(stripped)
+    else:
+        raise ValueError(f"Host '{host}' has non-integer 'ansible_port': '{raw_port}'")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Host '{host}' has out-of-range 'ansible_port': '{port}'")
+    return port
+
+
+def _coerce_optional_text(value: object, label: str) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        raise ValueError(f"Expected string or integer for '{label}', got bool")
+    if isinstance(value, int):
+        return str(value)
+    return _require_safe_str(value, label, allow_empty=True)
 
 
 def _require(host: str, key: str, hostvars: dict) -> object:
@@ -140,12 +552,22 @@ def _require(host: str, key: str, hostvars: dict) -> object:
 
 def _parse_inventory(data: dict) -> Site:
     """Parse and validate ``ansible-inventory --list`` JSON into a ``Site``."""
+    if not isinstance(data, dict):
+        raise ValueError("Inventory payload must be a JSON object")
+
     stayturgid_group = data.get("stayturgid", {})
-    host_list: list[str] = stayturgid_group.get("hosts", [])
-    if not host_list:
+    if not isinstance(stayturgid_group, dict):
+        raise ValueError("Inventory 'stayturgid' group must be an object")
+    host_list = stayturgid_group.get("hosts", [])
+    if not isinstance(host_list, list) or not host_list:
         raise ValueError("Inventory is missing a 'stayturgid' group or it has no hosts")
 
-    hostvars: dict[str, dict] = data.get("_meta", {}).get("hostvars", {})
+    meta = data.get("_meta", {})
+    if not isinstance(meta, dict):
+        raise ValueError("Inventory '_meta' section must be an object")
+    hostvars = meta.get("hostvars", {})
+    if not isinstance(hostvars, dict):
+        raise ValueError("Inventory '_meta.hostvars' section must be an object")
 
     devices: dict[str, Device] = {}
     serials_seen: set[str] = set()
@@ -153,19 +575,23 @@ def _parse_inventory(data: dict) -> Site:
     lan_ips_seen: set[str] = set()
 
     for host in host_list:
+        if not isinstance(host, str) or _has_unsafe_chars(host):
+            raise ValueError(f"Invalid host alias entry in 'stayturgid' group: {host!r}")
         if host not in hostvars:
             raise ValueError(f"Host '{host}' is in 'stayturgid' group but missing from _meta.hostvars")
         hvars = hostvars[host]
+        if not isinstance(hvars, dict):
+            raise ValueError(f"Host '{host}' hostvars entry must be an object")
 
         # Alias format
-        if not re.fullmatch(r"[a-z][a-z0-9_-]*", host):
+        if not _ALIAS_RE.fullmatch(host):
             raise ValueError(
                 f"Host alias '{host}' must start with a lowercase letter and contain "
                 "only lowercase letters, digits, hyphens, or underscores"
             )
 
         # ansible_host — IP or DNS name
-        ansible_host = str(_require(host, "ansible_host", hvars))
+        ansible_host = _require_safe_str(_require(host, "ansible_host", hvars), f"{host}.ansible_host")
         if not (_valid_ip(ansible_host) or _valid_hostname(ansible_host)):
             raise ValueError(f"Host '{host}' has invalid 'ansible_host' value: '{ansible_host}'")
         if _valid_ip(ansible_host):
@@ -174,14 +600,22 @@ def _parse_inventory(data: dict) -> Site:
             mgmt_ips_seen.add(ansible_host)
 
         # device_usb_serial (optional — '-' means no USB route)
-        usb_serial: str = hvars.get("device_usb_serial", "-") or "-"
+        raw_serial = hvars.get("device_usb_serial", "-")
+        if raw_serial is None or raw_serial == "":
+            usb_serial = "-"
+        else:
+            usb_serial = _require_safe_str(raw_serial, f"{host}.device_usb_serial")
         if usb_serial != "-":
             if usb_serial in serials_seen:
                 raise ValueError(f"Duplicate device_usb_serial '{usb_serial}' on host '{host}'")
             serials_seen.add(usb_serial)
 
         # device_lan_ip (optional — '-' means unknown)
-        lan_ip: str = hvars.get("device_lan_ip", "-") or "-"
+        raw_lan = hvars.get("device_lan_ip", "-")
+        if raw_lan is None or raw_lan == "":
+            lan_ip = "-"
+        else:
+            lan_ip = _require_safe_str(raw_lan, f"{host}.device_lan_ip")
         if lan_ip != "-":
             if not _valid_ip(lan_ip):
                 raise ValueError(f"Host '{host}' has invalid 'device_lan_ip' value: '{lan_ip}'")
@@ -193,21 +627,23 @@ def _parse_inventory(data: dict) -> Site:
         raw_phone = hvars.get("device_phone_number", "-")
         if not isinstance(raw_phone, str):
             raise ValueError(f"Host '{host}' has non-string 'device_phone_number' value: '{raw_phone}'")
+        if _has_unsafe_chars(raw_phone):
+            raise ValueError(f"Host '{host}' has unsafe characters in 'device_phone_number'")
         phone_number: str = raw_phone or "-"
-        if phone_number != "-" and not re.fullmatch(r"\+[1-9]\d{1,14}", phone_number):
+        if phone_number != "-" and not _PHONE_RE.fullmatch(phone_number):
             raise ValueError(
                 f"Host '{host}' has invalid 'device_phone_number' value: '{phone_number}' (must be E.164 format)"
             )
 
-        device_label = str(_require(host, "device_label", hvars))
+        device_label = _require_safe_str(_require(host, "device_label", hvars), f"{host}.device_label")
+        port = _validate_port(hvars.get("ansible_port", 8022), host, strict_int=False)
+        ansible_user = _require_safe_str(_require(host, "ansible_user", hvars), f"{host}.ansible_user")
 
-        try:
-            port = int(hvars.get("ansible_port", 8022))
-        except (TypeError, ValueError):
-            raise ValueError(f"Host '{host}' has non-integer 'ansible_port': '{hvars.get('ansible_port')}'")
-
-        ansible_user = str(_require(host, "ansible_user", hvars))
-        auto_mode: str = hvars.get("stayturgid_automation_mode", "none") or "none"
+        raw_auto = hvars.get("stayturgid_automation_mode", "none")
+        if raw_auto is None or raw_auto == "":
+            auto_mode = "none"
+        else:
+            auto_mode = _require_safe_str(raw_auto, f"{host}.stayturgid_automation_mode")
 
         devices[host] = Device(
             alias=host,
@@ -223,17 +659,23 @@ def _parse_inventory(data: dict) -> Site:
 
     # Control node — derived from first host's stayturgid_mac_peer / stayturgid_control_*
     first_hvars = hostvars[host_list[0]]
-    mac_peer: dict = first_hvars.get("stayturgid_mac_peer") or {}
+    raw_mac_peer = first_hvars.get("stayturgid_mac_peer")
+    if raw_mac_peer is None:
+        mac_peer: dict = {}
+    elif isinstance(raw_mac_peer, dict):
+        mac_peer = raw_mac_peer
+    else:
+        raise ValueError("Control node 'stayturgid_mac_peer' must be an object")
 
-    ssh_user: str = first_hvars.get("stayturgid_control_ssh_user") or mac_peer.get("user", "")
-    lan_ip_ctrl: str = mac_peer.get("lan", "")
-    tailscale_ip_ctrl: str = mac_peer.get("tailscale", "")
+    raw_ssh_user = first_hvars.get("stayturgid_control_ssh_user") or mac_peer.get("user", "")
+    raw_lan_ctrl = mac_peer.get("lan", "")
+    raw_ts_ctrl = mac_peer.get("tailscale", "")
 
     # Resolve Jinja2 template references at runtime (ansible-inventory expands them)
     for key, value in [
-        ("ssh_user", ssh_user),
-        ("lan_ip", lan_ip_ctrl),
-        ("tailscale_ip", tailscale_ip_ctrl),
+        ("ssh_user", raw_ssh_user),
+        ("lan_ip", raw_lan_ctrl),
+        ("tailscale_ip", raw_ts_ctrl),
     ]:
         if not value:
             raise ValueError(
@@ -242,16 +684,22 @@ def _parse_inventory(data: dict) -> Site:
             )
 
     control_node = ControlNode(
-        ssh_user=ssh_user,
-        lan_ip=lan_ip_ctrl,
-        tailscale_ip=tailscale_ip_ctrl,
+        ssh_user=_require_safe_str(raw_ssh_user, "control_node.ssh_user"),
+        lan_ip=_require_safe_str(raw_lan_ctrl, "control_node.lan_ip"),
+        tailscale_ip=_require_safe_str(raw_ts_ctrl, "control_node.tailscale_ip"),
     )
 
     # Site-level variables (telegram, etc.)
     first_vars = hostvars[host_list[0]]
-    raw_users = str(first_vars.get("stayturgid_hermes_telegram_allowed_users", ""))
+    raw_users = _coerce_optional_text(
+        first_vars.get("stayturgid_hermes_telegram_allowed_users", ""),
+        "stayturgid_hermes_telegram_allowed_users",
+    )
     allowed_users = tuple(u.strip() for u in raw_users.split(",") if u.strip())
-    home_channel = str(first_vars.get("stayturgid_hermes_telegram_home_channel", ""))
+    home_channel = _coerce_optional_text(
+        first_vars.get("stayturgid_hermes_telegram_home_channel", ""),
+        "stayturgid_hermes_telegram_home_channel",
+    )
 
     return Site(
         telegram_allowed_users=allowed_users,
@@ -261,15 +709,161 @@ def _parse_inventory(data: dict) -> Site:
     )
 
 
+def _validate_cached_site(payload: object, expected_inventories: tuple[Path, ...]) -> Site | None:
+    if not isinstance(payload, dict):
+        return None
+    keys = set(payload.keys())
+    if not _REQUIRED_CACHE_KEYS.issubset(keys) or not keys.issubset(_ALLOWED_CACHE_KEYS):
+        return None
+
+    expected = [str(p.resolve()) for p in expected_inventories]
+    if not expected:
+        return None
+
+    if "inventory_paths" in payload and payload["inventory_paths"] is not None:
+        cached_paths = payload["inventory_paths"]
+        if not isinstance(cached_paths, list) or not cached_paths:
+            return None
+        normalized_cached: list[str] = []
+        for item in cached_paths:
+            if not isinstance(item, str) or not item or _has_unsafe_chars(item):
+                return None
+            normalized_cached.append(str(Path(item).resolve()))
+        if normalized_cached != expected:
+            return None
+        if "inventory_path" in payload and payload["inventory_path"] is not None:
+            cached_path = payload["inventory_path"]
+            if (
+                not isinstance(cached_path, str)
+                or not cached_path
+                or _has_unsafe_chars(cached_path)
+                or str(Path(cached_path).resolve()) != expected[-1]
+            ):
+                return None
+    else:
+        cached_path = payload.get("inventory_path")
+        if (
+            not isinstance(cached_path, str)
+            or not cached_path
+            or _has_unsafe_chars(cached_path)
+            or len(expected) != 1
+            or str(Path(cached_path).resolve()) != expected[0]
+        ):
+            return None
+
+    raw_users = payload["telegram_allowed_users"]
+    if not isinstance(raw_users, list):
+        return None
+    allowed_users = tuple(_require_safe_str(u, "telegram_allowed_users[]") for u in raw_users)
+    home_channel = _require_safe_str(payload["telegram_home_channel"], "telegram_home_channel", allow_empty=True)
+
+    raw_devices = payload["devices"]
+    if not isinstance(raw_devices, dict) or not raw_devices:
+        return None
+
+    devices: dict[str, Device] = {}
+    serials_seen: set[str] = set()
+    mgmt_ips_seen: set[str] = set()
+    lan_ips_seen: set[str] = set()
+
+    for alias_key, raw_dev in raw_devices.items():
+        if not isinstance(alias_key, str) or _has_unsafe_chars(alias_key) or not _ALIAS_RE.fullmatch(alias_key):
+            return None
+        if not isinstance(raw_dev, dict) or set(raw_dev.keys()) != _DEVICE_KEYS:
+            return None
+
+        alias = _require_safe_str(raw_dev["alias"], f"{alias_key}.alias")
+        if alias != alias_key:
+            return None
+
+        ansible_host = _require_safe_str(raw_dev["ansible_host"], f"{alias_key}.ansible_host")
+        if not (_valid_ip(ansible_host) or _valid_hostname(ansible_host)):
+            return None
+        if _valid_ip(ansible_host):
+            if ansible_host in mgmt_ips_seen:
+                return None
+            mgmt_ips_seen.add(ansible_host)
+
+        usb_serial = _require_safe_str(raw_dev["device_usb_serial"], f"{alias_key}.device_usb_serial")
+        if usb_serial != "-":
+            if usb_serial in serials_seen:
+                return None
+            serials_seen.add(usb_serial)
+
+        lan_ip = _require_safe_str(raw_dev["device_lan_ip"], f"{alias_key}.device_lan_ip")
+        if lan_ip != "-":
+            if not _valid_ip(lan_ip) or lan_ip in lan_ips_seen:
+                return None
+            lan_ips_seen.add(lan_ip)
+
+        phone_number = _require_safe_str(raw_dev["device_phone_number"], f"{alias_key}.device_phone_number")
+        if phone_number != "-" and not _PHONE_RE.fullmatch(phone_number):
+            return None
+
+        device_label = _require_safe_str(raw_dev["device_label"], f"{alias_key}.device_label")
+        port = _validate_port(raw_dev["ansible_port"], alias_key, strict_int=True)
+        ansible_user = _require_safe_str(raw_dev["ansible_user"], f"{alias_key}.ansible_user")
+        auto_mode = _require_safe_str(
+            raw_dev["stayturgid_automation_mode"],
+            f"{alias_key}.stayturgid_automation_mode",
+        )
+
+        devices[alias_key] = Device(
+            alias=alias,
+            ansible_host=ansible_host,
+            device_usb_serial=usb_serial,
+            device_lan_ip=lan_ip,
+            device_phone_number=phone_number,
+            device_label=device_label,
+            ansible_port=port,
+            ansible_user=ansible_user,
+            stayturgid_automation_mode=auto_mode,
+        )
+
+    raw_cn = payload["control_node"]
+    if not isinstance(raw_cn, dict) or set(raw_cn.keys()) != _CONTROL_NODE_KEYS:
+        return None
+    ssh_user = _require_safe_str(raw_cn["ssh_user"], "control_node.ssh_user")
+    lan_ip_ctrl = _require_safe_str(raw_cn["lan_ip"], "control_node.lan_ip")
+    tailscale_ip_ctrl = _require_safe_str(raw_cn["tailscale_ip"], "control_node.tailscale_ip")
+    if not _valid_ip(lan_ip_ctrl) or not _valid_ip(tailscale_ip_ctrl):
+        return None
+
+    return Site(
+        telegram_allowed_users=allowed_users,
+        telegram_home_channel=home_channel,
+        devices=devices,
+        control_node=ControlNode(
+            ssh_user=ssh_user,
+            lan_ip=lan_ip_ctrl,
+            tailscale_ip=tailscale_ip_ctrl,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Cache helpers
 # ---------------------------------------------------------------------------
 
 
 def _write_cache(site: Site, inventory_paths: tuple[Path, ...]) -> None:
+    cache_dir = _CACHE_DIR
+    cache_file = _CACHE_FILE
+    if cache_dir is None or cache_file is None:
+        return
+    if cache_file.parent != cache_dir or cache_file.name in ("", ".", ".."):
+        return
+    if _has_unsafe_chars(str(cache_dir)) or _has_unsafe_chars(str(cache_file)):
+        return
+
+    dir_fd: int | None = None
+    fd: int | None = None
+    tmp_name: str | None = None
+    replaced = False
     try:
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
         resolved = [str(p.resolve()) for p in inventory_paths]
+        if not resolved or any(_has_unsafe_chars(r) for r in resolved):
+            return
         payload = {
             "inventory_path": resolved[-1],
             "inventory_paths": resolved,
@@ -278,54 +872,93 @@ def _write_cache(site: Site, inventory_paths: tuple[Path, ...]) -> None:
             "devices": {alias: asdict(dev) for alias, dev in site.devices.items()},
             "control_node": asdict(site.control_node),
         }
-        _CACHE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        encoded = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
+        if len(encoded) > _MAX_CACHE_BYTES:
+            return
+
+        dir_fd = _open_dir_secure(cache_dir, create=True)
+        fd, tmp_name = _create_unique_temp_file(dir_fd, f".{cache_file.name}")
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all(fd, encoded)
+            os.fsync(fd)
+            close_fd = fd
+            fd = None
+            os.close(close_fd)
+            os.replace(tmp_name, cache_file.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
+            os.fsync(dir_fd)
+        except BaseException:
+            if fd is not None:
+                _safe_close(fd)
+                fd = None
+            if tmp_name is not None and not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            raise
     except Exception:
         # Cache write failures must never abort the caller.
         pass
+    finally:
+        _safe_close(dir_fd)
 
 
 def _read_cache(expected_inventories: tuple[Path, ...]) -> Site | None:
+    cache_file = _CACHE_FILE
+    if cache_file is None or cache_file.name in ("", ".", ".."):
+        return None
+    if _has_unsafe_chars(str(cache_file)):
+        return None
+
+    dir_fd: int | None = None
     try:
-        payload = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
-        expected = [str(p.resolve()) for p in expected_inventories]
-        cached_paths = payload.get("inventory_paths")
-        if cached_paths is not None:
-            if [str(Path(p).resolve()) for p in cached_paths] != expected:
-                return None
-        else:
-            cached_path = payload.get("inventory_path")
-            if cached_path is None or len(expected) != 1 or str(Path(cached_path).resolve()) != expected[0]:
-                return None
-        devices = {alias: Device(**dev) for alias, dev in payload["devices"].items()}
-        control_node = ControlNode(**payload["control_node"])
-        return Site(
-            telegram_allowed_users=tuple(payload["telegram_allowed_users"]),
-            telegram_home_channel=payload["telegram_home_channel"],
-            devices=devices,
-            control_node=control_node,
-        )
+        dir_fd = _open_dir_secure(cache_file.parent, create=False)
+        raw_bytes = _read_regular_file_from_dir_fd(dir_fd, cache_file.name, _MAX_CACHE_BYTES)
+        raw_text = raw_bytes.decode("utf-8")
+        payload = _loads_strict_json(raw_text, max_bytes=_MAX_CACHE_BYTES)
+        return _validate_cached_site(payload, expected_inventories)
     except Exception:
         return None
+    finally:
+        _safe_close(dir_fd)
 
 
 def _newest_mtime(paths: tuple[Path, ...]) -> float:
     newest = 0.0
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise exc
+
     for path in paths:
-        newest = max(newest, path.stat().st_mtime)
-        if path.is_dir():
-            for child in path.rglob("*"):
-                if child.is_file() or child.is_dir():
-                    newest = max(newest, child.stat().st_mtime)
+        st = os.lstat(path)
+        newest = max(newest, st.st_mtime)
+        if stat.S_ISDIR(st.st_mode):
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=False, onerror=_on_walk_error):
+                for name in dirnames:
+                    child_st = os.lstat(os.path.join(dirpath, name))
+                    newest = max(newest, child_st.st_mtime)
+                for name in filenames:
+                    child_st = os.lstat(os.path.join(dirpath, name))
+                    newest = max(newest, child_st.st_mtime)
     return newest
 
 
 def _cache_fresh(inventory_paths: Path | tuple[Path, ...]) -> bool:
     """Return True if the cache is newer than every inventory source file/dir."""
-    if not _CACHE_FILE.is_file():
+    cache_file = _CACHE_FILE
+    if cache_file is None:
+        return False
+    try:
+        cache_st = os.lstat(cache_file)
+    except OSError:
+        return False
+    if not stat.S_ISREG(cache_st.st_mode):
         return False
     paths = (inventory_paths,) if isinstance(inventory_paths, Path) else inventory_paths
     try:
-        return _CACHE_FILE.stat().st_mtime > _newest_mtime(paths)
+        return cache_st.st_mtime > _newest_mtime(paths)
     except OSError:
         return False
 
@@ -385,32 +1018,129 @@ def resolve_inventory_path(
     )[-1]
 
 
+def _open_or_create_subdir_secure(parent_fd: int, rel_parts: tuple[str, ...]) -> int:
+    cur_fd = os.dup(parent_fd)
+    try:
+        for part in rel_parts:
+            if part in ("", ".", "..") or "/" in part or _has_unsafe_chars(part):
+                raise OSError(f"Refusing unsafe path segment in group_vars: {part!r}")
+            try:
+                next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, mode=0o700, dir_fd=cur_fd)
+                next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+            old_fd = cur_fd
+            cur_fd = next_fd
+            _safe_close(old_fd)
+        return cur_fd
+    except BaseException:
+        _safe_close(cur_fd)
+        raise
+
+
+def _copy_group_vars_secure(src_gv: Path, target_dir: Path, target_dir_fd: int) -> None:
+    try:
+        gv_st = os.lstat(src_gv)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(gv_st.st_mode):
+        return
+
+    try:
+        dest_gv_st = os.lstat("group_vars", dir_fd=target_dir_fd)
+    except FileNotFoundError:
+        dest_gv_st = None
+    if dest_gv_st is not None:
+        if not stat.S_ISDIR(dest_gv_st.st_mode):
+            raise OSError(f"Refusing non-directory destination group_vars in {target_dir}")
+        shutil.rmtree(target_dir / "group_vars")
+
+    os.mkdir("group_vars", mode=0o700, dir_fd=target_dir_fd)
+    dest_gv_fd = os.open("group_vars", os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=target_dir_fd)
+    try:
+        for dirpath, dirnames, filenames in os.walk(src_gv, followlinks=False):
+            rel = Path(dirpath).relative_to(src_gv)
+            rel_parts = rel.parts if rel != Path(".") else ()
+            if any(part in ("", ".", "..") for part in rel_parts):
+                continue
+
+            safe_dirs: list[str] = []
+            for dname in dirnames:
+                sub_src = Path(dirpath) / dname
+                try:
+                    d_st = os.lstat(sub_src)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(d_st.st_mode):
+                    safe_dirs.append(dname)
+            dirnames[:] = safe_dirs
+
+            dest_sub_fd = _open_or_create_subdir_secure(dest_gv_fd, rel_parts)
+            try:
+                for fname in filenames:
+                    file_src = Path(dirpath) / fname
+                    try:
+                        f_st = os.lstat(file_src)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(f_st.st_mode):
+                        continue
+                    try:
+                        data = _read_regular_file_bounded(file_src, _MAX_INVENTORY_FILE_BYTES)
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            continue
+                        raise
+                    _write_file_exclusive_dir_fd(dest_sub_fd, fname, data)
+            finally:
+                _safe_close(dest_sub_fd)
+    finally:
+        _safe_close(dest_gv_fd)
+
+
+def _materialize_ansible_listable_path(inventory_path: Path, tmp_dir: Path | None = None) -> tuple[Path, Path | None]:
+    """Return ``(listable_path, created_tmp_dir)`` for ``ansible-inventory``."""
+    if inventory_path.suffix in {".yml", ".yaml"} and inventory_path.name != "hosts.yml.example":
+        return inventory_path, None
+    if inventory_path.name.endswith(".yml.example") or inventory_path.suffix == ".example":
+        raw_bytes = _read_regular_file_bounded(inventory_path, _MAX_INVENTORY_FILE_BYTES)
+        raw_bytes.decode("utf-8")
+
+        created_dir: Path | None = None
+        if tmp_dir is not None:
+            target_dir = tmp_dir
+            target_dir_fd = _open_dir_secure(target_dir, create=True)
+        else:
+            target_dir = Path(tempfile.mkdtemp(prefix="stayturgid-inv-"))
+            created_dir = target_dir
+            try:
+                target_dir_fd = _open_dir_secure(target_dir, create=False)
+            except BaseException:
+                shutil.rmtree(created_dir, ignore_errors=True)
+                raise
+
+        try:
+            _write_file_exclusive_dir_fd(target_dir_fd, "hosts.yml", raw_bytes)
+            # Copy sibling group_vars when present so ansible-inventory expands them.
+            _copy_group_vars_secure(inventory_path.parent / "group_vars", target_dir, target_dir_fd)
+            return target_dir / "hosts.yml", created_dir
+        except BaseException:
+            if created_dir is not None:
+                shutil.rmtree(created_dir, ignore_errors=True)
+            raise
+        finally:
+            _safe_close(target_dir_fd)
+    return inventory_path, None
+
+
 def _ansible_listable_path(inventory_path: Path, tmp_dir: Path | None = None) -> Path:
     """Return a path ansible-inventory will accept as YAML inventory.
 
     Ansible's yaml inventory plugin declines non-``.yml``/``.yaml`` suffixes, so
     ``hosts.yml.example`` must be materialised to a ``.yml`` path first.
     """
-    if inventory_path.suffix in {".yml", ".yaml"} and inventory_path.name != "hosts.yml.example":
-        return inventory_path
-    if inventory_path.name.endswith(".yml.example") or inventory_path.suffix == ".example":
-        import tempfile
-
-        target_dir = tmp_dir if tmp_dir is not None else Path(tempfile.mkdtemp(prefix="stayturgid-inv-"))
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / "hosts.yml"
-        target.write_text(inventory_path.read_text(encoding="utf-8"), encoding="utf-8")
-        # Copy sibling group_vars when present so ansible-inventory expands them.
-        src_gv = inventory_path.parent / "group_vars"
-        if src_gv.is_dir():
-            import shutil
-
-            dest_gv = target_dir / "group_vars"
-            if dest_gv.exists():
-                shutil.rmtree(dest_gv)
-            shutil.copytree(src_gv, dest_gv)
-        return target
-    return inventory_path
+    listable, _created = _materialize_ansible_listable_path(inventory_path, tmp_dir=tmp_dir)
+    return listable
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +1178,8 @@ def load_site_identity(
     )
 
     for p in inventory_paths:
+        if "\x00" in str(p):
+            raise RuntimeError("Invalid NUL byte in ansible-inventory invocation")
         if not p.exists():
             raise FileNotFoundError(f"Authoritative inventory not found at: {p}")
 
@@ -457,28 +1189,67 @@ def load_site_identity(
         if cached is not None:
             return cached
 
-    listables = tuple(_ansible_listable_path(p) for p in inventory_paths)
-    inv_args = [arg for p in listables for arg in ("-i", str(p))]
-    work_dir = listables[-1] if listables[-1].is_dir() else listables[-1].parent
-
-    # Export inventory to JSON via ansible-inventory
-    result = subprocess.run(
-        ["ansible-inventory", *inv_args, "--list"],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=str(work_dir),
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"ansible-inventory failed:\nstdout: {result.stdout}\nstderr: {result.stderr}")
-
+    created_dirs: list[Path] = []
     try:
-        inventory_data = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"Could not parse ansible-inventory JSON output: {exc}\nRaw output: {result.stdout[:500]}"
-        ) from exc
+        listables_list: list[Path] = []
+        for p in inventory_paths:
+            listable, created = _materialize_ansible_listable_path(p)
+            if created is not None:
+                created_dirs.append(created)
+            listables_list.append(listable)
+        listables = tuple(listables_list)
+        inv_args = [arg for p in listables for arg in ("-i", str(p))]
+        work_dir = listables[-1] if listables[-1].is_dir() else listables[-1].parent
+        cmd = ["ansible-inventory", *inv_args, "--list"]
+        work_dir_str = str(work_dir)
+        if any("\x00" in arg for arg in cmd) or "\x00" in work_dir_str:
+            raise RuntimeError("Invalid NUL byte in ansible-inventory invocation")
 
-    site = _parse_inventory(inventory_data)
-    _write_cache(site, inventory_paths)
-    return site
+        # Export inventory to JSON via ansible-inventory
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+                check=False,
+                cwd=work_dir_str,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"ansible-inventory timed out after {_SUBPROCESS_TIMEOUT_SECONDS}s\n"
+                f"stdout: {_sanitize_output(exc.stdout)}\n"
+                f"stderr: {_sanitize_output(exc.stderr)}"
+            ) from exc
+        except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"ansible-inventory failed to execute: {_sanitize_output(exc)}") from exc
+
+        if type(result.returncode) is not int or result.returncode != 0:
+            raise RuntimeError(
+                f"ansible-inventory failed:\n"
+                f"stdout: {_sanitize_output(result.stdout)}\n"
+                f"stderr: {_sanitize_output(result.stderr)}"
+            )
+
+        if not isinstance(result.stdout, str):
+            raise RuntimeError("ansible-inventory returned non-text stdout")
+
+        try:
+            inventory_data = _loads_strict_json(result.stdout, max_bytes=_MAX_SUBPROCESS_JSON_BYTES)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise RuntimeError(
+                f"Could not parse ansible-inventory JSON output: {_sanitize_output(exc)}\n"
+                f"Raw output: {_sanitize_output(result.stdout[:4096], max_len=500)}"
+            ) from exc
+
+        if not isinstance(inventory_data, dict):
+            raise RuntimeError("Could not parse ansible-inventory JSON output: top-level value must be an object")
+
+        site = _parse_inventory(inventory_data)
+        _write_cache(site, inventory_paths)
+        return site
+    finally:
+        for created in created_dirs:
+            shutil.rmtree(created, ignore_errors=True)
