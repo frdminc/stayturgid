@@ -22,7 +22,7 @@ import math
 import os
 import subprocess
 import time
-from typing import Sequence
+from collections.abc import Mapping, Sequence
 
 _FIRE_AND_FORGET = frozenset(
     {
@@ -40,6 +40,7 @@ _FIRE_AND_FORGET = frozenset(
 
 _LAST_CALL_MONO = 0.0
 _MIN_GAP_SEC = 0.08
+_MAX_SLEEP_SECONDS = 86_400.0
 
 
 def _is_finite_number(value: object) -> bool:
@@ -68,19 +69,23 @@ def _safe_positive_timeout(timeout: float, default: float) -> float:
 
 
 def _validate_nonneg_seconds(seconds: float, name: str) -> float:
-    if not _is_finite_number(seconds) or seconds < 0:
-        raise ValueError(f"{name} must be a finite non-negative number")
+    if not _is_finite_number(seconds) or seconds < 0 or seconds > _MAX_SLEEP_SECONDS:
+        raise ValueError(f"{name} must be a finite non-negative number <= {_MAX_SLEEP_SECONDS:g}")
     return float(seconds)
 
 
 def _safe_nonneg_seconds(seconds: float, default: float) -> float:
-    if not _is_finite_number(seconds) or seconds < 0:
+    if not _is_finite_number(seconds) or seconds < 0 or seconds > _MAX_SLEEP_SECONDS:
         return default
     return float(seconds)
 
 
+def _is_arg_sequence(args: object) -> bool:
+    return isinstance(args, Sequence) and not isinstance(args, (str, bytes, bytearray, memoryview, Mapping))
+
+
 def _normalize_args(args: Sequence[str]) -> list[str] | None:
-    if isinstance(args, (str, bytes)):
+    if not _is_arg_sequence(args):
         return None
     cmd = list(args)
     if not cmd:
@@ -94,7 +99,7 @@ def _normalize_args(args: Sequence[str]) -> list[str] | None:
 
 
 def _basename(args: Sequence[str]) -> str:
-    if isinstance(args, (str, bytes)) or not args or not isinstance(args[0], str) or not args[0] or "\x00" in args[0]:
+    if not _is_arg_sequence(args) or not args or not isinstance(args[0], str) or not args[0] or "\x00" in args[0]:
         return ""
     return os.path.basename(args[0])
 
@@ -192,7 +197,7 @@ def run_ff(
 
 
 def notify(args: Sequence[str], *, timeout: float = 4.0) -> subprocess.CompletedProcess[str] | None:
-    return run_ff(list(args), timeout=timeout)
+    return run_ff(args, timeout=timeout)
 
 
 def toast(message: str, *, timeout: float = 2.0) -> subprocess.CompletedProcess[str] | None:

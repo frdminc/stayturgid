@@ -71,6 +71,12 @@ _BAD_ARGS: list[Any] = [
     [],
     "termux-toast",
     b"termux-toast",
+    bytearray(b"x"),
+    memoryview(b"x"),
+    {"termux-toast": 1},
+    {0: "termux-toast"},
+    123,
+    None,
     [""],
     ["", "hi"],
     [123],
@@ -94,10 +100,27 @@ def test_invalid_args_rejected_across_helpers(monkeypatch, bad_args: Any):
     assert not tapi.is_termux_api(bad_args)
     assert tapi.run(bad_args) is None
     assert tapi.run_ff(bad_args) is None
+    assert tapi.notify(bad_args) is None
     assert not called
 
 
-@pytest.mark.parametrize("bad_args", [[], "termux-toast", b"termux-toast", [""], [123], ["termux-toast\x00"]])
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        [],
+        "termux-toast",
+        b"termux-toast",
+        bytearray(b"x"),
+        memoryview(b"x"),
+        {"termux-toast": 1},
+        {0: "termux-toast"},
+        123,
+        None,
+        [""],
+        [123],
+        ["termux-toast\x00"],
+    ],
+)
 def test_basename_and_fire_and_forget_reject_bad_argv0(bad_args: Any):
     assert tapi._basename(bad_args) == ""
     assert not tapi.is_fire_and_forget(bad_args)
@@ -282,6 +305,19 @@ def test_ensure_torch_off_falls_back_safely_and_swallows_broadcast_errors(monkey
         assert kwargs["timeout"] == 6.0
 
 
+def test_ensure_torch_off_caps_overflowing_settle_s(monkeypatch):
+    torch_calls: list[tuple[str, float]] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(tapi, "torch", lambda state, *, timeout=2.0: torch_calls.append((state, timeout)))
+    monkeypatch.setattr(tapi.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(tapi.subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""))
+
+    tapi.ensure_torch_off(settle_s=1e308)
+
+    assert torch_calls == [("off", 2.0), ("off", 2.0)]
+    assert sleeps == [0.5]
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -289,9 +325,11 @@ def test_ensure_torch_off_falls_back_safely_and_swallows_broadcast_errors(monkey
         {"n": False},
         {"n": 1.5},
         {"on_s": -0.1},
+        {"on_s": 1e308},
         {"on_s": float("nan")},
         {"on_s": True},
         {"off_s": -0.1},
+        {"off_s": 1e308},
         {"off_s": float("inf")},
         {"off_s": False},
         {"torch_timeout": 0},
