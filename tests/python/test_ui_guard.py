@@ -383,3 +383,76 @@ def test_get_state_file_and_fallback_log_when_home_fails(monkeypatch, tmp_path):
     err_log.symlink_to(target)
     ui_guard._append_error_log(err_log, "should not land\n")
     assert target.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_ui_guard_read_state_rejects_duplicate_json_keys(tmp_path):
+    dup_top = tmp_path / "dup_top.json"
+    dup_top.write_text('{"status": "pending", "status": "done"}', encoding="utf-8")
+    assert ui_guard._read_state_status(dup_top) == "pending"
+
+    dup_nested = tmp_path / "dup_nested.json"
+    dup_nested.write_text('{"status": "done", "meta": {"a": 1, "a": 2}}', encoding="utf-8")
+    assert ui_guard._read_state_status(dup_nested) == "pending"
+
+
+def test_append_error_log_refuses_fifo_without_blocking_or_writing(monkeypatch, tmp_path):
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        return
+
+    fifo = tmp_path / "errors.log"
+    os.mkfifo(fifo)
+
+    seen_flags = []
+    orig_open = os.open
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        if str(path) == str(fifo) and (flags & os.O_WRONLY):
+            seen_flags.append(flags)
+        return orig_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_open)
+
+    # No reader attached: must fail fast with ENXIO via O_NONBLOCK instead of blocking.
+    ui_guard._append_error_log(fifo, "should not block\n")
+    assert seen_flags
+    if hasattr(os, "O_NONBLOCK"):
+        assert seen_flags[-1] & os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        assert seen_flags[-1] & os.O_NOFOLLOW
+
+    # Reader attached: fstat S_ISREG check must close the fd without writing data.
+    reader_fd = orig_open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    closed_fds = []
+    orig_close = os.close
+
+    def spy_close(fd):
+        closed_fds.append(fd)
+        return orig_close(fd)
+
+    monkeypatch.setattr(os, "close", spy_close)
+    try:
+        ui_guard._append_error_log(fifo, "should not land\n")
+        assert os.read(reader_fd, 1024) == b""
+        assert closed_fds
+    finally:
+        orig_close(reader_fd)
+
+
+def test_safe_home_config_rejects_unset_empty_and_whitespace_home(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(ui_guard, "is_android", lambda: False)
+    expected = Path(".config/stayturgid/state/pending_ui.json")
+
+    monkeypatch.delenv("HOME", raising=False)
+    assert ui_guard._safe_home_config("state/pending_ui.json") == expected
+    assert ui_guard.get_state_file() == expected
+
+    for bad_home in ("", "   ", "\t\n"):
+        monkeypatch.setenv("HOME", bad_home)
+        result = ui_guard._safe_home_config("state/pending_ui.json")
+        assert result == expected
+        assert not result.is_absolute()
+        assert ui_guard.get_state_file() == expected

@@ -42,6 +42,9 @@ def _clean_text(value: object) -> str:
 
 
 def _safe_home_config(subpath: str) -> Path:
+    home_env = os.environ.get("HOME")
+    if home_env is None or not home_env.strip():
+        return Path(".config/stayturgid") / subpath
     try:
         base = Path.home() / ".config" / "stayturgid"
     except RuntimeError:
@@ -62,11 +65,13 @@ def _validate_positive_seconds(value: object, *, name: str, maximum: float) -> f
 
 
 def _append_error_log(err_log: Path, line: str) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_CLOEXEC
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     fd: int | None = None
     try:
         err_log.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(err_log, flags, 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             fd = None
             f.write(line)
@@ -116,6 +121,15 @@ def _write_state_atomic(state_file: Path, state_data: dict[str, object]) -> None
                 pass
 
 
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
 def _read_state_status(state_file: Path) -> str:
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     fd: int | None = None
@@ -135,7 +149,7 @@ def _read_state_status(state_file: Path) -> str:
         if total > _MAX_STATE_BYTES:
             return "pending"
         raw = b"".join(chunks).decode("utf-8", errors="strict")
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_unique_json_pairs)
         if isinstance(data, dict):
             status = data.get("status")
             if isinstance(status, str):
