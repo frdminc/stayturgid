@@ -262,3 +262,66 @@ def test_note_shizuku_auth_blocks_path_traversal_and_symlink_escape(monkeypatch,
     assert outside.read_text() == "ok"
     assert list(state_dir.iterdir()) == [link]
     assert logs[-1][0] == firerpa_heal.WARNING and "outside state dir" in logs[-1][1]
+
+
+def test_note_shizuku_auth_rejects_symlinked_state_dir(monkeypatch, tmp_path):
+    logs: list[tuple[int, str]] = []
+    monkeypatch.setattr(firerpa_heal, "LOG_ROOT", str(tmp_path))
+    monkeypatch.setattr(firerpa_heal, "_log", lambda level, msg: logs.append((level, msg)))
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (tmp_path / "state").mkdir()
+    state_dir = tmp_path / "state" / "firerpa-heal"
+    state_dir.symlink_to(outside_dir)
+
+    firerpa_heal.note_shizuku_auth("s24", True)
+
+    assert state_dir.is_symlink()
+    assert list(outside_dir.iterdir()) == []
+    assert len(logs) == 1
+    assert logs[0][0] == firerpa_heal.WARNING and "symlinked state dir" in logs[0][1]
+
+
+def test_note_shizuku_auth_does_not_follow_intradir_symlink_on_read(monkeypatch, tmp_path):
+    logs: list[tuple[int, str]] = []
+    monkeypatch.setattr(firerpa_heal, "LOG_ROOT", str(tmp_path))
+    monkeypatch.setattr(firerpa_heal, "_log", lambda level, msg: logs.append((level, msg)))
+
+    state_dir = tmp_path / "state" / "firerpa-heal"
+    state_dir.mkdir(parents=True)
+    target = state_dir / "b.shizuku-auth"
+    target.write_text("unanswered")
+    link = state_dir / "a.shizuku-auth"
+    link.symlink_to(target)
+
+    # Because O_NOFOLLOW prevents reading target ("unanswered"), previous defaults
+    # to "ok", triggering os.replace on link itself while leaving target untouched.
+    firerpa_heal.note_shizuku_auth("a", True)
+
+    assert not link.is_symlink()
+    assert link.read_text() == "unanswered"
+    assert target.read_text() == "unanswered"
+    assert logs == [(firerpa_heal.WARNING, "a: " + firerpa_heal.SHIZUKU_START_WITHHELD_MSG)]
+
+
+def test_note_shizuku_auth_rejects_control_chars_spaces_and_overlong_hosts(monkeypatch, tmp_path):
+    logs: list[tuple[int, str]] = []
+    monkeypatch.setattr(firerpa_heal, "LOG_ROOT", str(tmp_path))
+    monkeypatch.setattr(firerpa_heal, "_log", lambda level, msg: logs.append((level, msg)))
+
+    bad_hosts = ["s24\n", "s24\nevil", "s24\r", "s24 evil", "\x1b[31m", "s24\x1b[31m", "a" * 241]
+    for bad_host in bad_hosts:
+        firerpa_heal.note_shizuku_auth(bad_host, True)
+
+    state_dir = tmp_path / "state" / "firerpa-heal"
+    assert not state_dir.exists()
+    assert len(logs) == len(bad_hosts)
+    for level, msg in logs:
+        assert level == firerpa_heal.WARNING
+        assert "invalid host" in msg
+        assert "\n" not in msg and "\r" not in msg and "\x1b" not in msg
+
+    max_host = "a" * 240
+    firerpa_heal.note_shizuku_auth(max_host, True)
+    assert (state_dir / f"{max_host}.shizuku-auth").read_text() == "unanswered"

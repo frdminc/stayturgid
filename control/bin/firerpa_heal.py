@@ -147,18 +147,27 @@ def shizuku_start_withheld(reply: str) -> bool:
 
 def note_shizuku_auth(host: str, unanswered: bool) -> None:
     """Log the withheld-start warning once per state change, not every run."""
-    if not host or "/" in host or "\\" in host or "\x00" in host or ".." in host or host == ".":
+    if not re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,240}", host) or ".." in host or host == ".":
         _log(WARNING, "Refusing shizuku-auth state update for invalid host: %r" % (host,))
         return
     state_dir = os.path.join(LOG_ROOT, "state", "firerpa-heal")
+    if os.path.islink(state_dir):
+        _log(WARNING, "Refusing shizuku-auth state update through symlinked state dir: %r" % (state_dir,))
+        return
     path = os.path.join(state_dir, host + ".shizuku-auth")
     if os.path.dirname(os.path.realpath(path)) != os.path.realpath(state_dir):
         _log(WARNING, "Refusing shizuku-auth state update outside state dir for host: %r" % (host,))
         return
     state = "unanswered" if unanswered else "ok"
     try:
-        with open(path) as f:
-            previous = f.read().strip() or "ok"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            f_read = os.fdopen(fd, "r")
+        except Exception:
+            os.close(fd)
+            raise
+        with f_read:
+            previous = f_read.read().strip() or "ok"
     except OSError:
         previous = "ok"
     if state == previous:
@@ -167,6 +176,7 @@ def note_shizuku_auth(host: str, unanswered: bool) -> None:
     try:
         os.makedirs(state_dir, exist_ok=True)
         try:
+            # NamedTemporaryFile intentionally creates *.shizuku-auth with mode 0o600.
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 dir=state_dir,
