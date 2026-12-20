@@ -133,6 +133,11 @@ def test_termux_collection_readme_lists_all_shipped_modules() -> None:
         "ansible_collections/stayturgid/termux/README.md '**Modules:**' bullet is missing shipped modules: "
         + ", ".join(missing)
     )
+    extra = sorted(listed - set(shipped))
+    assert extra == [], (
+        "ansible_collections/stayturgid/termux/README.md '**Modules:**' bullet lists unknown modules: "
+        + ", ".join(extra)
+    )
 
 
 def test_hacking_doc_shipped_file_count_matches() -> None:
@@ -144,9 +149,12 @@ def test_hacking_doc_shipped_file_count_matches() -> None:
         flags=re.MULTILINE | re.DOTALL,
     )
     assert bullet is not None, "missing 'Device-side Python is stdlib-only.' evidence bullet in docs/hacking.md"
-    count_match = re.search(r"\b(\d+)\s+files\b", bullet.group(1))
-    assert count_match is not None, "missing '<N> files' count in docs/hacking.md stdlib-only evidence bullet"
-    documented = int(count_match.group(1))
+    matches = re.findall(r"\b(\d+)\s+files\b", bullet.group(1))
+    assert len(matches) == 1, (
+        "expected exactly one '<N> files' count in docs/hacking.md stdlib-only evidence bullet, "
+        f"found {len(matches)}: {matches}"
+    )
+    documented = int(matches[0])
     assert documented == expected, (
         f"docs/hacking.md documents {documented} shipped Python files, but shipped_python_files() returned {expected}"
     )
