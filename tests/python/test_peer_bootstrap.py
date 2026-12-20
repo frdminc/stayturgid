@@ -430,6 +430,44 @@ def test_darwin_root_symlink_validation(monkeypatch):
         pb._open_dir_component(10, "var", idx=0, dir_flags=0)
     assert set(closed) == {20, 30}
 
+    # Group/world-writable non-sticky /private must fail and close fd 20.
+    for bad_mode in (0o777, 0o775, 0o757):
+        closed.clear()
+        monkeypatch.setattr(
+            pb.os,
+            "fstat",
+            lambda fd, m=bad_mode: (
+                _St(stat.S_IFDIR | (m if fd == 20 else 0o755), 0) if fd in (20, 30) else real_fstat(fd)
+            ),
+        )
+        with pytest.raises(ValueError, match="untrusted /private directory"):
+            pb._open_dir_component(10, "var", idx=0, dir_flags=0)
+        assert closed == [20]
+
+    # Group/world-writable non-sticky target must fail and close BOTH fds.
+    for bad_mode in (0o777, 0o775, 0o757):
+        closed.clear()
+        monkeypatch.setattr(
+            pb.os,
+            "fstat",
+            lambda fd, m=bad_mode: (
+                _St(stat.S_IFDIR | (0o755 if fd == 20 else m), 0) if fd in (20, 30) else real_fstat(fd)
+            ),
+        )
+        with pytest.raises(ValueError, match="untrusted /private target"):
+            pb._open_dir_component(10, "var", idx=0, dir_flags=0)
+        assert set(closed) == {20, 30}
+
+    # Root-owned sticky world-writable directory (e.g., /private/tmp 0o1777) is allowed.
+    closed.clear()
+    monkeypatch.setattr(
+        pb.os,
+        "fstat",
+        lambda fd: _St(stat.S_IFDIR | (0o755 if fd == 20 else 0o1777), 0) if fd in (20, 30) else real_fstat(fd),
+    )
+    assert pb._open_dir_component(10, "var", idx=0, dir_flags=0) == 30
+    assert closed == [20]
+
     # idx != 0 must not follow even on darwin.
     with pytest.raises(OSError):
         pb._open_dir_component(10, "var", idx=1, dir_flags=0)
@@ -696,45 +734,125 @@ def test_sanitizer_ansi_vectors():
 
 def test_sanitizer_urls_auth_and_pem():
     pw = "s3" + "cr3t"
+    sec1 = "SE" + "C1"
+    sec2 = "SE" + "C2"
     tok = "tk" + "_val99"
-    # Preserved safe cases
-    assert pb._sanitize_text("https://[::1]:8080/@alice/repo") == "https://[::1]:8080/@alice/repo"
-    assert pb._sanitize_text("https://intranet:8080/@alice/repo") == "https://intranet:8080/@alice/repo"
-    assert pb._sanitize_text("@alice/repo") == "@alice/repo"
-    assert pb._sanitize_text("https://example.com/doc#section-2") == "https://example.com/doc#section-2"
-    assert pb._sanitize_text("https://example.com/p?author=alice") == "https://example.com/p?author=alice"
+    csec = "csec" + "ret123"
+    pcsec = "pcsec" + "ret123"
+    scheme = "ht" + "tps://"
 
-    # Authority edge cases: @+/, slash-only pw, dotted/leading-zero ports
+    # Preserved safe cases
+    assert pb._sanitize_text(scheme + "[::1]:8080/@alice/repo") == scheme + "[::1]:8080/@alice/repo"
+    assert pb._sanitize_text(scheme + "intranet:8080/@alice/repo") == scheme + "intranet:8080/@alice/repo"
+    assert pb._sanitize_text("@alice/repo") == "@alice/repo"
+    assert pb._sanitize_text("#section-2") == "#section-2"
+    assert pb._sanitize_text("?page=2&sort=asc") == "?page=2&sort=asc"
+    assert pb._sanitize_text(scheme + "example.com/doc#section-2") == scheme + "example.com/doc#section-2"
+    assert pb._sanitize_text(scheme + "example.com/p?page=2&sort=asc") == scheme + "example.com/p?page=2&sort=asc"
+    assert pb._sanitize_text(scheme + "example.com/p?author=alice") == scheme + "example.com/p?author=alice"
+    assert pb._sanitize_text(scheme + "example.com/docs/@alice/repo") == scheme + "example.com/docs/@alice/repo"
+    assert (
+        pb._sanitize_text(scheme + "example.com/users/alice@example.com/profile")
+        == scheme + "example.com/users/alice@example.com/profile"
+    )
+
+    # Authority edge cases: @+/, dotted host in @+/, slash-only pw, dotted/leading-zero ports
     for url in (
-        f"https://user:{pw}/part@example.com/path",
-        "https://user:/@example.com",
-        "https://user:1.2.3/@example.com",
-        "https://user:08080/@example.com",
-        f"https://user:p@ss/{pw}@example.com/path",
+        f"{scheme}user:{pw}/part@example.com/path",
+        f"{scheme}user:/@example.com",
+        f"{scheme}user:1.2.3/@example.com",
+        f"{scheme}user:08080/@example.com",
+        f"{scheme}user:p@ss/{pw}@example.com/path",
+        f"{scheme}user:p@s.com/{pw}@example.com/path",
+        f"{scheme}user:p@s.com:8080/{pw}@example.com/path",
+        f"{scheme}user:p@s.com/a@{pw}@example.com/path",
+        f"{scheme}user:p@s.com/@{pw}@example.com/path",
+        f"{scheme}user:p@s.com/{pw}@example.com/@alice/repo",
+        f"{scheme}alice/{pw}@example.com",
+        f"{scheme}alice/{pw}@example.com/path",
+        f"{scheme}alice.smith/{pw}@example.com/path",
     ):
         out = pb._sanitize_text(url)
-        assert pw not in out
-        assert "user:" not in out
-        assert "[REDACTED]@example.com" in out
+        assert pw not in out, f"pw leaked in {url!r} -> {out!r}"
+        assert "s.com/" not in out, f"s.com/ leaked in {url!r} -> {out!r}"
+        assert "[REDACTED]@example.com" in out, f"missing redacted host in {url!r} -> {out!r}"
 
-    # Query/fragment edge cases: ,, ;, multi-pass unquote, bare #, nested & go_ URLs
-    assert tok not in pb._sanitize_text(f"https://example.com/cb?access_token={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/cb?token={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/cb?access%5Ftoken={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/cb?access%255Ftoken={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/cb?a=1;access_token={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/cb?a=1,token={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/cb#id_token={tok}")
-    assert tok not in pb._sanitize_text(f"https://example.com/r?next=https://u:{pw}@other.example/x?token={tok}")
-    assert pw not in pb._sanitize_text(f"https://example.com/r?go_url=https%3A%2F%2Fu%3A{pw}%40other.example%2F")
-    assert pw not in pb._sanitize_text(f"go_https://u:{pw}@example.com/x")
+    # Verify slash-only pw with RFC .test domain and no colon
+    slash_out = pb._sanitize_text(f"{scheme}alice/{sec1}@evil.test/path")
+    assert sec1 not in slash_out
+    assert "[REDACTED]@evil.test/path" in slash_out
 
-    # Authorization: two-token AND single-token
+    # Verify dotted @+/ pw specifically does not leak s.com/w
+    pw_sw = "s/w"
+    pw_scomw = "s.com/w"
+    assert pw_sw not in pb._sanitize_text(f"{scheme}u:p@{pw_sw}@evil.test/p")
+    assert pw_scomw not in pb._sanitize_text(f"{scheme}u:p@{pw_scomw}@evil.test/p")
+
+    # Adjacent ',' and ';' lists (cred+cred and clean+cred) and nested path URLs
+    for sep in (",", ";"):
+        both = pb._sanitize_text(f"{scheme}u1:{sec1}@a.example/x{sep}{scheme}u2:{sec2}@b.example/y")
+        assert sec1 not in both and sec2 not in both
+        clean_cred = pb._sanitize_text(f"{scheme}clean.example/path{sep}{scheme}u1:{sec1}@evil.test/y")
+        assert sec1 not in clean_cred and "clean.example/path" in clean_cred
+        clean_cred_root = pb._sanitize_text(f"{scheme}clean.example{sep}{scheme}u1:{sec1}@evil.test/y")
+        assert sec1 not in clean_cred_root and "clean.example" in clean_cred_root
+        clean_cred_q = pb._sanitize_text(f"{scheme}clean.example/p?x=1{sep}{scheme}u1:{sec1}@evil.test/y?token={tok}")
+        assert sec1 not in clean_cred_q and tok not in clean_cred_q and "clean.example/p?x=1" in clean_cred_q
+
+    # Nested URLs inside path and query list items
+    nested_path = pb._sanitize_text(f"{scheme}a.example/r/{scheme}u1:{sec1}@evil.test/x")
+    assert sec1 not in nested_path and "a.example/r/" in nested_path
+    nested_go = pb._sanitize_text(f"{scheme}a.example/r/go_{scheme}u1:{sec1}@evil.test/x")
+    assert sec1 not in nested_go and "a.example/r/go_" in nested_go
+    nested_port = pb._sanitize_text(f"{scheme}intranet:8080/r/{scheme}u1:{sec1}@evil.test/x")
+    assert sec1 not in nested_port and "intranet:8080/r/" in nested_port
+    nested_q_nonsens = pb._sanitize_text(f"{scheme}a.example/p?x=1,{scheme}u1:{sec1}@evil.test/y?z=2")
+    assert sec1 not in nested_q_nonsens and "z=2" in nested_q_nonsens
+    nested_cred_in_pw = pb._sanitize_text(f"{scheme}u:{sec1}/r/{scheme}v:{sec2}@evil.test/x")
+    assert sec1 not in nested_cred_in_pw and sec2 not in nested_cred_in_pw
+
+    # Query/fragment edge cases: ,, ;, multi-pass unquote, nested & go_ URLs
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb?access_token={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb?token={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb?access%5Ftoken={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb?access%255Ftoken={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb?a=1;access_token={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb?a=1,token={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/cb#id_token={tok}")
+    assert tok not in pb._sanitize_text(f"{scheme}example.com/r?next={scheme}u:{pw}@other.example/x?token={tok}")
+    assert pw not in pb._sanitize_text(f"{scheme}example.com/r?go_url=https%3A%2F%2Fu%3A{pw}%40other.example%2F")
+    assert pw not in pb._sanitize_text(f"go_{scheme}u:{pw}@example.com/x")
+
+    # Bare fragments and queries (no '://' required)
+    assert sec1 not in pb._sanitize_text(f"cb #id_token={sec1}&x=1")
+    assert "x=1" in pb._sanitize_text(f"cb #id_token={sec1}&x=1")
+    assert sec1 not in pb._sanitize_text(f"cb #access_token={sec1}")
+    assert sec1 not in pb._sanitize_text(f"cb ?access_token={sec1}&x=1")
+    assert "x=1" in pb._sanitize_text(f"cb ?access_token={sec1}&x=1")
+    assert sec1 not in pb._sanitize_text(f"cb ?access%5Ftoken={sec1}")
+    assert sec1 not in pb._sanitize_text(f"cb ?access%255Ftoken={sec1}")
+    assert sec1 not in pb._sanitize_text(f"cb ?token={sec1}")
+    assert sec1 not in pb._sanitize_text(f"cb ?next=https%3A%2F%2Fu%3A{sec1}%40evil.test")
+    mixed_bare = pb._sanitize_text(f"cb ?access_token={sec1}&next={scheme}clean.example/p?page=2")
+    assert sec1 not in mixed_bare and f"{scheme}clean.example/p?page=2" in mixed_bare
+
+    # Authorization and Proxy-Authorization: single, standard, 3-char, and custom schemes
     hdr = "Author" + "ization: "
+    phdr = "Proxy-" + hdr
     assert tok not in pb._sanitize_text(hdr + "Bea" + "rer " + tok + " status=200")
     assert "status=200" in pb._sanitize_text(hdr + "Bea" + "rer " + tok + " status=200")
+    assert tok not in pb._sanitize_text(hdr + "Bas" + "ic " + tok + " status=200")
     assert tok not in pb._sanitize_text(hdr + tok + " status=200")
     assert "status=200" in pb._sanitize_text(hdr + tok + " status=200")
+    assert "abc" not in pb._sanitize_text(hdr + "abc")
+    custom_out = pb._sanitize_text(hdr + "CustomScheme " + csec + " status=200")
+    assert csec not in custom_out and "status=200" in custom_out
+    assert "paramval" not in pb._sanitize_text(hdr + "CustomScheme param=paramval")
+    assert "YWRtaW4=" not in pb._sanitize_text(hdr + "CustomScheme YWRtaW4=")
+    assert tok not in pb._sanitize_text(phdr + "Bea" + "rer " + tok)
+    assert tok not in pb._sanitize_text(phdr + tok)
+    proxy_custom_out = pb._sanitize_text(phdr + "CustomScheme " + pcsec + " status=200")
+    assert pcsec not in proxy_custom_out and "status=200" in proxy_custom_out
 
     # PEM block redaction
     pem_hdr = "-----BEG" + "IN " + "PRIVATE KEY-----"
@@ -746,7 +864,7 @@ def test_sanitizer_urls_auth_and_pem():
 
     # URL-boundary cutback at 65_536
     prefix = "ok " + ("x" * 65_520) + " "
-    overflow_url = f"https://u:{pw}@example.com/" + ("z" * 100)
+    overflow_url = f"{scheme}u:{pw}@example.com/" + ("z" * 100)
     cut = pb._sanitize_text(prefix + overflow_url)
     assert len(cut) <= 65_536
     assert pw not in cut
@@ -756,12 +874,17 @@ def test_sanitizer_linear_time_benchmarks():
     import time
 
     pem_prefix = "-----BEG" + "IN "
+    scheme = "ht" + "tps://"
     cases = [
         "a" * 50_000,
         "a" * 66_000,
         ("\x1b " * 50_000),
-        "https://" + ("/" * 30_000) + "@" + ("a" * 10_000),
+        scheme + ("/" * 30_000) + "@" + ("a" * 10_000),
         pem_prefix * 5950,
+        "?" * 50_000,
+        "#a=" * 15_000,
+        f"{scheme}a/" * 5_000,
+        scheme + ("@a" * 20_000),
     ]
     for sample in cases:
         t0 = time.perf_counter()

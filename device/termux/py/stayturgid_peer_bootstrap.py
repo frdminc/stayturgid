@@ -88,6 +88,23 @@ _AUTH_TWO_TOKEN_SCHEMES = frozenset(
     }
 )
 _AUTH_PARAM_SCHEMES = frozenset({"digest", "hawk", "mac", "aws4-hmac-sha256", "oauth"})
+_AUTH_LOG_FIELD_KEYS = frozenset(
+    {
+        "status",
+        "code",
+        "http_status",
+        "http_code",
+        "rc",
+        "exit",
+        "errno",
+        "level",
+        "method",
+        "url",
+        "uri",
+        "endpoint",
+        "peer",
+    }
+)
 _SENSITIVE_KEY_SUBSTRS = (
     "token",
     "secret",
@@ -163,6 +180,13 @@ def _safe_close_sock(sock: socket.socket) -> None:
         pass
 
 
+def _check_darwin_root_dir(st: os.stat_result, label: str) -> None:
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0:
+        raise ValueError(f"untrusted {label}")
+    if (st.st_mode & 0o022) != 0 and not (st.st_mode & stat.S_ISVTX):
+        raise ValueError(f"untrusted {label} (writable without sticky bit)")
+
+
 def _open_dir_component(cur_fd: int, part: str, *, idx: int, dir_flags: int) -> int:
     """Open one directory component with O_NOFOLLOW; allow macOS root system symlinks."""
     try:
@@ -182,14 +206,10 @@ def _open_dir_component(cur_fd: int, part: str, *, idx: int, dir_flags: int) -> 
                 raise ValueError("unexpected macOS root symlink target") from exc
             priv_fd = os.open("private", dir_flags, dir_fd=cur_fd)
             try:
-                pst = os.fstat(priv_fd)
-                if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != 0:
-                    raise ValueError("untrusted /private directory")
+                _check_darwin_root_dir(os.fstat(priv_fd), "/private directory")
                 target_fd = os.open(part, dir_flags, dir_fd=priv_fd)
                 try:
-                    tst = os.fstat(target_fd)
-                    if not stat.S_ISDIR(tst.st_mode) or tst.st_uid != 0:
-                        raise ValueError("untrusted /private target directory")
+                    _check_darwin_root_dir(os.fstat(target_fd), "/private target directory")
                 except BaseException:
                     _safe_close_fd(target_fd)
                     raise
@@ -557,7 +577,7 @@ def _redact_authorization(text: str) -> str:
         if first_lower in _AUTH_PARAM_SCHEMES:
             while end < n and text[end] not in ("\r", "\n", ";"):
                 end += 1
-        elif first_lower in _AUTH_TWO_TOKEN_SCHEMES:
+        else:
             ws_end = tok_end
             while ws_end < n and text[ws_end] in (" ", "\t"):
                 ws_end += 1
@@ -578,7 +598,14 @@ def _redact_authorization(text: str) -> str:
                     while j < n and text[j] not in _AUTH_TOKEN_STOP:
                         j += 1
                     if j > ws_end:
-                        end = j
+                        if first_lower in _AUTH_TWO_TOKEN_SCHEMES:
+                            end = j
+                        else:
+                            tok2 = text[ws_end:j]
+                            eq = tok2.find("=")
+                            is_log_kv = 0 < eq < len(tok2) - 1 and tok2[:eq].lower() in _AUTH_LOG_FIELD_KEYS
+                            if not is_log_kv:
+                                end = j
         out.append("[REDACTED]")
         pos = end
     return "".join(out)
@@ -597,8 +624,10 @@ def _multi_unquote(value: str) -> str:
 
 
 def _is_sensitive_key(raw_key: str) -> bool:
+    if len(raw_key) < 3:
+        return False
     decoded = _multi_unquote(raw_key).strip().lower().replace("-", "_")
-    if not decoded:
+    if len(decoded) < 3:
         return False
     if decoded in _SENSITIVE_KEY_EXACT:
         return True
@@ -618,18 +647,16 @@ def _is_valid_port_str(port_str: str) -> bool:
 def _is_valid_host_str(host: str) -> bool:
     if not host or len(host) > 253 or host.startswith("-") or host.endswith(".") or host.startswith("."):
         return False
-    if _has_bad_chars(host):
-        return False
     labels = host.split(".")
-    if any(not lbl for lbl in labels):
+    if not all(_HOST_LABEL_RE.fullmatch(lbl) is not None for lbl in labels):
         return False
-    if all(lbl.isascii() and lbl.isdigit() for lbl in labels):
+    if all(lbl.isdigit() for lbl in labels):
         try:
             ipaddress.IPv4Address(host)
             return True
         except ValueError:
             return False
-    return all(_HOST_LABEL_RE.fullmatch(lbl) is not None for lbl in labels)
+    return True
 
 
 def _is_valid_url_authority(authority: str) -> bool:
@@ -719,7 +746,8 @@ def _sanitize_kv_segment(segment: str, *, depth: int, allow_subsplit: bool = Tru
             sep += 1
         item = segment[pos:sep]
         eq = item.find("=")
-        if eq != -1:
+        has_scheme_in_key = eq != -1 and "://" in (_multi_unquote(item[:eq]) if "%" in item[:eq] else item[:eq])
+        if eq != -1 and not has_scheme_in_key:
             k = item[:eq]
             v = item[eq + 1 :]
             if allow_subsplit:
@@ -736,15 +764,16 @@ def _sanitize_kv_segment(segment: str, *, depth: int, allow_subsplit: bool = Tru
                 else:
                     new_v = v
             out.append(k + "=" + new_v)
-        elif "://" in _multi_unquote(item):
-            dec = _multi_unquote(item)
-            if depth < _MAX_URL_NEST_DEPTH:
-                san = _sanitize_urls(dec, depth=depth + 1)
-                out.append("[REDACTED]" if san != dec and dec != item else (san if san != dec else item))
-            else:
-                out.append("[REDACTED]" if dec != item else item)
         else:
-            out.append(item)
+            dec = _multi_unquote(item)
+            if "://" in dec:
+                if depth < _MAX_URL_NEST_DEPTH:
+                    san = _sanitize_urls(dec, depth=depth + 1)
+                    out.append("[REDACTED]" if san != dec and dec != item else (san if san != dec else item))
+                else:
+                    out.append("[REDACTED]" if dec != item else item)
+            else:
+                out.append(item)
         if sep >= n:
             break
         out.append(segment[sep])
@@ -758,6 +787,69 @@ def _sanitize_path_params(path: str, *, depth: int) -> str:
     if semi == -1:
         return path
     return path[: semi + 1] + _sanitize_kv_segment(path[semi + 1 :], depth=depth, allow_subsplit=False)
+
+
+def _find_credential_at_in_path(path: str, *, allow_multi_segment: bool) -> int:
+    """Return index of credential-delimiting '@' in path, or -1 if none."""
+    if not path or "@" not in path:
+        return -1
+    if not allow_multi_segment:
+        if path[0] not in ("/", "\\"):
+            return -1
+        s_end = path.find("/", 1)
+        b_end = path.find("\\", 1)
+        if s_end != -1 and b_end != -1:
+            limit = min(s_end, b_end)
+        elif s_end != -1:
+            limit = s_end
+        elif b_end != -1:
+            limit = b_end
+        else:
+            limit = len(path)
+        if limit <= 1:
+            return -1
+        at = path.rfind("@", 1, limit)
+        if at <= 1 or path[at - 1] in ("/", "\\"):
+            return -1
+        return at
+    best = -1
+    pos = 0
+    n = len(path)
+    while pos < n:
+        at = path.find("@", pos)
+        if at == -1:
+            break
+        seg_end = at + 1
+        while seg_end < n and path[seg_end] not in ("/", "\\"):
+            seg_end += 1
+        host_cand = path[at + 1 : seg_end]
+        if "@" in host_cand:
+            at = at + 1 + host_cand.rfind("@")
+        if at > 0 and path[at - 1] not in ("/", "\\"):
+            best = at
+        pos = seg_end
+    return best
+
+
+def _can_split_before_next_scheme(seg: str, prev_ch: str) -> bool:
+    """Return True when a subsequent '://' inside the same token starts a distinct URL."""
+    if prev_ch not in (",", ";", "/", "_"):
+        return False
+    if "?" in seg or "#" in seg:
+        return False
+    if prev_ch == "_" and "/" not in seg:
+        return False
+    first_sep = len(seg)
+    for ch in ("/", "\\", ",", ";"):
+        pos = seg.find(ch)
+        if pos != -1 and pos < first_sep:
+            first_sep = pos
+    first_part = seg[:first_sep]
+    if not first_part:
+        return False
+    if "@" in first_part:
+        return _is_valid_url_authority(first_part[first_part.rfind("@") + 1 :])
+    return _is_valid_url_authority(first_part)
 
 
 def _sanitize_single_url(after_scheme: str, *, depth: int) -> str:
@@ -777,34 +869,28 @@ def _sanitize_single_url(after_scheme: str, *, depth: int) -> str:
     after_slash = after_scheme[auth_end:pre_qh_end]
 
     at_in_before = before_slash.rfind("@")
-    at_in_after = after_slash.find("@")
     if at_in_before != -1:
-        host_after_at = before_slash[at_in_before + 1 :]
-        if at_in_after != -1 and not after_slash.startswith("/@") and not _is_valid_url_authority(host_after_at):
-            # Credential contained both '@' and '/' before the real '@host'.
-            authority_and_path = "[REDACTED]" + _sanitize_path_params(after_slash[at_in_after:], depth=depth)
-        elif (
-            at_in_after != -1
-            and not after_slash.startswith("/@")
-            and "." not in host_after_at
-            and ":" not in host_after_at
-            and after_slash.rfind("/", 0, at_in_after) == 0
-            and at_in_after > 1
-            and "." in after_slash[at_in_after + 1 :]
-        ):
-            authority_and_path = "[REDACTED]" + _sanitize_path_params(after_slash[at_in_after:], depth=depth)
+        cred_at = _find_credential_at_in_path(after_slash, allow_multi_segment=True)
+        if cred_at != -1:
+            authority_and_path = "[REDACTED]" + _sanitize_path_params(after_slash[cred_at:], depth=depth)
         else:
             authority_and_path = (
                 "[REDACTED]" + before_slash[at_in_before:] + _sanitize_path_params(after_slash, depth=depth)
             )
-    elif at_in_after != -1:
+    elif "@" in after_slash:
         valid_auth = _is_valid_url_authority(before_slash)
-        last_slash_before_at = after_slash.rfind("/", 0, at_in_after)
-        seg_before_at = after_slash[last_slash_before_at + 1 : at_in_after] if last_slash_before_at != -1 else ""
-        if not valid_auth or (":" in before_slash and not after_slash.startswith("/@") and seg_before_at != ""):
-            authority_and_path = "[REDACTED]" + _sanitize_path_params(after_slash[at_in_after:], depth=depth)
+        if valid_auth and ":" not in before_slash and "://" in after_slash and depth < _MAX_URL_NEST_DEPTH:
+            nested_path = _sanitize_urls(after_slash, depth=depth + 1)
+            authority_and_path = before_slash + _sanitize_path_params(nested_path, depth=depth)
         else:
-            authority_and_path = before_slash + _sanitize_path_params(after_slash, depth=depth)
+            allow_multi = not valid_auth or ":" in before_slash
+            cred_at = _find_credential_at_in_path(after_slash, allow_multi_segment=allow_multi)
+            if cred_at == -1 and not valid_auth:
+                cred_at = after_slash.find("@")
+            if cred_at != -1:
+                authority_and_path = "[REDACTED]" + _sanitize_path_params(after_slash[cred_at:], depth=depth)
+            else:
+                authority_and_path = before_slash + _sanitize_path_params(after_slash, depth=depth)
     else:
         authority_and_path = before_slash + _sanitize_path_params(after_slash, depth=depth)
 
@@ -831,10 +917,11 @@ def _sanitize_urls(text: str, *, depth: int = 0) -> str:
     n = len(text)
     out: list[str] = []
     pos = 0
+    flush_pos = 0
+    tok_end = 0
     while pos < n:
         idx = text.find("://", pos)
         if idx == -1:
-            out.append(text[pos:])
             break
         scheme_start = idx
         while scheme_start > pos and text[scheme_start - 1] in _URL_SCHEME_CHARS:
@@ -842,20 +929,93 @@ def _sanitize_urls(text: str, *, depth: int = 0) -> str:
         while scheme_start < idx and text[scheme_start] not in _URL_SCHEME_START_CHARS:
             scheme_start += 1
         if scheme_start == idx:
-            out.append(text[pos : idx + 3])
             pos = idx + 3
             continue
-        url_end = idx + 3
-        while url_end < n and text[url_end] not in _URL_TERMINATORS:
-            url_end += 1
-        out.append(text[pos : idx + 3])
-        out.append(_sanitize_single_url(text[idx + 3 : url_end], depth=depth))
+        if tok_end <= idx + 3:
+            tok_end = idx + 3
+            while tok_end < n and text[tok_end] not in _URL_TERMINATORS:
+                tok_end += 1
+        url_end = tok_end
+        search_from = idx + 3
+        while search_from < tok_end:
+            next_sep = text.find("://", search_from, tok_end)
+            if next_sep == -1:
+                break
+            ns_start = next_sep
+            while ns_start > idx + 3 and text[ns_start - 1] in _URL_SCHEME_CHARS:
+                ns_start -= 1
+            while ns_start < next_sep and text[ns_start] not in _URL_SCHEME_START_CHARS:
+                ns_start += 1
+            if ns_start == next_sep:
+                search_from = next_sep + 3
+                continue
+            if ns_start > idx + 3 and _can_split_before_next_scheme(text[idx + 3 : ns_start], text[ns_start - 1]):
+                url_end = ns_start
+            break
+        raw_url = text[idx + 3 : url_end]
+        if "@" in raw_url or "?" in raw_url or "#" in raw_url or ";" in raw_url:
+            san = _sanitize_single_url(raw_url, depth=depth)
+            if san != raw_url:
+                out.append(text[flush_pos : idx + 3])
+                out.append(san)
+                flush_pos = url_end
         pos = url_end
+    if not out:
+        return text
+    out.append(text[flush_pos:])
+    return "".join(out)
+
+
+def _redact_bare_fragments_and_queries(text: str) -> str:
+    """Linear-time redaction of sensitive '?k=v' and '#k=v' segments independent of '://'."""
+    if "?" not in text and "#" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    flush_pos = 0
+    tok_end = 0
+    next_q = text.find("?", 0)
+    next_h = text.find("#", 0)
+    while pos < n:
+        if next_q != -1 and next_q < pos:
+            next_q = text.find("?", pos)
+        if next_h != -1 and next_h < pos:
+            next_h = text.find("#", pos)
+        if next_q == -1 and next_h == -1:
+            break
+        if next_q != -1 and (next_h == -1 or next_q < next_h):
+            sep = next_q
+            next_q = text.find("?", sep + 1)
+        else:
+            sep = next_h
+            next_h = text.find("#", sep + 1)
+        if tok_end <= sep:
+            tok_end = sep + 1
+            while tok_end < n and text[tok_end] not in _URL_TERMINATORS:
+                tok_end += 1
+        seg_end = tok_end
+        if next_q != -1 and next_q < seg_end:
+            seg_end = next_q
+        if next_h != -1 and next_h < seg_end:
+            seg_end = next_h
+        if seg_end - (sep + 1) >= 4:
+            seg = text[sep + 1 : seg_end]
+            if "=" in seg or "%" in seg or "://" in seg:
+                new_seg = _sanitize_kv_segment(seg, depth=0, allow_subsplit=True)
+                if new_seg != seg:
+                    out.append(text[flush_pos : sep + 1])
+                    out.append(new_seg)
+                    flush_pos = seg_end
+        pos = seg_end
+    if not out:
+        return text
+    out.append(text[flush_pos:])
     return "".join(out)
 
 
 def _sanitize_text(raw: object) -> str:
-    """Linear-time sanitizer: cap, strip ANSI/controls, redact PEM, Authorization, and URLs."""
+    """Linear-time sanitizer: cap, strip ANSI/controls, redact PEM, Authorization, URLs, and query/fragment secrets."""
     if type(raw) is str:
         text = raw
     elif raw is None:
@@ -868,6 +1028,7 @@ def _sanitize_text(raw: object) -> str:
     text = _redact_pem(text)
     text = _redact_authorization(text)
     text = _sanitize_urls(text, depth=0)
+    text = _redact_bare_fragments_and_queries(text)
     return text
 
 
