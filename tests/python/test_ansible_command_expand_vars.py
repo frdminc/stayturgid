@@ -23,13 +23,13 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 SCAN_ROOTS = (REPO / "ansible", REPO / "ansible_collections")
-COMMAND_MODULES = ("ansible.builtin.command", "command")
+COMMAND_MODULES = ("ansible.builtin.command", "ansible.legacy.command", "command")
 TASK_SECTIONS = ("pre_tasks", "tasks", "post_tasks", "handlers", "block", "rescue", "always")
 
 # adb global options that consume the following argument before the subcommand.
 ADB_OPTIONS_WITH_ARG = frozenset({"-s", "-t", "-H", "-P", "-L", "--one-device"})
 _JINJA_EXPR_RE = re.compile(r"\{\{.*?\}\}", re.DOTALL)
-_TEMPLATED_ADB_RE = re.compile(r"\badb(?:_(?:bin|path|exe|cmd))?\b")
+_TEMPLATED_ADB_RE = re.compile(r"(?:^|[^A-Za-z0-9])adb(?:_(?:bin|path|exe|cmd))?(?:$|[^A-Za-z0-9])")
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,7 @@ def _preview(spec: Any) -> str:
 
 
 def iter_adb_shell_command_tasks(node: Any, path: str, location: str = "") -> Iterator[CommandFinding]:
-    """Recursively yield every ``ansible.builtin.command`` / ``command`` task invoking ``adb ... shell``."""
+    """Recursively yield every command task (builtin, legacy, or bare) invoking ``adb ... shell``."""
     if isinstance(node, list):
         for idx, item in enumerate(node):
             yield from iter_adb_shell_command_tasks(item, path, f"{location}[{idx}]")
@@ -271,6 +271,30 @@ def test_every_adb_shell_command_task_disables_expand_argument_vars():
             """,
         ),
         (
+            "prefixed_stayturgid_adb_bin",
+            """
+            - name: Prefixed adb binary var
+              ansible.builtin.command:
+                argv: ["{{ stayturgid_adb_bin }}", -s, "{{ dev }}", shell, echo, "$r"]
+            """,
+        ),
+        (
+            "prefixed_bootstrap_adb",
+            """
+            - name: Leading-underscore adb var
+              ansible.builtin.command:
+                argv: ["{{ _bootstrap_adb }}", -s, "{{ dev }}", shell, echo, "$r"]
+            """,
+        ),
+        (
+            "legacy_command_module",
+            """
+            - name: Legacy command module
+              ansible.legacy.command:
+                argv: [adb, -s, "{{ dev }}", shell, echo, "$r"]
+            """,
+        ),
+        (
             "full_path_adb_executable",
             """
             - name: Absolute adb path
@@ -344,6 +368,22 @@ def test_detector_catches_unsafe_adb_shell_tasks(name: str, yaml_text: str):
             - name: Python helper
               ansible.builtin.command:
                 argv: [python3, script.py, --adb, shell]
+            """,
+        ),
+        (
+            "templated_unrelated_badboy",
+            """
+            - name: Unrelated variable containing adb substring
+              ansible.builtin.command:
+                argv: ["{{ badboy }}", -s, dev, shell, echo, hi]
+            """,
+        ),
+        (
+            "templated_unrelated_broadband",
+            """
+            - name: Unrelated variable broadband containing adb substring
+              ansible.builtin.command:
+                argv: ["{{ broadband }}", -s, dev, shell, echo, hi]
             """,
         ),
     ],
