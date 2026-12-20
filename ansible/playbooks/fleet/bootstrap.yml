@@ -36,15 +36,19 @@
       delegate_to: localhost
       register: _termux_adbkey_restore
       changed_when: "'restore: restored' in _termux_adbkey_restore.stdout"
-      failed_when: _termux_adbkey_restore.rc | default(0) not in [0, 3]
+      failed_when: (_termux_adbkey_restore.rc | default(-1)) not in [0, 3]
       when: not (_ssh_preflight_ok | default(false) | bool)
 
     - name: Report an adb key restore that could not run
       ansible.builtin.debug:
-        msg: "adb key restore skipped on {{ inventory_hostname }}: {{ (_termux_adbkey_restore.stderr | default('', true)) | trim }}"
+        msg: >-
+          adb key restore skipped on {{ inventory_hostname }}:
+          {{ ((_termux_adbkey_restore.stderr | default('', true) | trim) or (_termux_adbkey_restore.stdout | default('', true) | trim)) if (_termux_adbkey_restore.rc | default(-1) != 0) else (_termux_adbkey_restore.stdout | default('', true) | trim) }}
       when:
         - _termux_adbkey_restore is not skipped
-        - _termux_adbkey_restore.rc | default(0) != 0
+        - >-
+          (_termux_adbkey_restore.rc | default(-1) != 0) or
+          ('skipped (wrong or unidentified device)' in (_termux_adbkey_restore.stdout | default('', true)))
 
     - name: Bootstrap Termux authorized_keys and sshd
       stayturgid.termux.termux_ssh_bootstrap:

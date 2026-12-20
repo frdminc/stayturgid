@@ -197,6 +197,9 @@ def restore(host: str, serial: str, *, run=adb_run, run_with_input=adb_run_with_
     Only when the phone has no ``adbkey`` yet: a live key is never replaced. The public
     half is written first and the private half last, atomically, so a private key on the
     phone always comes with its public key.
+
+    Note: ``ro.serialno`` checks guard against accidental DHCP IP reuse / misrouting to
+    the wrong phone, not against a hostile rooted peer spoofing ``ro.serialno``.
     """
     mismatch = _check_device_identity(host, serial, run)
     if mismatch is not None:
@@ -210,6 +213,11 @@ def restore(host: str, serial: str, *, run=adb_run, run_with_input=adb_run_with_
         return "restore: skipped for %s (run-as com.termux is not available yet)" % host
     if tr.read_termux_file(run, serial, tr.ADBKEY_PRIVATE):
         return "restore: skipped for %s (it already has an adb key; left alone)" % host
+    # Re-check immediately before writing: a slow vault fetch (up to VAULT_TIMEOUT_S)
+    # or wireless reconnect can swap the device answering at serial.
+    mismatch = _check_device_identity(host, serial, run)
+    if mismatch is not None:
+        return "restore: skipped (wrong or unidentified device) for %s (%s)" % (host, mismatch)
     _write_through_run_as(serial, tr.ADBKEY_PUBLIC, "0644", public, run_with_input)
     _write_through_run_as(serial, tr.ADBKEY_PRIVATE, "0600", private, run_with_input)
     written = tr.read_termux_file(run, serial, tr.ADBKEY_PUBLIC)

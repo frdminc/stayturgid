@@ -424,15 +424,56 @@ def test_both_bootstrap_playbooks_restore_before_the_bootstrap_module():
             from jinja2 import Environment
 
             compiled = Environment().compile_expression(expr)
-            for rc, want_fail in [(0, False), (3, False), (1, True), (2, True)]:
+            for rc, want_fail in [(0, False), (3, False), (1, True), (2, True), (None, True)]:
                 assert bool(compiled(_termux_adbkey_restore={"rc": rc})) is want_fail, (rc, expr)
-            assert bool(compiled(_termux_adbkey_restore={})) is False
+            assert bool(compiled(_termux_adbkey_restore={})) is True
+
+            report = tasks[names.index("Report an adb key restore that could not run")]
+            env = Environment()
+            when_exprs = [env.compile_expression(c) for c in report["when"] if c != "_termux_adbkey_restore is not skipped"]
+            msg_tmpl = env.from_string(report["ansible.builtin.debug"]["msg"])
+            cases = [
+                ({"rc": 0, "stdout": "restore: restored t2e's own adb key\n", "stderr": ""}, False, None),
+                (
+                    {
+                        "rc": 0,
+                        "stdout": "restore: skipped (wrong or unidentified device) for t2e (ro.serialno mismatch)\n",
+                        "stderr": "",
+                    },
+                    True,
+                    "restore: skipped (wrong or unidentified device) for t2e (ro.serialno mismatch)",
+                ),
+                ({"rc": 3, "stdout": "", "stderr": "vault is unavailable for t2e\n"}, True, "vault is unavailable"),
+                ({"rc": 3, "stdout": "restore: vault missing\n", "stderr": ""}, True, "restore: vault missing"),
+                ({}, True, ""),
+            ]
+            for res, want_show, want_substr in cases:
+                shown = all(bool(w(_termux_adbkey_restore=res)) for w in when_exprs)
+                assert shown is want_show, res
+                if want_show and want_substr:
+                    rendered = msg_tmpl.render(inventory_hostname="t2e", _termux_adbkey_restore=res)
+                    assert want_substr in rendered, rendered
         else:
             assert restore["failed_when"] is False
         assert (
             tasks[names.index(module_task)]["stayturgid.termux.termux_ssh_bootstrap"]["host"]
             == "{{ inventory_hostname }}"
         )
+
+
+def test_restore_aborts_write_if_serialno_changes_during_vault_fetch(monkeypatch):
+    phone = Phone(private=None, serialno="USB-T2E")
+    fake = Vault(stored={"TERMUX_ADBKEY_T2E": vault.pack(PRIVATE, PUBLIC)})
+
+    def slow_swapping_vault(cmd, **kwargs):
+        res = fake(cmd, **kwargs)
+        phone.serialno = "WRONG-AFTER-DHCP-SWAP"
+        return res
+
+    monkeypatch.setattr(vault.subprocess, "run", slow_swapping_vault)
+    line = vault.restore("t2e", "192.0.2.1:5555", run=phone.run, run_with_input=phone.run_with_input)
+    assert "skipped (wrong or unidentified device)" in line
+    assert phone.writes == []
 
 
 def test_deploy_captures_the_key_after_the_privileged_grant_without_failing_the_deploy():
