@@ -685,6 +685,40 @@ def test_session_rejects_invalid_serial_before_adb_connect(monkeypatch, tmp_path
         ["xargs", "--delimiter", ",", "input", "tap", "1", "1"],
         ["xargs", "--arg-file", "/dev/null", "input", "tap", "1", "1"],
         ["busybox", "xargs", "-n", "1", "input", "tap", "1", "1"],
+        ["mksh", "-c", "input tap 1 1"],
+        ["ksh", "-c", "input tap 1 1"],
+        ["mksh", "-o", "errexit", "-c", "input tap 1 1"],
+        ["sh", "-c", "mksh -c 'input tap 1 1'"],
+        ["sh", "-c", "busybox mksh -c 'input tap 1 1'"],
+        ["su", "-c", "mksh -c 'input tap 1 1'"],
+        ["sh", "-c", "env -S 'busybox mksh -c \"input tap 1 1\"'"],
+        ["sh", "-c", "chrt -r 10 input tap 1 1"],
+        ["sh", "-c", "toybox chrt -r 10 input tap 1 1"],
+        ["chrt", "-d", "-T", "1000", "-P", "2000", "-D", "2000", "0", "input", "tap", "1", "1"],
+        ["chrt", "-rT", "1000", "0", "input", "tap", "1", "1"],
+        ["sh", "-c", "ionice -c 3 input tap 1 1"],
+        ["sh", "-c", "toybox ionice -c 3 input tap 1 1"],
+        ["ionice", "-c3", "input", "tap", "1", "1"],
+        ["ionice", "--class=3", "-t", "input", "tap", "1", "1"],
+        ["sh", "-c", "taskset -c 0 input tap 1 1"],
+        ["sh", "-c", "toybox taskset -c 0 input tap 1 1"],
+        ["taskset", "03", "input", "tap", "1", "1"],
+        ["taskset", "-c0", "input", "tap", "1", "1"],
+        ["taskset", "--cpu-list=0,1", "input", "tap", "1", "1"],
+        ["taskset", "-ca", "0", "input", "tap", "1", "1"],
+        ["taskset", "-c", "-a", "0", "input", "tap", "1", "1"],
+        ["taskset", "-c", "input", "tap", "1", "1"],
+        ["sh", "-c", "flock /dev/null input tap 1 1"],
+        ["sh", "-c", "toybox flock /dev/null input tap 1 1"],
+        ["flock", "-n", "-w", "5", "/dev/null", "input", "tap", "1", "1"],
+        ["flock", "-w5", "-E1", "-F", "/dev/null", "input", "tap", "1", "1"],
+        ["flock", "--wait=5", "--conflict-exit-code=1", "/dev/null", "input", "tap", "1", "1"],
+        ["flock", "/dev/null", "-c", "input tap 1 1"],
+        ["flock", "/dev/null", "-ncinput tap 1 1"],
+        ["flock", "/dev/null", "--command", "input tap 1 1"],
+        ["flock", "/dev/null", "--command=input tap 1 1"],
+        ["flock", "-c", "mksh -c 'input tap 1 1'", "/dev/null"],
+        ["flock", "/dev/null", "-c"],
         ["sh", "-c", "builtin exec input tap 1 1"],
         ["sh", "-c", "builtin exec -a x input tap 1 1"],
         ["sh", "-c", "coproc input tap 1 1"],
@@ -715,6 +749,22 @@ def test_is_input_command_catches_bypasses(cmd):
         ["pm", "list", "packages"],
         ["dumpsys", "window", "windows"],
         ["sh", "-c", "echo hi"],
+        ["mksh", "-c", "echo hi"],
+        ["ksh", "-c", "echo hi"],
+        ["chrt", "-r", "10", "echo", "hi"],
+        ["chrt", "-p", "10", "1234"],
+        ["chrt", "-pT", "1000", "10", "1234"],
+        ["ionice", "-c", "3", "ls"],
+        ["ionice", "-c3", "echo", "hi"],
+        ["ionice", "-p", "1234"],
+        ["taskset", "-c", "0", "echo", "hi"],
+        ["taskset", "-p", "03", "700"],
+        ["taskset", "03", "echo", "hi"],
+        ["flock", "/dev/null", "echo", "hi"],
+        ["flock", "/dev/null", "-c", "echo hi"],
+        ["flock", "-n", "-w", "5", "/dev/null", "echo", "hi"],
+        ["flock", "/dev/null", "echo", "-c", "input tap 1 1"],
+        ["flock", "9"],
         ["sh", "-c", "! echo hi"],
         ["sh", "-c", "! ! echo hi"],
         ["sh", "-c", "env -S '! echo hi'"],
@@ -763,6 +813,9 @@ def test_unsafe_text_rejects_surrogates_and_scrubs_ansi_urls_and_whitespace(monk
     assert sc._strip_unsafe_text_chars("a\ud800b") == "ab"
     assert sc._strip_unsafe_text_chars("err\x1b[31m\nhttps://u:pw@ex.com/?tok=s#f") == "err https://ex.com/"
     assert sc._strip_unsafe_text_chars("a\x1b]0;title\x07b") == "ab"
+    assert sc._strip_unsafe_text_chars("a\x9d0;title\x07b") == "ab"
+    assert sc._strip_unsafe_text_chars("a\x9d0;title\x9cb") == "ab"
+    assert sc._strip_unsafe_text_chars("a\x9d0;title\x1b\\b") == "ab"
     assert sc._strip_unsafe_text_chars("a\x1b]8;;https://u:pw@ex.com\x1b\\link\x1b]8;;\x1b\\b") == "alinkb"
     assert sc._strip_unsafe_text_chars("a\tb\r\nc") == "a b c"
     assert sc._strip_unsafe_text_chars("https://u:p@ss@ex.com/p?t=1#f.") == "https://ex.com/p."
@@ -770,8 +823,17 @@ def test_unsafe_text_rejects_surrogates_and_scrubs_ansi_urls_and_whitespace(monk
     assert sc._strip_unsafe_text_chars("https://u:123/456@ex.com/p?t=1#f") == "https://ex.com/p"
     assert sc._strip_unsafe_text_chars("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
     assert sc._strip_unsafe_text_chars("https://u:123/@a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/@ex.com?t=1#f") == "https://ex.com"
+    assert sc._strip_unsafe_text_chars("https://u:123/@ex.com:8443/p?t=1#f") == "https://ex.com:8443/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/@localhost/p?t=1#f") == "https://localhost/p"
+    assert sc._strip_unsafe_text_chars("https://u:123/@[::1]/p?t=1#f") == "https://[::1]/p"
     assert sc._strip_unsafe_text_chars("https://ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
     assert sc._strip_unsafe_text_chars("https://ex.com:8080/@alice/r?t=1#f") == "https://ex.com:8080/@alice/r"
+    assert (
+        sc._strip_unsafe_text_chars("https://ex.com:8080/@alice.bsky.social/r?t=1#f")
+        == "https://ex.com:8080/@alice.bsky.social/r"
+    )
     assert sc._strip_unsafe_text_chars("https://myhost:8080/@alice/r?t=1#f") == "https://myhost:8080/@alice/r"
     assert (
         sc._strip_unsafe_text_chars("https://ex.com:8080/users/foo@bar.com/profile?t=1#f")
@@ -836,7 +898,11 @@ def test_shell_quote_rejects_non_str(bad_val):
         "com..example/.Act",
         "./.",
         "com.example/.",
+        "com.example/Foo.",
         "com.a/$x",
+        "com.a/.$x",
+        "com.a/Foo$",
+        "com.a/Foo$$Bar",
         "com.a$b/.C",
     ],
 )
@@ -846,6 +912,53 @@ def test_is_valid_android_component_rejects_traversal(bad_comp):
 
 def test_is_valid_android_component_accepts_valid_component():
     assert sc._is_valid_android_component("com.discord/.MainActivity") is True
+    assert (
+        sc._is_valid_android_component(
+            "com.google.android.youtube/com.google.android.youtube.app.honeycomb.Shell$HomeActivity"
+        )
+        is True
+    )
+    assert sc._is_valid_android_component("com.example/.Outer$Inner$1") is True
+
+
+def test_inner_class_component_foreground_and_shlex_quoting(monkeypatch):
+    comp = "com.google.android.youtube/com.google.android.youtube.app.honeycomb.Shell$HomeActivity"
+    quoted = "'%s'" % comp
+    dumpsys = "  mCurrentFocus=Window{abc u0 %s}\n" % comp
+    monkeypatch.setattr(sc, "mac_adb_shell", lambda *_a, **_k: (0, dumpsys))
+    assert sc.get_foreground_component("serial-1") == comp
+
+    calls = []
+
+    def spy_shell(*args, **_k):
+        calls.append(args)
+        return (1, "") if len(calls) == 1 else (0, "")
+
+    assert sc.restore_foreground("serial-1", comp, shell_fn=spy_shell) is True
+    assert calls == [
+        ("am", "start", "--activity-single-top", "--activity-brought-to-front", "-n", quoted),
+        ("am", "start", "-n", quoted),
+    ]
+
+
+def test_set_default_ime_quotes_inner_class_component(monkeypatch):
+    ime = "com.example/.Ime$Sub"
+    quoted = "'%s'" % ime
+    calls = []
+
+    def fake_shell(serial, *args, **_k):
+        calls.append((serial, args))
+        if args == ("settings", "get", "secure", "default_input_method"):
+            return 0, ime + "\n"
+        return 0, ""
+
+    monkeypatch.setattr(sc, "mac_adb_shell", fake_shell)
+    assert sc.set_default_ime("serial-1", ime) is True
+    assert calls == [
+        ("serial-1", ("ime", "enable", quoted)),
+        ("serial-1", ("settings", "put", "secure", "default_input_method", quoted)),
+        ("serial-1", ("settings", "get", "secure", "default_input_method")),
+    ]
 
 
 def test_enter_session_sanitizes_host_in_errors(monkeypatch, tmp_path):

@@ -70,16 +70,21 @@ _ROTATION_KEYS = ("accelerometer_rotation", "user_rotation")
 
 _MAX_SUBPROCESS_TIMEOUT_SEC = 86400.0
 _UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s<>\"'()]+)")
 _URL_TRAILING_PUNCT = ".,;:!?"
 _URL_HOST_PORT_RE = re.compile(r"\A(?:\[[^\]]+\]|[^:/\s]+):\d+/")
 _URL_QUALIFIED_HOST_PORT_RE = re.compile(r"(?i)\A(?:\[[^\]]+\]|localhost|[^:/\s.]+(?:\.[^:/\s.]+)+):([1-9]\d{0,4})/")
+_URL_AT_HOST_RE = re.compile(
+    r"(?i)\A/@(?:\[[^\]]+\]|localhost|[^:/\s.]+(?:\.[^:/\s.]+)+(?::[1-9]\d{0,4})?|[^:/\s]+:[1-9]\d{0,4})(?:/|\Z)"
+)
 _URL_NON_RFC_USERINFO_RE = re.compile(r"\A[^/@\s]+:[^@\s]+@(?=\[[^\]]+\]|[^/@\s]+)")
 _URL_NON_RFC_MULTI_AT_USERINFO_RE = re.compile(r"\A[^/@\s]+:\S+@(?=\[[^\]]+\]|[^/@\s]+)")
 _PRESENCE_ACTION_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-_ANDROID_COMPONENT_RE = re.compile(r"\A(?!.*\.\.)[A-Za-z0-9_.]+/[A-Za-z0-9_.]+\Z")
+_ANDROID_COMPONENT_RE = re.compile(
+    r"\A(?!.*\.\.)[A-Za-z0-9_.]+/\.?[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?:\$[A-Za-z0-9_]+)*\Z"
+)
 _ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
 _SHELL_SPLIT_RE = re.compile(r"[;&|\n\r()`{}]+")
 _EMPTY_BRACES_RE = re.compile(r"(?<!\S)\{\}(?!\S)")
@@ -96,6 +101,12 @@ _TIMEOUT_VALUE_OPTS = frozenset({"-k", "-s", "--kill-after", "--signal"})
 _TIMEOUT_VALUE_SHORT_CHARS = frozenset({"k", "s"})
 _NICE_VALUE_OPTS = frozenset({"-n", "--adjustment"})
 _NICE_VALUE_SHORT_CHARS = frozenset({"n"})
+_CHRT_VALUE_OPTS = frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-deadline", "--sched-period"})
+_CHRT_VALUE_SHORT_CHARS = frozenset({"T", "P", "D"})
+_IONICE_VALUE_OPTS = frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"})
+_IONICE_VALUE_SHORT_CHARS = frozenset({"c", "n", "p", "P", "u"})
+_FLOCK_VALUE_OPTS = frozenset({"-w", "-E", "--wait", "--timeout", "--conflict-exit-code"})
+_FLOCK_VALUE_SHORT_CHARS = frozenset({"w", "E"})
 _STDBUF_VALUE_OPTS = frozenset({"-i", "-o", "-e", "--input", "--output", "--error"})
 _STDBUF_VALUE_SHORT_CHARS = frozenset({"i", "o", "e"})
 _EXEC_VALUE_OPTS = frozenset({"-a"})
@@ -153,7 +164,7 @@ _SUDO_VALUE_OPTS = frozenset(
     }
 )
 _SUDO_VALUE_SHORT_CHARS = frozenset({"u", "g", "C", "D", "h", "p", "r", "t", "T", "U", "R", "a", "c"})
-_POSIX_SHELLS = frozenset({"sh", "ash", "bash", "dash", "zsh"})
+_POSIX_SHELLS = frozenset({"sh", "ash", "bash", "dash", "ksh", "mksh", "zsh"})
 _COMPOUND_START_KEYWORDS = frozenset({"if", "while", "until", "elif"})
 _COMPOUND_CLAUSE_KEYWORDS = frozenset({"then", "do", "elif", "else", "fi", "done"})
 _SHELL_WRAPPERS = frozenset(
@@ -162,6 +173,8 @@ _SHELL_WRAPPERS = frozenset(
         "ash",
         "bash",
         "dash",
+        "ksh",
+        "mksh",
         "zsh",
         "su",
         "sudo",
@@ -180,6 +193,10 @@ _SHELL_WRAPPERS = frozenset(
         "time",
         "timeout",
         "nice",
+        "chrt",
+        "ionice",
+        "taskset",
+        "flock",
         "stdbuf",
         "if",
         "while",
@@ -237,8 +254,15 @@ def _scrub_url_match(match: re.Match[str]) -> str:
         after_colon = body.split(":", 1)[1]
         before_at = after_colon.split("@", 1)[0]
         has_extra_slash = "/" in before_at.split("/", 1)[1] if "/" in before_at else False
+        is_at_host = bool(_URL_AT_HOST_RE.match(path))
         if not (
-            (is_host_port and path.startswith("/@") and not has_extra_slash and path.count("@") == 1)
+            (
+                is_host_port
+                and path.startswith("/@")
+                and not has_extra_slash
+                and path.count("@") == 1
+                and (is_qualified_host_port or not is_at_host)
+            )
             or (is_qualified_host_port and has_extra_slash)
         ):
             userinfo_re = _URL_NON_RFC_USERINFO_RE
@@ -315,6 +339,22 @@ def _short_opt_consumes_next(tok: str, value_chars: frozenset[str]) -> bool:
         if ch in value_chars:
             return i == len(flags) - 1
     return False
+
+
+def _short_opt_has_flag(tok: str, flag: str, value_chars: frozenset[str]) -> bool:
+    if not tok.startswith("-") or tok.startswith("--") or tok == "-":
+        return False
+    for ch in tok[1:]:
+        if ch == flag:
+            return True
+        if ch in value_chars:
+            return False
+    return False
+
+
+def _is_command_boundary(raw_opt: str, nxt: str) -> bool:
+    cmd_base = _command_base(nxt)
+    return cmd_base == "input" or cmd_base in _SHELL_WRAPPERS or nxt == "!" or "$" in nxt or "$'" in raw_opt
 
 
 def _extract_env_split_value(raw_opt: str, nxt: str) -> tuple[bool, str | None]:
@@ -503,14 +543,7 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
                     idx += 1
                     continue
                 if not saw_user:
-                    cmd_base = _command_base(nxt)
-                    if (
-                        cmd_base == "input"
-                        or cmd_base in _SHELL_WRAPPERS
-                        or nxt == "!"
-                        or "$" in nxt
-                        or "$'" in raw_opt
-                    ):
+                    if _is_command_boundary(raw_opt, nxt):
                         break
                     saw_user = True
                     idx += 1
@@ -542,23 +575,156 @@ def _tokens_invoke_input(tokens: list[str], depth: int = 0) -> bool:
                     idx += 1
                     continue
                 if not saw_duration:
-                    cmd_base = _command_base(nxt)
-                    if (
-                        cmd_base == "input"
-                        or cmd_base in _SHELL_WRAPPERS
-                        or nxt == "!"
-                        or "$" in nxt
-                        or "$'" in raw_opt
-                    ):
+                    if _is_command_boundary(raw_opt, nxt):
                         break
                     saw_duration = True
                     idx += 1
                     continue
                 break
             continue
-        if base in ("nice", "stdbuf", "sudo", "exec", "xargs"):
+        if base == "chrt":
+            idx += 1
+            saw_pid = False
+            saw_priority = False
+            while idx < len(tokens):
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt == "--pid" or _short_opt_has_flag(nxt, "p", _CHRT_VALUE_SHORT_CHARS):
+                    saw_pid = True
+                if nxt in _CHRT_VALUE_OPTS or _short_opt_consumes_next(nxt, _CHRT_VALUE_SHORT_CHARS):
+                    idx += 2
+                    continue
+                if nxt.startswith(("--sched-runtime=", "--sched-deadline=", "--sched-period=")):
+                    idx += 1
+                    continue
+                if nxt.startswith("-") and nxt != "-":
+                    idx += 1
+                    continue
+                if not saw_pid and not saw_priority:
+                    if _is_command_boundary(raw_opt, nxt):
+                        break
+                    saw_priority = True
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "taskset":
+            idx += 1
+            saw_pid = False
+            saw_mask = False
+            while idx < len(tokens):
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt == "--pid":
+                    saw_pid = True
+                    idx += 1
+                    continue
+                if nxt == "--cpu-list":
+                    idx += 1
+                    continue
+                if nxt.startswith("--cpu-list="):
+                    saw_mask = True
+                    idx += 1
+                    continue
+                if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-":
+                    flags = nxt[1:]
+                    for i, ch in enumerate(flags):
+                        if ch == "p":
+                            saw_pid = True
+                        elif ch == "c" and i < len(flags) - 1 and flags[i + 1].isdigit():
+                            saw_mask = True
+                            break
+                    idx += 1
+                    continue
+                if nxt.startswith("--"):
+                    idx += 1
+                    continue
+                if not saw_pid and not saw_mask:
+                    if _is_command_boundary(raw_opt, nxt):
+                        break
+                    saw_mask = True
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "flock":
+            idx += 1
+            saw_lockfile = False
+            while idx < len(tokens):
+                raw_opt = tokens[idx]
+                nxt = _normalize_shell_token(raw_opt)
+                if _REDIR_ONLY_RE.match(nxt):
+                    idx += 2
+                    continue
+                if _REDIR_FULL_RE.match(nxt):
+                    idx += 1
+                    continue
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt == "--command":
+                    if idx + 1 >= len(tokens):
+                        return True
+                    return _tokens_invoke_input(tokens[idx + 1 :], depth + 1)
+                if nxt.startswith("--command="):
+                    val = raw_opt.split("=", 1)[1] if "=" in raw_opt else ""
+                    return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
+                if nxt in _FLOCK_VALUE_OPTS and nxt.startswith("--"):
+                    idx += 2
+                    continue
+                if nxt.startswith(("--wait=", "--timeout=", "--conflict-exit-code=")):
+                    idx += 1
+                    continue
+                if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-":
+                    flags = nxt[1:]
+                    consumed_next = False
+                    for i, ch in enumerate(flags):
+                        if ch == "c":
+                            if i < len(flags) - 1:
+                                val = _slice_raw_after_norm_index(raw_opt, 1 + i)
+                                return _tokens_invoke_input([val] + tokens[idx + 1 :], depth + 1)
+                            if idx + 1 >= len(tokens):
+                                return True
+                            return _tokens_invoke_input(tokens[idx + 1 :], depth + 1)
+                        if ch in _FLOCK_VALUE_SHORT_CHARS:
+                            consumed_next = i == len(flags) - 1
+                            break
+                    idx += 2 if consumed_next else 1
+                    continue
+                if nxt.startswith("--"):
+                    idx += 1
+                    continue
+                if not saw_lockfile:
+                    if _is_command_boundary(raw_opt, nxt):
+                        break
+                    saw_lockfile = True
+                    idx += 1
+                    continue
+                break
+            continue
+        if base in ("nice", "stdbuf", "sudo", "exec", "xargs", "ionice"):
             if base == "nice":
                 value_opts, value_chars = _NICE_VALUE_OPTS, _NICE_VALUE_SHORT_CHARS
+            elif base == "ionice":
+                value_opts, value_chars = _IONICE_VALUE_OPTS, _IONICE_VALUE_SHORT_CHARS
             elif base == "stdbuf":
                 value_opts, value_chars = _STDBUF_VALUE_OPTS, _STDBUF_VALUE_SHORT_CHARS
             elif base == "sudo":
@@ -758,8 +924,9 @@ def get_default_ime(serial):
 def set_default_ime(serial, ime):
     if not _is_valid_android_component(ime):
         return False
-    mac_adb_shell(serial, "ime", "enable", ime)
-    rc, _out = mac_adb_shell(serial, "settings", "put", "secure", "default_input_method", ime)
+    quoted_ime = shlex.quote(ime)
+    mac_adb_shell(serial, "ime", "enable", quoted_ime)
+    rc, _out = mac_adb_shell(serial, "settings", "put", "secure", "default_input_method", quoted_ime)
     return type(rc) is int and rc == 0 and get_default_ime(serial) == ime
 
 
@@ -830,6 +997,7 @@ def restore_foreground(serial, component, shell_fn=None):
     if pkg in _LAUNCHER_OR_IDLE_PKGS or pkg.endswith(".launcher"):
         rc, _ = run("input", "keyevent", "KEYCODE_HOME", timeout=10)
         return type(rc) is int and rc == 0
+    quoted_component = shlex.quote(component)
     # Prefer bringing the existing task forward over a cold launch.
     rc, _ = run(
         "am",
@@ -837,12 +1005,12 @@ def restore_foreground(serial, component, shell_fn=None):
         "--activity-single-top",
         "--activity-brought-to-front",
         "-n",
-        component,
+        quoted_component,
         timeout=15,
     )
     if type(rc) is int and rc == 0:
         return True
-    rc, _ = run("am", "start", "-n", component, timeout=15)
+    rc, _ = run("am", "start", "-n", quoted_component, timeout=15)
     return type(rc) is int and rc == 0
 
 
