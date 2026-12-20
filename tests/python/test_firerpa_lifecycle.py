@@ -49,7 +49,8 @@ def test_driver_pids_parses_remote_process_list(tmp_path):
 
     assert lifecycle.driver_pids() == {101, 202}
     assert "pidof lamda" in transport.commands[0][0]
-    assert lifecycle_module.DRIVER_ARCHIVE_FRAGMENT in transport.commands[0][0]
+    assert lifecycle_module.DRIVER_ARCHIVE_FRAGMENT.replace(".", r"\.") in transport.commands[0][0]
+    assert r"@aab\.zip" in transport.commands[0][0]
 
 
 def test_driver_pids_matches_android16_in_memory_dex_mapping(tmp_path):
@@ -68,14 +69,31 @@ def test_driver_pids_matches_android16_in_memory_dex_mapping(tmp_path):
         "1": "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes.dex extracted in memory from @aab.zip]\n",
         "2": "7f00000000-7f00001000 r--p 00000000 00:00 0   /data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip\n",
         "3": "7f00000000-7f00001000 r--p 00000000 00:00 0   /system/lib64/libc.so\n",
+        "4": "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes2.dex extracted in memory from @aab.zip] (deleted)\n",
+        "5": "7f00000000-7f00001000 r--p 00000000 00:00 0   /data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip (deleted)\n",
+        "6": "7f00000000-7f00001000 r--p 00000000 00:00 0   /data/local/tmp/foo@aab.zip.bak\n",
+        "7": "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes.dex extracted in memory from @aab.zip.bak]\n",
+        "8": "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes.dex extracted in memory from foo@aab.zip]\n",
+        "9": "7f00000000-7f00001000 r--p 00000000 00:00 0   /data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip.bak\n",
+        "10": "7f00000000-7f00001000 r--p 00000000 00:00 0   /tmp/aab.zip\n",
+        "11": "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes.dex]\n",
+        "12": "# /data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip\n",
+        "13": "7f00000000-7f00001000 r--p 00000000 00:00 0   # /data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aab.zip\n",
+        "14": "7f00000000-7f00001000 r--p 00000000 00:00 0   /data/local/tmp/firerpa/server/lib/python3.12/site-packages/lamda/aabXzip\n",
+        "15": (
+            "7f00000000-7f00001000 r--p 00000000 00:00 0   /system/lib64/libc.so\n"
+            "77b208d000-77b2183000 r--p 00000000 00:00 0   [anon:dalvik-classes.dex extracted in memory from @aab.zip]\n"
+        ),
+        "16": "7f00000000-7f00001000 r--p 00000000 00:00 0   /tmp/extracted in memory from @aab.zip]\n",
     }
     for pid, text in maps.items():
         (tmp_path / f"{pid}.maps").write_text(text)
-    script = command.replace("$(pidof lamda 2>/dev/null)", "1 2 3").replace(
+    pid_list = " ".join(maps)
+    script = command.replace("$(pidof lamda 2>/dev/null)", pid_list).replace(
         '"/proc/$pid/maps"', f'"{tmp_path}/$pid.maps"'
     )
     out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout.split()
-    assert out == ["1", "2"], (out, shlex.quote(command))
+    assert out == ["1", "2", "4", "5", "15"], (out, shlex.quote(command))
 
 
 def test_remote_sha256_ignores_rish_banner(tmp_path):
