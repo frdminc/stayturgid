@@ -141,7 +141,8 @@ def test_main_unreadable_devices_conf_returns_2(monkeypatch, capsys):
 def test_ring_host_includes_end_of_options_separator(monkeypatch):
     seen_cmd: list[str] = []
 
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, errors, timeout):
+        assert errors == "replace"
         seen_cmd.extend(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -154,7 +155,7 @@ def test_ring_host_includes_end_of_options_separator(monkeypatch):
 
 
 def test_ring_host_handles_timeout_expired(monkeypatch):
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, errors, timeout):
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -162,11 +163,78 @@ def test_ring_host_handles_timeout_expired(monkeypatch):
 
 
 def test_ring_host_handles_os_error(monkeypatch):
-    def fake_run(cmd, capture_output, text, timeout):
+    def fake_run(cmd, capture_output, text, errors, timeout):
         raise OSError("ssh not found")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert ring_device.ring_host("t2e", 30) == ("t2e", 1, "ssh not found")
+
+
+def test_ring_host_decodes_non_utf8_subprocess_output(tmp_path, monkeypatch):
+    ssh_bin = tmp_path / "ssh"
+    ssh_bin.write_text("#!/bin/sh\nprintf '\\377\\376' >&2\nexit 1\n", encoding="ascii")
+    ssh_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    host, rc, err = ring_device.ring_host("t2e", 30)
+    assert host == "t2e"
+    assert rc == 1
+    assert err == "\ufffd\ufffd"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte"),
+        ValueError("embedded null byte"),
+    ],
+)
+def test_ring_host_handles_value_error(monkeypatch, exc):
+    def fake_run(cmd, capture_output, text, errors, timeout):
+        assert errors == "replace"
+        raise exc
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ring_device.ring_host("t2e", 30) == ("t2e", 1, str(exc))
+
+
+def test_main_continues_batch_after_value_error(devices_conf, monkeypatch, capsys):
+    seen_hosts: list[str] = []
+
+    def fake_run(cmd, capture_output, text, errors, timeout):
+        assert errors == "replace"
+        host = cmd[cmd.index("--") + 1]
+        seen_hosts.append(host)
+        if host == "s24":
+            raise UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte")
+        if host == "t2e":
+            raise ValueError("embedded null byte")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc = ring_device.main(["s24,t2e,hd8"], conf_path=devices_conf)
+    assert rc == 1
+    assert sorted(seen_hosts) == ["hd8", "s24", "t2e"]
+    captured = capsys.readouterr()
+    assert "hd8: ringing for 30s" in captured.out
+    assert "s24: failed (rc=1)" in captured.err
+    assert "invalid start byte" in captured.err
+    assert "t2e: failed (rc=1) (embedded null byte)" in captured.err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["t2e", "30\n"],
+        ["t2e", "30\r"],
+        ["t2e", "30\r\n"],
+        ["t2e\n"],
+        ["s24\nt2e"],
+    ],
+)
+def test_parse_args_rejects_cr_lf_before_strip(devices_conf, argv):
+    with pytest.raises(ValueError, match="invalid device target"):
+        ring_device.parse_args(argv, conf_path=devices_conf)
 
 
 @pytest.mark.parametrize(

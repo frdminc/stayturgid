@@ -47,6 +47,8 @@ def parse_args(argv: list[str], conf_path: str | None = None) -> tuple[list[str]
 
     tokens: list[str] = []
     for item in raw_targets:
+        if "\r" in item or "\n" in item:
+            raise ValueError(f"invalid device target: {item!r}")
         for part in re.split(r"[,\s]+", item.strip()):
             if part:
                 tokens.append(part)
@@ -101,12 +103,12 @@ def ring_host(host: str, secs: int) -> tuple[str, int, str]:
         "python ~/.stayturgid/bin/stayturgid_battery_alarm.py ring %d" % secs,
     ]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=15)
         err = (r.stderr or r.stdout or "").strip()
         return host, r.returncode, err
     except subprocess.TimeoutExpired:
         return host, 124, "ssh timed out"
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return host, 1, str(exc)
 
 
