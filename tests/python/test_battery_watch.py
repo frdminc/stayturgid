@@ -168,6 +168,13 @@ def test_device_status_rejects_bad_json_and_oversized_stdout(monkeypatch):
         lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout='{"pct": 50}', stderr=""),
     )
     assert bw.device_status("s24") == {}
+    for bad_rc in (False, True):
+        monkeypatch.setattr(
+            bw.subprocess,
+            "run",
+            lambda argv, _rc=bad_rc, **kw: subprocess.CompletedProcess(argv, _rc, stdout='{"pct": 50}', stderr=""),
+        )
+        assert bw.device_status("s24") is None
 
 
 def test_mac_status_checks_returncode_and_parse_pmset_guards(monkeypatch):
@@ -185,6 +192,13 @@ def test_mac_status_checks_returncode_and_parse_pmset_guards(monkeypatch):
     assert calls[0]["stdin"] is subprocess.DEVNULL
     assert calls[0]["encoding"] == "utf-8"
     assert calls[0]["errors"] == "replace"
+    for bad_rc in (False, True):
+        monkeypatch.setattr(
+            bw.subprocess,
+            "run",
+            lambda argv, _rc=bad_rc, **kw: subprocess.CompletedProcess(argv, _rc, stdout=out, stderr=""),
+        )
+        assert bw.mac_status(NOW) is None
 
     assert bw.parse_pmset(None, NOW) is None
     assert bw.parse_pmset(123, NOW) is None
@@ -383,3 +397,55 @@ def test_main_cli_guards_and_sanitization(monkeypatch, capsys):
 
     monkeypatch.setattr(bw, "run", interrupt)
     assert bw.main([]) == 130
+
+
+def test_main_fails_closed_with_invalid_home_or_run_errors(monkeypatch, tmp_path, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    import stayturgid_device as dev
+
+    module_path = Path(bw.__file__).resolve()
+    called = []
+    monkeypatch.setattr(dev, "iter_devices_conf", lambda: called.append("iter") or [("s24",)])
+
+    for home_val in (None, "", "   ", "/bad\x1bdir"):
+        if home_val is None:
+            monkeypatch.delenv("HOME", raising=False)
+        else:
+            monkeypatch.setenv("HOME", home_val)
+        spec = importlib.util.spec_from_file_location("battery_watch_main_env_test", module_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod.STATE_FILE == ""
+        monkeypatch.setattr(mod, "run", lambda hosts, dry=False: called.append("run") or [])
+        assert mod.main([]) == 2
+        err = capsys.readouterr().err
+        assert "\x1b" not in err and "\r" not in err and "invalid file path" in err
+        assert called == []
+
+    monkeypatch.setattr(bw, "STATE_FILE", "/bad\x1bstate.json")
+    monkeypatch.setattr(bw, "run", lambda hosts, dry=False: called.append("run") or [])
+    assert bw.main([]) == 2
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\r" not in err and "invalid file path" in err
+    assert called == []
+
+    monkeypatch.setattr(bw, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(dev, "iter_devices_conf", lambda: [("s24",)])
+    for exc, expected in (
+        (ValueError("bad\x1b[31m\r\nvalue"), "value"),
+        (OSError("disk\x1b[31m\r\nfull"), "full"),
+        (ValueError("\x1b\r\n"), "ValueError"),
+    ):
+
+        def fail_run(hosts, dry=False, _exc=exc):
+            raise _exc
+
+        monkeypatch.setattr(bw, "run", fail_run)
+        assert bw.main([]) == 2
+        err = capsys.readouterr().err
+        assert "\x1b" not in err and "\r" not in err
+        assert len(err.splitlines()) == 1
+        assert expected in err

@@ -232,9 +232,10 @@ def device_status(host: str) -> Status | None:
             errors="replace",
             timeout=20,
         )
-        if r.returncode == 255:  # ssh could not connect
+        rc: object = r.returncode
+        if type(rc) is not int or rc == 255:  # ssh could not connect or invalid return code
             return None
-        if r.returncode != 0:  # {}: no status file yet
+        if rc != 0:  # {}: no status file yet
             return {}
         if not isinstance(r.stdout, str) or len(r.stdout.encode("utf-8")) > _MAX_STATUS_BYTES:
             return {}
@@ -289,7 +290,8 @@ def mac_status(now: float) -> Status | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode != 0 or not isinstance(r.stdout, str):
+    rc: object = r.returncode
+    if type(rc) is not int or rc != 0 or not isinstance(r.stdout, str):
         return None
     return parse_pmset(r.stdout, now)
 
@@ -486,12 +488,19 @@ def main(argv: list[str]) -> int:
         if argv == ["--test"]:
             send("test notice from control/lib/battery_watch.py")
             return 0
+        dry = argv == ["--dry-run"]
+        if not dry:
+            _validate_file_path(STATE_FILE)
         import stayturgid_device as dev
 
         hosts = [row[0] for row in dev.iter_devices_conf()]
-        for m in run(hosts, dry=argv == ["--dry-run"]):
+        for m in run(hosts, dry=dry):
             print(_sanitize(m))
         return 0
+    except (OSError, ValueError) as exc:
+        msg = _sanitize(str(exc)).strip() or type(exc).__name__
+        print(f"battery_watch: {msg}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         return 130
 
