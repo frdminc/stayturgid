@@ -25,8 +25,9 @@ import android.util.Log
  * ```
  *
  * `secs` > 0 plays (or keeps playing) until that many seconds after the last renewal, so a dead
- * Termux can't leave it on; `secs` 0 stops at once. [HostService] also stops active playback and
- * vibration on `Intent.ACTION_SCREEN_ON` (including `force=true` rings, matching Termux's `ring`).
+ * Termux can't leave it on; `secs` 0 stops at once. [HostService] also stops active `force=true`
+ * ring playback and vibration on `Intent.ACTION_SCREEN_ON` (matching Termux's `ring`), while
+ * leaving `force=false` battery alarms playing so Termux does not restart them in a 4 s loop.
  * While [QuietMode] lasts it refuses to play unless `--ez force true` (an explicit ring). The agent
  * plays it rather than termux-media-player because only an app can pin the output to the built-in
  * speaker (never a connected Bluetooth device) and vibrate alongside. Exported like
@@ -70,9 +71,11 @@ class LocateSoundSession(
     private val restoreVolume: () -> Unit,
 ) {
     private var playing = false
+    private var activeForce = false
 
-    fun markPlaying() {
+    fun markPlaying(force: Boolean) {
         playing = true
+        activeForce = force
     }
 
     fun isPlaying(): Boolean = playing
@@ -80,15 +83,29 @@ class LocateSoundSession(
     /** Tears down lease, player, vibration, and volume unconditionally. */
     fun stop() {
         playing = false
-        cancelLease()
-        stopPlayer()
-        cancelVibrator()
-        restoreVolume()
+        activeForce = false
+        try {
+            cancelLease()
+        } finally {
+            stopAfterLease()
+        }
     }
 
-    /** Stops an active session when the screen turns on; returns true if one was stopped. */
+    private fun stopAfterLease() {
+        try {
+            stopPlayer()
+        } finally {
+            try {
+                cancelVibrator()
+            } finally {
+                restoreVolume()
+            }
+        }
+    }
+
+    /** Stops an active `force=true` session when the screen turns on; returns true if stopped. */
     fun stopOnScreenOn(): Boolean {
-        if (!playing) return false
+        if (!playing || !activeForce) return false
         stop()
         return true
     }
@@ -115,11 +132,17 @@ object LocateSound {
         LocateSoundSession(
             cancelLease = { handler.removeCallbacks(stopRunnable) },
             stopPlayer = {
-                player?.run {
-                    stop()
-                    release()
-                }
+                val mp = player
                 player = null
+                if (mp != null) {
+                    try {
+                        mp.stop()
+                    } catch (e: IllegalStateException) {
+                        Log.w(TAG, "player already stopped or invalid during stop: ${e.message}")
+                    } finally {
+                        mp.release()
+                    }
+                }
             },
             cancelVibrator = {
                 vibrator?.cancel()
@@ -139,7 +162,10 @@ object LocateSound {
         }
         handler.removeCallbacks(stopRunnable)
         handler.postDelayed(stopRunnable, secs * MS_PER_SEC)
-        if (player != null) return
+        if (player != null) {
+            session.markPlaying(force)
+            return
+        }
         val audio = context.getSystemService(AudioManager::class.java)
         val before = audio.getStreamVolume(AudioManager.STREAM_ALARM)
         audio.setStreamVolume(
@@ -165,16 +191,16 @@ object LocateSound {
         mp.isLooping = true
         mp.start()
         player = mp
-        session.markPlaying()
+        session.markPlaying(force)
         vibrator = vibrator(context).also { vibrate(it) }
-        Log.i(TAG, "playing for ${secs}s (speaker=${speaker != null})")
+        Log.i(TAG, "playing for ${secs}s (speaker=${speaker != null}, force=$force)")
     }
 
     fun stop() {
         session.stop()
     }
 
-    /** Stops active playback and vibration on `Intent.ACTION_SCREEN_ON`, including forced rings. */
+    /** Stops active `force=true` ring playback and vibration on `Intent.ACTION_SCREEN_ON`. */
     fun stopOnScreenOn(): Boolean {
         val stopped = session.stopOnScreenOn()
         if (stopped) Log.i(TAG, "screen on: stopped locate sound")
