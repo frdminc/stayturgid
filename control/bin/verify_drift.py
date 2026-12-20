@@ -9,8 +9,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -25,6 +28,35 @@ from ansible_context import (
     resolved_env,
 )
 from secretspec_exec import BoundaryUnavailable, secretspec_run
+
+
+def _stop_session(proc: subprocess.Popen[bytes]) -> bool:
+    """Stop the playbook process group and return whether it was observed gone."""
+    try:
+        for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
+            try:
+                os.killpg(proc.pid, sig)
+            except PermissionError:
+                # Recheck as children exit, including after a denied signal.
+                pass
+            deadline = time.monotonic() + grace
+            while True:
+                # Darwin can return EPERM for a group containing only zombies.
+                leader_reaped = proc.poll() is not None
+                remaining = deadline - time.monotonic()
+                try:
+                    os.killpg(proc.pid, 0)
+                except PermissionError:
+                    # Allow the leader to be reaped and still escalate after TERM.
+                    if sig == signal.SIGKILL and remaining <= 0 and leader_reaped:
+                        raise
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.1, remaining))
+    except ProcessLookupError:
+        proc.poll()
+        return True
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,27 +89,37 @@ def main(argv: list[str] | None = None) -> int:
             "-l",
             hosts,
         )
-    except BoundaryUnavailable as exc:
+    except (BoundaryUnavailable, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     try:
-        proc = subprocess.run(
-            command,
-            env=env,
-            timeout=VERIFY_DRIFT_TIMEOUT_SEC,
-            check=False,
-        )
+        # Start a dedicated session so timeouts stop sudo-secretspec and any
+        # ansible-playbook descendants together instead of orphaning children.
+        proc = subprocess.Popen(command, env=env, start_new_session=True)
+    except OSError as exc:
+        executable = command[0] if command else "ansible-playbook"
+        print(f"ERROR: failed to run {executable}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        return proc.wait(timeout=VERIFY_DRIFT_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
+        try:
+            if _stop_session(proc):
+                cleanup = "The playbook process group exited."
+            else:
+                cleanup = f"Could not confirm exit of playbook process group {proc.pid} after attempting termination."
+        except PermissionError:
+            cleanup = (
+                f"Permission denied while stopping or checking playbook process group {proc.pid}. "
+                "Cleanup could not be confirmed."
+            )
         print(
-            f"ERROR: {PLAYBOOK.name} did not finish within {VERIFY_DRIFT_TIMEOUT_SEC}s",
+            f"ERROR: {PLAYBOOK.name} did not finish within {VERIFY_DRIFT_TIMEOUT_SEC}s. {cleanup}",
             file=sys.stderr,
         )
         return 124
-    except OSError as exc:
-        print(f"ERROR: failed to run {command[0]}: {exc}", file=sys.stderr)
-        return 1
-    return proc.returncode
 
 
 if __name__ == "__main__":
