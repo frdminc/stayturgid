@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import math
+import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -19,13 +23,100 @@ import stayturgid_device as dev
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "IdentityAgent=none", "-o", "IdentitiesOnly=yes"]
 
 _SDCARD_DEFAULT = "/sdcard"
+_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+
+
+def _sanitize_line(value: object, max_len: int = 240) -> str:
+    return "".join(" " if ord(ch) < 32 or 127 <= ord(ch) <= 159 else ch for ch in str(value))[:max_len]
+
+
+def _validate_serial(serial: str) -> str:
+    if (
+        not isinstance(serial, str)
+        or not serial
+        or serial.startswith("-")
+        or any(ch.isspace() for ch in serial)
+        or _has_control_chars(serial)
+    ):
+        raise ValueError("invalid adb serial")
+    return serial
+
+
+def _validate_host(host: str) -> str:
+    if (
+        not isinstance(host, str)
+        or not host
+        or host.startswith("-")
+        or "://" in host
+        or any(ch.isspace() for ch in host)
+        or _has_control_chars(host)
+    ):
+        raise ValueError("invalid ssh host")
+    return host
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("invalid timeout")
+    try:
+        finite = math.isfinite(timeout)
+    except OverflowError:
+        finite = False
+    if not finite or timeout <= 0:
+        raise ValueError("invalid timeout")
+    return timeout
+
+
+def _validate_remote_path(remote: str) -> str:
+    if not isinstance(remote, str) or not remote or remote.startswith("-") or _has_control_chars(remote):
+        raise ValueError("invalid remote path")
+    return remote
+
+
+def _validate_local_path(local: object) -> str:
+    if isinstance(local, (bytes, bytearray, bool)) or not isinstance(local, (str, os.PathLike)):
+        raise ValueError("invalid local path")
+    try:
+        raw = os.fspath(local)
+    except (TypeError, ValueError):
+        raise ValueError("invalid local path") from None
+    if not isinstance(raw, str) or not raw or _has_control_chars(raw):
+        raise ValueError("invalid local path")
+    if raw.lstrip().startswith("~") and not raw.startswith("~"):
+        raise ValueError("invalid local path")
+    if raw.startswith("~"):
+        if (raw == "~" or raw.startswith("~/")) and not os.environ.get("HOME", "").strip():
+            raise ValueError("invalid local path")
+        try:
+            expanded = os.path.expanduser(raw)
+        except (RuntimeError, ValueError, OSError):
+            raise ValueError("invalid local path") from None
+        if not expanded or expanded.startswith("~") or _has_control_chars(expanded):
+            raise ValueError("invalid local path")
+        raw = expanded
+    return raw
+
+
+def _validate_window_s(window_s: int) -> int:
+    if isinstance(window_s, bool) or not isinstance(window_s, int) or window_s < 0:
+        raise ValueError("invalid logcat window")
+    return window_s
 
 
 def resolve_external_storage(serial: str) -> str:
     """Return the device's external storage path, or fall back to /sdcard."""
-    result = adb(serial, "shell", "echo", "${EXTERNAL_STORAGE:-/sdcard}")
+    try:
+        result = adb(serial, "shell", "echo", "${EXTERNAL_STORAGE:-/sdcard}")
+    except (OSError, subprocess.TimeoutExpired):
+        return _SDCARD_DEFAULT
     raw = (result.stdout or _SDCARD_DEFAULT).strip()
-    return raw if raw.startswith("/") else _SDCARD_DEFAULT
+    if not raw.startswith("/") or any(ch.isspace() for ch in raw) or _has_control_chars(raw) or ".." in raw.split("/"):
+        return _SDCARD_DEFAULT
+    return raw
 
 
 def is_fire_os(serial: str) -> bool:
@@ -52,19 +143,25 @@ def run(
     check: bool = False,
     capture: bool = True,
     text: bool = True,
-    timeout: int = 120,
+    timeout: int | float = 120,
     input_text: str | None = None,
     errors: str | None = None,
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        check=check,
-        capture_output=capture,
-        text=text,
-        timeout=timeout,
-        input=input_text,
-        errors=errors,
-    )
+    timeout = _validate_timeout(timeout)
+    kwargs: dict[str, Any] = {
+        "check": check,
+        "capture_output": capture,
+        "text": text,
+        "timeout": timeout,
+        "errors": errors,
+    }
+    if text:
+        kwargs["encoding"] = "utf-8"
+    if input_text is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = input_text
+    return subprocess.run(cmd, **kwargs)
 
 
 def adb_bin() -> str:
@@ -76,33 +173,47 @@ def adb_devices() -> str:
     return result.stdout or ""
 
 
-def adb(serial: str, *args: str, **kwargs) -> subprocess.CompletedProcess:
+def adb(serial: str, *args: str, **kwargs: Any) -> subprocess.CompletedProcess:
+    serial = _validate_serial(serial)
     return run([adb_bin(), "-s", serial, *args], **kwargs)
 
 
 def package_installed(serial: str, package: str) -> bool:
+    if not isinstance(package, str) or not _PACKAGE_RE.fullmatch(package):
+        raise ValueError("invalid Android package name")
     result = adb(serial, "shell", "pm", "path", package)
     return result.returncode == 0 and "package:" in (result.stdout or "")
 
 
-def ssh_ok(host: str, *, timeout: int = 5) -> bool:
-    if not host:
+def ssh_ok(host: str, *, timeout: int | float = 5) -> bool:
+    timeout = _validate_timeout(timeout)
+    connect_timeout = max(1, int(timeout))
+    try:
+        host = _validate_host(host)
+    except ValueError:
         return False
-    return (
-        run(
-            ["ssh", *SSH_OPTS, "-o", f"ConnectTimeout={timeout}", host, "true"],
+    try:
+        result = run(
+            ["ssh", *SSH_OPTS, "-o", f"ConnectTimeout={connect_timeout}", "--", host, "true"],
             check=False,
-        ).returncode
-        == 0
-    )
+            timeout=connect_timeout + 5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
-def ssh_run(host: str, script: str, *, timeout: int = 60) -> subprocess.CompletedProcess:
-    return run(["ssh", *SSH_OPTS, host, "bash", "-s"], input_text=script, timeout=timeout)
+def ssh_run(host: str, script: str, *, timeout: int | float = 60) -> subprocess.CompletedProcess:
+    host = _validate_host(host)
+    timeout = _validate_timeout(timeout)
+    return run(["ssh", *SSH_OPTS, "--", host, "bash", "-s"], input_text=script, timeout=timeout)
 
 
-def scp(local: Path, host: str, remote: str) -> None:
-    run(["scp", "-q", str(local), f"{host}:{remote}"], check=True)
+def scp(local: Path | str, host: str, remote: str) -> None:
+    local_str = _validate_local_path(local)
+    host = _validate_host(host)
+    remote = _validate_remote_path(remote)
+    run(["scp", "-q", "--", local_str, f"{host}:{remote}"], check=True)
 
 
 def _dump_activities(serial: str) -> str:
@@ -155,10 +266,11 @@ def _recent_logcat(serial: str, window_s: int) -> str | None:
     near 3 MB, and the same read timing out at 30s), which failed the whole
     debugging-dialog check. ``adbd:V`` keeps every priority of that one tag.
     """
+    window_s = _validate_window_s(window_s)
     script = 'logcat -d -v epoch -s adbd:V -t "$(( $(date +%%s) - %d )).0"' % window_s
     try:
         result = adb(serial, "shell", script, check=False, timeout=15, errors="replace")
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return None
     return (result.stdout or "") if result.returncode == 0 else None
 
@@ -179,26 +291,33 @@ def check_adb_prompt(serial: str, *, restart_adbd: bool = False, window_s: int =
     "restarted" or "restart-failed". After "restarted" the caller must
     re-`adb connect` a TCP serial.
     """
+    serial = _validate_serial(serial)
+    window_s = _validate_window_s(window_s)
+    safe_serial = _sanitize_line(serial)
     text = _recent_logcat(serial, window_s)
     if text is None:
         return "unknown"
     if not adb_prompt_pending_in(text):
         return "ok"
     if debugging_dialog_present(serial):
-        print("%s: adb auth prompt pending and the debugging dialog is showing; a human must tap it." % serial)
+        print("%s: adb auth prompt pending and the debugging dialog is showing; a human must tap it." % safe_serial)
         return "dialog"
     if not restart_adbd:
         print(
             "%s: adbd says an auth prompt is pending but no debugging dialog is showing (stuck prompt). "
             'Recover with: adb -s %s shell "%s" (Fire OS denies this: toggle USB/Wireless debugging '
-            "off and on by hand)." % (serial, serial, ADBD_RESTART_DETACHED)
+            "off and on by hand)." % (safe_serial, safe_serial, ADBD_RESTART_DETACHED)
         )
         return "stuck"
-    result = adb(serial, "shell", ADBD_RESTART_DETACHED, check=False, timeout=15)
-    if result.returncode != 0:
-        print("%s: detached adbd restart did not start (rc=%d)." % (serial, result.returncode))
+    try:
+        result = adb(serial, "shell", ADBD_RESTART_DETACHED, check=False, timeout=15)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print("%s: detached adbd restart failed (%s)." % (safe_serial, _sanitize_line(exc)))
         return "restart-failed"
-    print("%s: stuck adb auth prompt; detached adbd restart issued." % serial)
+    if result.returncode != 0:
+        print("%s: detached adbd restart did not start (rc=%d)." % (safe_serial, result.returncode))
+        return "restart-failed"
+    print("%s: stuck adb auth prompt; detached adbd restart issued." % safe_serial)
     return "restarted"
 
 
@@ -227,21 +346,27 @@ def dismiss_app_compatibility_dialog(serial: str) -> bool:
     nothing is pressed unless inversion reads back on. Returns True if the
     dialog was dismissed; the caller notifies a human either way.
     """
+    serial = _validate_serial(serial)
     if not app_compatibility_dialog_present(serial):
         return False
-    before = _inversion_state(serial)
+    raw_before = _inversion_state(serial)
+    before = raw_before if raw_before in ("0", "1") else "0"
+    safe_serial = _sanitize_line(serial)
     adb(serial, "shell", "settings", "put", "secure", INVERSION_KEY, "1", check=False)
     try:
         if _inversion_state(serial) != "1":
-            print("Not pressing OK on %s: display inversion did not turn on." % serial)
+            print("Not pressing OK on %s: display inversion did not turn on." % safe_serial)
             return False
         # Tap OK (default focused) to dismiss. ENTER clicks the focused button.
         adb(serial, "shell", "input", "keyevent", "KEYCODE_ENTER", check=False)
         time.sleep(0.3)
     finally:
         if before != "1":
-            adb(serial, "shell", "settings", "put", "secure", INVERSION_KEY, before or "0", check=False)
+            try:
+                adb(serial, "shell", "settings", "put", "secure", INVERSION_KEY, before, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     if not app_compatibility_dialog_present(serial):
-        print("Dismissed App Compatibility (16 KB) dialog on %s." % serial)
+        print("Dismissed App Compatibility (16 KB) dialog on %s." % safe_serial)
         return True
     return False
