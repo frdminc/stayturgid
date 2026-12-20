@@ -6,6 +6,8 @@ import datetime as dt
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "control" / "bin"))
 
@@ -202,3 +204,170 @@ def test_main_groups_recovered_device_errors(tmp_path, monkeypatch, capsys):
     assert "recovered device errors" in out
     assert "oneui-device: [watchdog] transient failure (x2" in out
     assert out.count("transient failure") == 1
+
+
+@pytest.mark.parametrize("bad_hours", ["0", "-1", "nan", "inf", "1e12"])
+def test_main_rejects_invalid_hours_before_touching_logs(monkeypatch, capsys, bad_hours):
+    def _fail_is_file(self):
+        raise AssertionError("LOG.is_file() should not be called for invalid --hours")
+
+    monkeypatch.setattr(Path, "is_file", _fail_is_file)
+    assert cfh.main(["--hours", bad_hours]) == 2
+    err = capsys.readouterr().err
+    assert "invalid --hours" in err
+
+
+def test_cutoff_rejects_bool_and_non_finite():
+    with pytest.raises(ValueError):
+        cfh._cutoff(True)
+    with pytest.raises(ValueError):
+        cfh._cutoff(False)
+    with pytest.raises(ValueError):
+        cfh._cutoff(float("-inf"))
+    assert isinstance(cfh._cutoff(cfh._MAX_HOURS), dt.datetime)
+
+
+@pytest.mark.parametrize("bad_hours", [0, -1, float("nan"), float("inf"), float("-inf"), 1e12, True])
+def test_readers_return_empty_on_invalid_hours(tmp_path, monkeypatch, bad_hours):
+    access = tmp_path / "access-monitor.log"
+    errors = tmp_path / "errors.log"
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    access.write_text(f"{stamp}  oneui-device LOST\n")
+    errors.write_text(f"{stamp}  ERR oneui-device: boom\n")
+    monkeypatch.setattr(cfh, "ACCESS_LOG", access)
+    monkeypatch.setattr(cfh, "ERROR_LOG", errors)
+
+    assert cfh.recent_access_lost(bad_hours) == []
+    assert cfh._read_device_error_entries(bad_hours) == []
+
+
+def test_main_handles_log_stat_error(tmp_path, monkeypatch, capsys):
+    log = tmp_path / "fleet-health.log"
+    monkeypatch.setattr(cfh, "LOG", log)
+    orig_is_file = Path.is_file
+
+    def _boom(self):
+        if self == log:
+            raise OSError("stat failed")
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _boom)
+    assert cfh.main(["--hours", "24"]) == 2
+    assert "cannot access fleet-health.log" in capsys.readouterr().err
+
+
+def test_read_consecutive_handles_unreadable_dir_and_bad_values(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(cfh, "STATE_DIR", state)
+
+    (state / "valid").write_text("12\n")
+    (state / "empty").write_text("   \n")
+    (state / "negative").write_text("-3")
+    (state / "oversized").write_text("9" * 5000)
+    (state / "too-long").write_text("9" * (cfh._MAX_INT_DIGITS + 1))
+    (state / "max-ok").write_text("9" * cfh._MAX_INT_DIGITS)
+    (state / "bad-utf8").write_bytes(b"\xff\xfe3")
+    (state / "non-ascii-digit").write_text("٣")
+
+    consec = cfh.read_consecutive()
+    assert consec == {
+        "valid": 12,
+        "empty": 0,
+        "negative": 0,
+        "oversized": 0,
+        "too-long": 0,
+        "max-ok": int("9" * cfh._MAX_INT_DIGITS),
+        "bad-utf8": 0,
+        "non-ascii-digit": 0,
+    }
+
+    orig_iterdir = Path.iterdir
+
+    def _unreadable_iterdir(self):
+        if self == state:
+            raise OSError("permission denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _unreadable_iterdir)
+    assert cfh.read_consecutive() == {}
+
+
+def test_latest_per_host_handles_bad_utf8_sanitizes_and_oserror(tmp_path, monkeypatch):
+    log = tmp_path / "fleet-health.log"
+    log.write_bytes(
+        b"2026-07-09 10:05:00  \x1b[31moneui-device\x1b[0m via adb:1.2.3.4:5555: "
+        b"sshd=ok \x1b]0;pwn\x07\x1b]2;st\x1b\\issues=watchdog_stale\x07\xff\n"
+    )
+    latest = cfh.latest_per_host(log, dt.datetime(2026, 7, 9, 9, 0, 0))
+    assert "oneui-device" in latest
+    body = latest["oneui-device"][1]
+    assert "\x1b" not in body
+    assert "\x07" not in body
+    assert "pwn" not in body
+    assert "issues=watchdog_stale" in body
+    assert "\ufffd" in body
+
+    orig_open = Path.open
+
+    def _boom_open(self, *args, **kwargs):
+        if self == log:
+            raise OSError("read failed")
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _boom_open)
+    assert cfh.latest_per_host(log, dt.datetime(2026, 7, 9, 9, 0, 0)) == {}
+
+
+def test_read_device_error_entries_handles_bad_utf8_and_sanitizes(tmp_path, monkeypatch):
+    errors = tmp_path / "errors.log"
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    errors.write_bytes(
+        f"{stamp}  ERR \x1b[31moneui-device:\x1b[0m {stamp} ".encode() + b"\x1b]0;title\x07boom\x1b[0m\x00\x7f\xff\n"
+    )
+    monkeypatch.setattr(cfh, "ERROR_LOG", errors)
+
+    entries = cfh._read_device_error_entries(24)
+    assert len(entries) == 1
+    _ts, host, msg = entries[0]
+    assert host == "oneui-device"
+    assert "\x1b" not in msg
+    assert "\x07" not in msg
+    assert "\x00" not in msg
+    assert "\x7f" not in msg
+    assert "title" not in msg
+    assert "boom" in msg
+    assert "\ufffd" in msg
+
+
+def test_recent_access_lost_sanitizes_ansi_and_control_chars(tmp_path, monkeypatch):
+    access = tmp_path / "access-monitor.log"
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    access.write_bytes(
+        f"{stamp}  WARNING \x1b[31moneui-device\x1b[0m LOST \x1b]0;spoof\x07reason\x08\x7f\xff\n".encode()
+    )
+    monkeypatch.setattr(cfh, "ACCESS_LOG", access)
+
+    hits = cfh.recent_access_lost(24)
+    assert len(hits) == 1
+    assert "\x1b" not in hits[0]
+    assert "\x07" not in hits[0]
+    assert "\x08" not in hits[0]
+    assert "\x7f" not in hits[0]
+    assert "spoof" not in hits[0]
+    assert "oneui-device" in hits[0]
+    assert "LOST" in hits[0]
+    assert "reason" in hits[0]
+
+
+def test_main_catches_keyboard_interrupt(tmp_path, monkeypatch):
+    log = tmp_path / "logs" / "fleet-health.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("")
+    monkeypatch.setattr(cfh, "LOG", log)
+
+    def _interrupt(_log_path, _since):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cfh, "latest_per_host", _interrupt)
+    assert cfh.main(["--hours", "24"]) == 130
