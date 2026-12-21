@@ -689,8 +689,90 @@ def test_sanitizer_cli_separator_tracking_across_commands():
     assert pw not in once
 
 
+def test_sanitizer_redacts_double_encoded_uri_and_encoded_at_slash_smuggling():
+    user = _join("ali", "ceU", "ser")
+    pw = _join("s3cr", "3tP", "ass99")
+    exact_cases = [
+        (
+            _join("https%253a", "%252f%252f", user, "%2540example.com"),
+            _join("https%253a", "%252f%252f", "[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join("HTTPS%253A", "%252F%252F", user, "%2540EXAMPLE.COM"),
+            _join("HTTPS%253A", "%252F%252F", "[REDACTED]", "%2540EXAMPLE.COM"),
+        ),
+        (
+            _join("%252f", "%252f", user, "%2540example.com"),
+            _join("%252f", "%252f", "[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join("https%3a", "%2f%2f", user, "%40example.com"),
+            _join("https%3a", "%2f%2f", "[REDACTED]", "%40example.com"),
+        ),
+        (
+            _join("https%253a", "%252f%252f", "[REDACTED]", "%2540%252f", pw, "%2540example.com"),
+            _join("https%253a", "%252f%252f", "[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join(user, "%40%2f", pw, "%40example.com"),
+            _join("[REDACTED]", "%40example.com"),
+        ),
+        (
+            _join("[REDACTED]", "%40%2f", pw, "%40example.com"),
+            _join("[REDACTED]", "%40example.com"),
+        ),
+        (
+            _join(user, "%2540%252f", pw, "%2540example.com"),
+            _join("[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join("[REDACTED]", "%2540%252f", pw, "%2540example.com"),
+            _join("[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join("%40%2f", pw, "%40example.com"),
+            _join("[REDACTED]", "%40example.com"),
+        ),
+        (
+            _join("%2540%252f", pw, "%2540example.com"),
+            _join("[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join(user, "@%2f", pw, "@example.com"),
+            _join("[REDACTED]", "@example.com"),
+        ),
+        (
+            _join(user, "%40/", pw, "@example.com"),
+            _join("[REDACTED]", "@example.com"),
+        ),
+        (
+            _join(user, "%40%2f/", pw, "@example.com"),
+            _join("[REDACTED]", "@example.com"),
+        ),
+        (
+            _join(user, "@", "/%2f", pw, "@example.com"),
+            _join("[REDACTED]", "@example.com"),
+        ),
+        (
+            _join(user, "%253a", pw, "/more%2540example.com"),
+            _join("[REDACTED]", "%2540example.com"),
+        ),
+        (
+            _join("mailto:", user, "%40example.com"),
+            _join("mailto:", user, "%40example.com"),
+        ),
+    ]
+    for sample, expected in exact_cases:
+        once = mod._sanitize_diagnostic(sample)
+        twice = mod._sanitize_diagnostic(once)
+        assert once == expected, f"unexpected redaction for {sample!r}: {once!r} != {expected!r}"
+        assert twice == once, f"not idempotent: {once!r} vs {twice!r}"
+
+
 def test_sanitizer_linear_time_probes():
     cli_u_unit = _join("-", "u ")
+    enc2_unit = _join("a", "%2540")
+    enc1_unit = _join("a", "%40")
     probes = {
         "a_50k": "a" * 50000,
         "a_100k": "a" * 100000,
@@ -703,6 +785,14 @@ def test_sanitizer_linear_time_probes():
         "http_ats_up_8k": "http://" + "@" * 8000 + "EXAMPLE.COM/path",
         "http_uats_up_4k": "http://" + "U@" * 4000 + "EXAMPLE.COM/path",
         "http_uats_up_8k": "http://" + "U@" * 8000 + "EXAMPLE.COM/path",
+        "enc2_https_bare_at_50k": _join("https%253A", "%252F%252F", enc2_unit * 8333, "example.com"),
+        "enc2_https_bare_at_100k": _join("https%253A", "%252F%252F", enc2_unit * 16667, "example.com"),
+        "enc2_lower_50k": _join("https%253a", "%252f%252f", enc2_unit * 8333, "example.com"),
+        "enc2_lower_100k": _join("https%253a", "%252f%252f", enc2_unit * 16667, "example.com"),
+        "bare_pct2540_25k": _join("x%253a", "y ", enc2_unit * 4166, "host"),
+        "bare_pct2540_50k": _join("x%253a", "y ", enc2_unit * 8333, "host"),
+        "bare_pct40_25k": _join("x%3a", "y ", enc1_unit * 6250, "host"),
+        "bare_pct40_50k": _join("x%3a", "y ", enc1_unit * 12500, "host"),
         "auth_100k": "Authorization: " + "a" * 100000,
         "redacted_50k": "[REDACTED]" * 5000,
         "colon_at_50k": "a:b@" * 12500,
@@ -725,3 +815,7 @@ def test_sanitizer_linear_time_probes():
         timings[name] = elapsed
         assert elapsed < 0.06, f"{name} took {elapsed:.4f}s (>= 0.06s)"
     assert timings["100k_cli_u"] / max(timings["50k_cli_u"], 1e-6) < 3.0
+    assert timings["enc2_https_bare_at_100k"] / max(timings["enc2_https_bare_at_50k"], 1e-6) < 3.0
+    assert timings["enc2_lower_100k"] / max(timings["enc2_lower_50k"], 1e-6) < 3.0
+    assert timings["bare_pct2540_50k"] / max(timings["bare_pct2540_25k"], 1e-6) < 3.0
+    assert timings["bare_pct40_50k"] / max(timings["bare_pct40_25k"], 1e-6) < 3.0

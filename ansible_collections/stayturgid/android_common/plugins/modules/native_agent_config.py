@@ -1501,7 +1501,7 @@ def _scan_authority(text: str, low: str, auth_start: int) -> Tuple[int, int]:
 
 def _redact_uris_and_bare_userinfo(text: str) -> str:
     low = text.translate(_ASCII_LOWER_TRANS)
-    if "://" in low or "//" in low or "%2f" in low or "\\/" in low:
+    if "://" in low or "//" in low or "%2f" in low or "%252f" in low or "\\/" in low:
         n = len(text)
         out: List[str] = []
         pos = 0
@@ -1591,6 +1591,8 @@ def _redact_uris_and_bare_userinfo(text: str) -> str:
 
     search_at = _AT_TOKEN_RE.search
     low_find = low.find
+    prev_at_pos = -1
+    prev_after = 0
     while pos < n:
         if has_pct:
             am = search_at(low, pos)
@@ -1603,53 +1605,52 @@ def _redact_uris_and_bare_userinfo(text: str) -> str:
                 break
             after = at_pos + 1
         if after >= n:
-            pos = after
-            continue
+            break
         ch_after = text[after]
         after_slash = ch_after in ("/", "\\", "%") and _match_slash_token(text, low, after) > 0
         after_host = ch_after.isalnum() or ch_after in ".["
         if not (after_host or after_slash):
+            prev_at_pos = at_pos
+            prev_after = after
             pos = after
             continue
-        # Scan backward strictly down to out_pos, stopping at _BARE_STOP_CHARS (which includes '@') (O(N)).
+        # Scan backward strictly down to scan_floor (monotonic max of out_pos and prev_after),
+        # stopping at _BARE_STOP_CHARS so `%40`/`%2540` cannot backtrack across earlier matches (O(N)).
+        scan_floor = out_pos if out_pos > prev_after else prev_after
         tstart = at_pos
-        while tstart > out_pos and text[tstart - 1] not in stop_chars:
+        while tstart > scan_floor and text[tstart - 1] not in stop_chars:
             tstart -= 1
         token = low[tstart:at_pos]
         is_at_slash_smug = False
         if after_host and tstart < at_pos:
-            if has_pct and "%" in token and ("%40%2f" in token or "%2540%252f" in token):
-                is_at_slash_smug = True
-            elif has_slash and tstart > out_pos and text[tstart - 1] == "/":
+            at_before = -1
+            if (
+                has_pct
+                and prev_at_pos != -1
+                and tstart == prev_after
+                and text[tstart] == "%"
+                and _match_slash_token(text, low, tstart) > 0
+            ):
+                at_before = prev_at_pos
+            elif has_slash and tstart > scan_floor and text[tstart - 1] == "/":
                 p = tstart
-                while p > out_pos:
+                while p > scan_floor:
                     if text[p - 1] == "/":
                         p -= 1
-                        if p > out_pos and text[p - 1] == "\\":
+                        if p > scan_floor and text[p - 1] == "\\":
                             p -= 1
+                    elif has_pct and p >= scan_floor + 3 and low[p - 3 : p] == "%2f":
+                        p -= 3
+                    elif has_pct and p >= scan_floor + 5 and low[p - 5 : p] == "%252f":
+                        p -= 5
                     else:
                         break
-                at_before = -1
-                if p > out_pos and text[p - 1] == "@":
-                    at_before = p - 1
-                elif has_pct and p >= out_pos + 3 and low[p - 3 : p] == "%40":
-                    at_before = p - 3
-                elif has_pct and p >= out_pos + 5 and low[p - 5 : p] == "%2540":
-                    at_before = p - 5
-                if at_before != -1:
-                    q = at_before
-                    if q >= out_pos + len(red) and text[q - len(red) : q] == red:
-                        q -= len(red)
-                    else:
-                        while q > out_pos and text[q - 1] not in stop_chars:
-                            q -= 1
-                    tstart = q
-                    token = low[tstart:at_pos]
-                    is_at_slash_smug = True
-                elif p > out_pos:
+                if p == prev_after and prev_at_pos != -1:
+                    at_before = prev_at_pos
+                elif p > scan_floor:
                     # Peek one segment back for bare `user:/pw@host`, `:/pw@host`, or `user:pw/more@host`.
                     seg_l = p
-                    while seg_l > out_pos and text[seg_l - 1] not in stop_chars:
+                    while seg_l > scan_floor and text[seg_l - 1] not in stop_chars:
                         seg_l -= 1
                     prev_seg = low[seg_l:p]
                     pc_idx = prev_seg.find(":")
@@ -1666,9 +1667,21 @@ def _redact_uris_and_bare_userinfo(text: str) -> str:
                         if not is_port:
                             tstart = seg_l
                             token = low[tstart:at_pos]
+            if at_before != -1:
+                q = at_before
+                if q >= out_pos + len(red) and text[q - len(red) : q] == red:
+                    q -= len(red)
+                else:
+                    while q > out_pos and text[q - 1] not in stop_chars:
+                        q -= 1
+                tstart = q
+                token = low[tstart:at_pos]
+                is_at_slash_smug = True
 
         if not is_at_slash_smug:
             if not token or token == "[redacted]":
+                prev_at_pos = at_pos
+                prev_after = after
                 pos = after
                 continue
             colon_idx = token.find(":")
@@ -1684,12 +1697,16 @@ def _redact_uris_and_bare_userinfo(text: str) -> str:
                 if prefix in benign_prefixes:
                     rest = token[colon_idx + colon_len :]
                     if ":" not in rest and "%3a" not in rest and "%253a" not in rest:
+                        prev_at_pos = at_pos
+                        prev_after = after
                         pos = after
                         continue
             if after_slash:
                 # Bare `<secret>@/...` or `<user>:<pw>@/...` (non-empty token immediately before `@/`).
                 pass
             elif colon_idx == -1 or colon_idx + colon_len >= len(token):
+                prev_at_pos = at_pos
+                prev_after = after
                 pos = after
                 continue
 
@@ -1699,6 +1716,8 @@ def _redact_uris_and_bare_userinfo(text: str) -> str:
             out_append(text[out_pos:tstart])
             out_append(red)
             out_pos = at_pos
+        prev_at_pos = at_pos
+        prev_after = after
         pos = after
     if not out_pos:
         return text
