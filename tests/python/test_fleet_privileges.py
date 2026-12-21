@@ -719,12 +719,16 @@ SECRET_PROBES: list[tuple[str, str, list[str]]] = [
     ),
     (
         "slk_hook_pct1",
-        _join("?u=https%3A%2F%2Fhooks.", "slack", ".com%2F", "services%2F", "T33%2F", "B44%2F", "slkPct1Tok", "%26ok%3D1"),
+        _join(
+            "?u=https%3A%2F%2Fhooks.", "slack", ".com%2F", "services%2F", "T33%2F", "B44%2F", "slkPct1Tok", "%26ok%3D1"
+        ),
         ["T33", "B44", "slkPct1Tok"],
     ),
     (
         "slk_hook_pct2",
-        _join("?u=https%253A%252F%252Fhooks.", "slack", ".com%252F", "services%252F", "T55%252F", "B66%252F", "slkPct2"),
+        _join(
+            "?u=https%253A%252F%252Fhooks.", "slack", ".com%252F", "services%252F", "T55%252F", "B66%252F", "slkPct2"
+        ),
         ["T55", "B66", "slkPct2"],
     ),
     (
@@ -747,6 +751,101 @@ SECRET_PROBES: list[tuple[str, str, list[str]]] = [
         _join('{"err": "Hawk id=\\"', "stHawkId4", '\\", mac=\\"', "stHawkMac4", '\\""}'),
         ["stHawkId4", "stHawkMac4"],
     ),
+    ("uri_proto_rel_bare", _join("//u:", "prPw1", "@evil.example.test/p"), ["prPw1", "u:"]),
+    ("uri_proto_rel_prose", _join("see //u:", "prPw2", "@evil.example.test/p"), ["prPw2"]),
+    ("uri_proto_rel_no_path", _join("//u:", "prPw3", "@evil.example.test"), ["prPw3"]),
+    ("uri_proto_rel_quoted", _join("'//u:", "prPw4", "@evil.example.test/p'"), ["prPw4"]),
+    ("uri_proto_rel_pct1_lc", _join("%2f%2fu%3a", "prPw5", "%40evil.example.test%2fp"), ["prPw5"]),
+    ("uri_proto_rel_pct2_lc", _join("%252f%252fu%253a", "prPw6", "%2540evil.example.test"), ["prPw6"]),
+    ("bare_u_p_host_plain", _join("u:", "bhPw1", "@host.example.test"), ["bhPw1", "u:"]),
+    ("bare_u_p_host_path", _join("err u:", "bhPw2", "@host.example.test/p"), ["bhPw2"]),
+    ("bare_u_p_host_port", _join("u:", "bhPw3", "@db.example.test:5432"), ["bhPw3"]),
+    ("bare_u_p_host_pct1", _join("u%3A", "bhPw4", "%40host.example.test"), ["bhPw4"]),
+    ("bare_u_p_host_pct2", _join("u%253A", "bhPw5", "%2540host.example.test"), ["bhPw5"]),
+    ("bare_u_p_host_localhost", _join("u:", "bhPw6", "@localhost:5432"), ["bhPw6"]),
+    ("bare_u_p_host_ipv6", _join("u:", "bhPw7", "@[::1]:5432"), ["bhPw7"]),
+    ("bare_u_p_host_mailto_colon", _join("mailto:alice:", "bhPw8", "@example.com"), ["bhPw8"]),
+    ("q_code_first", _join("https://example.com/cb?code=", "qc1", "&state=1"), ["qc1"]),
+    ("q_code_amp", _join("https://example.com/cb?a=1&code=", "qc2"), ["qc2"]),
+    ("q_code_pct1", _join("https://example.com/cb%3Fcode%3D", "qc3"), ["qc3"]),
+    ("q_code_pct2", _join("https://example.com/cb%253Fcode%253D", "qc4"), ["qc4"]),
+    (
+        "q_next_pct1_api_key",
+        _join("https://example.com/?next=https%3A%2F%2Fhost%2F%3Fapi_key%3D", "qnp1", "%26ok%3D1"),
+        ["qnp1"],
+    ),
+    (
+        "q_next_pct1_code",
+        _join("https://example.com/?next=https%3A%2F%2Fhost%2F%3Fcode%3D", "qnp2", "%26ok%3D1"),
+        ["qnp2"],
+    ),
+    (
+        "q_next_pct1_nested_pct2",
+        _join(
+            "https://example.com/?next=https%3A%2F%2Fhost%2F%3Fnext%3Dhttps%253A%252F%252Fu%253A",
+            "qnp3",
+            "%2540evil.example.test",
+        ),
+        ["qnp3"],
+    ),
+    (
+        "q_next_pct1_lc",
+        _join("https://example.com/?next=https%3a%2f%2fu%3a", "qnp4", "%40evil.example.test%2fp"),
+        ["qnp4"],
+    ),
+    (
+        "q_next_pct2_api_key",
+        _join("https://example.com/?next=https%253A%252F%252Fhost%252F%253Fapi_key%253D", "qnp5", "%2526ok%253D1"),
+        ["qnp5"],
+    ),
+    (
+        "q_next_pct2_code",
+        _join("https://example.com/?next=https%253A%252F%252Fhost%252F%253Fcode%253D", "qnp6", "%2526ok%253D1"),
+        ["qnp6"],
+    ),
+    ("bare_q_enc_1_api_key", _join("%3Fapi_key%3D", "bqEnc1"), ["bqEnc1"]),
+    ("bare_q_enc_1_code", _join("%3Fcode%3D", "bqEnc2"), ["bqEnc2"]),
+    ("bare_q_enc_1_session_id", _join("%3Fsession_id%3D", "bqEnc3"), ["bqEnc3"]),
+    ("bare_q_enc_1_api_dash", _join("%3Fapi-key%3D", "bqEnc4"), ["bqEnc4"]),
+    ("bare_q_enc_1_semi", _join("x%3Bapi_key%3D", "bqEnc5"), ["bqEnc5"]),
+    ("bare_q_enc_1_lc", _join("%3fapi_key%3d", "bqEnc6"), ["bqEnc6"]),
+    ("pfx_xai_key", _join("err ", "xa", "i-", "1234567890abcdef123456"), ["1234567890abcdef123456"]),
+    (
+        "pfx_discord_m",
+        _join("tok ", "MTIzNDU2Nzg5MDEyMzQ1Njc4", ".", "AbCdEf", ".", "1234567890abcdef1234567890abc"),
+        ["1234567890abc"],
+    ),
+    (
+        "pfx_discord_o",
+        _join("tok ", "OTIzNDU2Nzg5MDEyMzQ1Njc4", ".", "AbCdEf", ".", "9876543210fedcba9876543210xyz"),
+        ["9876543210fedcba9876543210xyz"],
+    ),
+    ("auth_quoted_inner_bearer_dq", _join('Authorization: Bearer "', "aqi1", '"'), ["aqi1"]),
+    ("auth_quoted_inner_basic_dq", _join('Authorization: Basic "', "aqi2", '"'), ["aqi2"]),
+    ("auth_quoted_inner_bearer_sq", _join("Authorization: Bearer '", "aqi3", "'"), ["aqi3"]),
+    ("auth_quoted_inner_cookie_dq", _join('Cookie: sid="', "aqi4", '"'), ["aqi4"]),
+    ("auth_quoted_inner_red_smug", _join('Authorization: Bearer [REDACTED] "', "aqi5", '"'), ["aqi5"]),
+    (
+        "auth_quoted_inner_json_esc",
+        _join('{"err": "HTTP 401 Authorization: Bearer \\"', "aqi6", '\\"", "ok": 1}'),
+        ["aqi6"],
+    ),
+    ("bearer_dquote_tok_plain", _join('Bearer "', "bdt1", '"'), ["bdt1"]),
+    ("bearer_dquote_tok_err", _join('err Bearer "', "bdt2", '"'), ["bdt2"]),
+    ("bearer_squote_tok_err", _join("err Bearer '", "bdt3", "'"), ["bdt3"]),
+    ("bearer_dquote_tok_esc", _join('err Bearer \\"', "bdt4", '\\"'), ["bdt4"]),
+    ("basic_dquote_tok_err", _join('err Basic "', "bdt5", '"'), ["bdt5"]),
+    ("cli_token_flag_sp", _join("curl --token ", "ctf1"), ["ctf1"]),
+    ("cli_token_flag_eq", _join("curl --token=", "ctf2"), ["ctf2"]),
+    ("cli_token_flag_dq", _join('curl --token "', "ctf3", '"'), ["ctf3"]),
+    ("cli_token_flag_sq", _join("curl --token='", "ctf4", "'"), ["ctf4"]),
+    ("cli_api_key_eq_dash", _join("tool --api-key=", "cake1"), ["cake1"]),
+    ("cli_api_key_sp_dash", _join("tool --api-key ", "cake2"), ["cake2"]),
+    ("cli_api_key_eq_under", _join("tool --api_key=", "cake3"), ["cake3"]),
+    ("cli_api_key_eq_dq", _join('tool --api-key="', "cake4", '"'), ["cake4"]),
+    ("cli_access_token_eq", _join("tool --access-token=", "cake5"), ["cake5"]),
+    ("cli_pw_eq", _join("tool --pass", "word=", "cake6"), ["cake6"]),
+    ("bare_api_key_dash_eq", _join("api-key=", "cake7"), ["cake7"]),
 ]
 
 
@@ -1088,6 +1187,19 @@ BENIGN_PROBES = [
     "Hawk auth missing",
     "Authorization required",
     "2026-12-21T02:00:00Z status=active mode=allow",
+    "sip:alice@example.com",
+    "//example.com/@alice",
+    "//example.com:8443/@alice",
+    "https://example.com/?error_code=500",
+    "exit_code=1 status_code=404 code=0",
+    "image:tag@sha256:deadbeef",
+    "12:30@room",
+    "tool --token --verbose",
+    "tool --token -v",
+    "app --api-key-file=/etc/key",
+    "settings --token_dir /tmp",
+    '{"err": "Bearer ", "next": "ok"}',
+    '{"err": "HTTP 401 Authorization: Bearer ", "next": "ok"}',
 ]
 
 
@@ -1248,6 +1360,16 @@ ADVERSARIAL_INPUTS: list[tuple[str, str]] = [
     ("kv_sq_unmatched_50k", "[token=" + "a" + "]" * 50000),
     ("auth_paren_unmatched_50k", "(Authorization: " + "a" + ")" * 50000),
     ("slack_flood_50k", (_join("hooks.", "slack", ".com", "/", "services/") + "a/" * 25000)[:50000]),
+    ("enc_https_bare_at_50k", "https%3A%2F%2F%40" * 2941),
+    ("enc_https_a_at_50k", "https%3A%2F%2Fa%40" * 2777),
+    ("enc_https_nested_50k", "https%3A%2F%2F" * 3571 + "%40h"),
+    ("proto_rel_50k", "//" * 25000 + "@"),
+    ("bare_host_50k", "u:p@a.b " * 6250),
+    ("cli_flag_50k", "--token a " * 5000),
+    ("cli_flag_eq_50k", "--api-key=a " * 4166),
+    ("bearer_dq_unterm_50k", 'Bearer "' + "a" * 50000),
+    ("discord_dot_50k", ("a" * 25 + "." + "b" * 6 + ".") * 1500),
+    ("auth_quote_50k", 'Authorization: Bearer "' + "a" * 50000),
 ]
 
 
@@ -1269,8 +1391,19 @@ def test_adversarial_inputs_linear_time(name: str, payload: str) -> None:
         ("auth_red_sq_2700", "Authorization: [REDACTED]] " * 2700, 0.08),
         ("auth_red_5000", "Authorization: [REDACTED]) " * 5000, 0.08),
         ("50k_query_a1", ("https://example.com/?" + "a=1&" * 12500)[:50000], 0.05),
+        ("enc_https_bare_at_50k", "https%3A%2F%2F%40" * 2941, 0.08),
+        ("enc_https_bare_at_100k", "https%3A%2F%2F%40" * 5882, 0.16),
     ],
-    ids=["auth_red_2700", "auth_red_sp_2700", "auth_red_nl_2700", "auth_red_sq_2700", "auth_red_5000", "50k_query_a1"],
+    ids=[
+        "auth_red_2700",
+        "auth_red_sp_2700",
+        "auth_red_nl_2700",
+        "auth_red_sq_2700",
+        "auth_red_5000",
+        "50k_query_a1",
+        "enc_https_bare_at_50k",
+        "enc_https_bare_at_100k",
+    ],
 )
 def test_auth_red_and_query_tight_latency(name: str, payload: str, limit: float) -> None:
     start = time.perf_counter()
