@@ -710,6 +710,225 @@ def test_sanitizer_bracket_collapse_and_truncate_safe() -> None:
     assert sv._truncate_safe("a" + "e\u0301", 2) == "a"
 
 
+def test_sanitizer_wave2_regressions() -> None:
+    s = _join("SecTok", "9876", "54321")
+    der_rsa_80 = _b64_der("308204be02010030", 80)
+    ppk_v2 = _join("PuTTY-User-", "Key-File-2: ", "ssh-rsa")
+    ppk_v3 = _join("PuTTY-User-", "Key-File-3: ", "ssh-ed25519")
+    priv_lines = _join("Priv", "ate-Lines")
+    priv_mac = _join("Priv", "ate-MAC")
+    argon_salt = _join("Arg", "on2-Salt")
+    age_41 = _join("AGE-", "SEC", "RET-KEY-1", "Q" * 41)
+    age_59 = _join("AGE-", "SEC", "RET-KEY-1", "Q" * 59)
+    age_low = _join("age-", "sec", "ret-key-1", "q" * 58)
+
+    cases: list[tuple[str, str, list[str], list[str]]] = [
+        (
+            "ppk_esc_v2_n",
+            _join(ppk_v2, "\\nEncryption: none\\n", priv_lines, ": 1\\nAAAA", s, "\\n", priv_mac, ": machex1"),
+            [s, "machex1"],
+            ["[REDACTED]"],
+        ),
+        (
+            "ppk_esc_v2_rn",
+            _join(
+                ppk_v2, "\\r\\nEncryption: none\\r\\n", priv_lines, ": 1\\r\\nAAAA", s, "\\r\\n", priv_mac, ": machex2"
+            ),
+            [s, "machex2"],
+            ["[REDACTED]"],
+        ),
+        (
+            "ppk_esc_v2_r",
+            _join(ppk_v2, "\\rEncryption: none\\r", priv_lines, ": 1\\rAAAA", s, "\\r", priv_mac, ": machex3"),
+            [s, "machex3"],
+            ["[REDACTED]"],
+        ),
+        (
+            "ppk_esc_v3_r",
+            _join(
+                ppk_v3,
+                "\\rEncryption: aes256-cbc\\r",
+                argon_salt,
+                ": salt9\\r",
+                priv_lines,
+                ": 1\\rAAAA",
+                s,
+                "\\r",
+                priv_mac,
+                ": machex4",
+            ),
+            [s, "salt9", "machex4"],
+            ["[REDACTED]"],
+        ),
+        (
+            "ppk_esc_v2_n_bad_tail",
+            _join(ppk_v2, "\\nEncryption: none\\n", priv_lines, ": 1\\nAAAA", s, "\\nnot-a-mac-tail"),
+            [s],
+            ["[REDACTED]"],
+        ),
+        (
+            "ppk_esc_v3_r_only",
+            _join(ppk_v3, "\\rEncryption: none\\r", priv_lines, ": 1\\rAAAA", s),
+            [s],
+            ["[REDACTED]"],
+        ),
+        (
+            "ppk_esc_quoted",
+            _join('"', priv_lines, ": 1\\nAAAA", s, "\\n", priv_mac, ': machex5"'),
+            [s, "machex5"],
+            ["[REDACTED]"],
+        ),
+        ("der_key_80_rsa", f"key={der_rsa_80}", [der_rsa_80[:20]], ["key=[REDACTED]"]),
+        ("der_key_80_generic", _join("key=", "MIIE", "B" * 76), ["B" * 20], ["key=[REDACTED]"]),
+        ("der_key_100_generic", _join("key=", "MIIE", "B" * 96), ["B" * 20], ["key=[REDACTED]"]),
+        ("der_key_80_eq", _join("key=", "MIIE", "B" * 75, "="), ["B" * 20], ["key=[REDACTED]"]),
+        ("der_key_100_eq2", _join("key=", "MIIE", "B" * 94, "=="), ["B" * 20], ["key=[REDACTED]"]),
+        ("age_41", age_41, ["Q" * 20], ["[REDACTED]"]),
+        ("age_59", age_59, ["Q" * 20], ["[REDACTED]"]),
+        ("age_lower", age_low, ["q" * 20], ["[REDACTED]"]),
+        ("digest_standalone", _join("Digest ", 'username="a", ', 'response="', s, '"'), [s], ["Digest [REDACTED]"]),
+        ("digest_unquoted", _join("Digest ", "username=a, ", "response=", s), [s], ["Digest [REDACTED]"]),
+        (
+            "digest_escaped",
+            _join("Digest ", 'username=\\"a\\", ', 'response=\\"', s, '\\"'),
+            [s],
+            ["Digest [REDACTED]"],
+        ),
+        (
+            "dbl_bracket_digest",
+            _join("[[Digest ", 'username="a", ', 'response="', s, '"]]'),
+            [s],
+            ["[[Digest [REDACTED]]]"],
+        ),
+        (
+            "dbl_bracket_auth_digest",
+            _join("[[Author", "ization: Digest ", 'username="a", ', 'response="', s, '"]]'),
+            [s],
+            ["Digest [REDACTED]"],
+        ),
+        ("red_smug_at_slash", _join("[REDACTED]@", s, "/path"), [s], ["[REDACTED]@[REDACTED]/path"]),
+        ("red_smug_at_slash_user", _join("user:[REDACTED]@", s, "/path"), [s], ["[REDACTED]@[REDACTED]/path"]),
+        ("red_smug_slash_at", _join("[REDACTED]/", s, "@example.invalid"), [s], ["[REDACTED]@example.invalid"]),
+        (
+            "red_smug_tok_sp",
+            _join("[REDACTED] ", s, " @example.invalid/path"),
+            [s],
+            ["[REDACTED]@example.invalid/path"],
+        ),
+        ("red_smug_tok_sp_no_slash", _join("[REDACTED] ", s, "@example.invalid"), [s], ["[REDACTED]@example.invalid"]),
+        (
+            "red_smug_tok_sp_uri",
+            _join("https://", "[REDACTED] ", s, " @example.invalid/path"),
+            [s],
+            ["https://[REDACTED]@example.invalid/path"],
+        ),
+        (
+            "red_smug_tok_sp_uri_slash",
+            _join("https://", "[REDACTED] ", s, "/path"),
+            [s],
+            ["https://[REDACTED] [REDACTED]/path"],
+        ),
+        ("dbl_slash_eq_red_sp_tok", _join("//=", "[REDACTED] ", s), [s], ["//=[REDACTED] [REDACTED]"]),
+        (
+            "dbl_slash_eq_red_sp_at",
+            _join("//=", "[REDACTED] ", s, " @example.invalid/p"),
+            [s],
+            ["//[REDACTED]@example.invalid/p"],
+        ),
+        (
+            "eq_dbl_slash_rr_sp",
+            _join("=//", "[REDACTED] ", "[REDACTED] ", s),
+            [s],
+            ["=//[REDACTED] [REDACTED] [REDACTED]"],
+        ),
+        (
+            "eq_dbl_slash_rr_sp_uri",
+            _join("https://=", "[REDACTED] ", "[REDACTED] ", s, " @example.invalid"),
+            [s],
+            ["https://[REDACTED]@example.invalid"],
+        ),
+        (
+            "at_slash_bare_pct_uri",
+            _join("https://", s, "%40example.invalid"),
+            [s],
+            ["https://[REDACTED]%40example.invalid"],
+        ),
+        (
+            "at_slash_bare_pct_uri_dbl",
+            _join("https://", s, "%2540example.invalid"),
+            [s],
+            ["https://[REDACTED]%2540example.invalid"],
+        ),
+        ("at_slash_bare_pct_slash", _join("https://alice/", s, "%40host"), [s], ["https://alice/[REDACTED]%40host"]),
+        ("at_slash_bare_pct_empty_host", _join(s, "%40%2fpath"), [s], ["[REDACTED]%40%2fpath"]),
+        ("at_slash_bare_pct_enc_slash", _join("a%2f", s, "%40host"), [s], ["a%2f[REDACTED]%40host"]),
+        ("at_slash_bare_pct_colon_enc", _join("alice:pw%2f", s, "%40host"), ["pw", s], ["[REDACTED]%40host"]),
+        ("at_slash_bare_raw_empty_host", _join(s, "@/path"), [s], ["[REDACTED]@/path"]),
+        ("at_slash_bare_raw_slash", _join("alice/", s, "@example.invalid"), [s], ["alice/[REDACTED]@example.invalid"]),
+        ("at_slash_bare_raw_dotless", _join(s, "@db/path"), [s], ["[REDACTED]@[REDACTED]/path"]),
+        (
+            "cli_u_spaced_colon",
+            _join("curl ", "-u ", "alice: ", s, " https://example.invalid"),
+            [s, "alice"],
+            ["-u [REDACTED] https://example.invalid"],
+        ),
+        ("cli_u_spaced_both", _join("curl ", "-u ", "alice : ", s), [s, "alice"], ["-u [REDACTED]"]),
+        ("cli_u_spaced_quoted", _join("curl ", "-u ", "alice: ", '"', s, '"'), [s, "alice"], ["-u [REDACTED]"]),
+        (
+            "cli_u_spaced_unclosed",
+            _join("curl ", "-u ", "alice: ", '"', s, "\nnext"),
+            [s, "alice"],
+            ["-u [REDACTED]\nnext"],
+        ),
+        ("cli_u_spaced_tool_colon", _join("tool ", "-u ", "alice: ", s), [s, "alice"], ["-u [REDACTED]"]),
+        (
+            "cli_u_prefixed_cmd",
+            _join("sudo ", "curl ", "-u ", s, " https://example.invalid"),
+            [s],
+            ["sudo curl -u [REDACTED]"],
+        ),
+        ("cli_u_unclosed_quote", _join("curl ", "-u ", '"', s), [s], ['"[REDACTED]']),
+        ("cli_long_unclosed_quote", _join("tool --", "pass", "word=", '"', s), [s], ['"[REDACTED]']),
+        (
+            "cli_u_empty_pw_url",
+            _join("curl ", "-u ", "alice: ", "https://example.invalid"),
+            ["alice"],
+            ["-u [REDACTED]: https://example.invalid"],
+        ),
+        ("colon_dbl_open_yaml", _join("tok", "en: ", '"', s), [s], ['"[REDACTED]']),
+        ("colon_dbl_open_json", _join('"', "tok", 'en": ', '"', s), [s], ['"[REDACTED]']),
+        ("colon_dbl_open_esc_json", _join('\\"', "tok", 'en\\":\\"', s), [s], ['\\"[REDACTED]']),
+        ("colon_dbl_open_esc_nl", _join("tok", "en: ", '"', s, "\\r\\nnext"), [s], ['"[REDACTED]\\r\\nnext']),
+        ("eq_dbl_open_env", _join("API_", "TOK", "EN=", '"', s), [s], ['"[REDACTED]']),
+        ("trail_cli_colon", _join("curl ", "-u ", "u1:p1", ": next"), ["p1"], ["-u [REDACTED]: next"]),
+        ("trail_cli_pipe", _join("curl ", "-u ", "u1:p1", "|next"), ["p1"], ["-u [REDACTED]|next"]),
+    ]
+
+    for name, raw, forbidden, required in cases:
+        once = sv._sanitize_diag(raw)
+        twice = sv._sanitize_diag(once)
+        for bad in forbidden:
+            assert bad not in once, f"{name}: leaked {bad!r} in {once!r}"
+        for req in required:
+            assert req in once, f"{name}: missing {req!r} in {once!r}"
+        assert "\r" not in once, f"{name}: CR remained in {once!r}"
+        assert twice == once, f"{name}: not idempotent ({once!r} != {twice!r})"
+
+    benign_extra = [
+        _join("key=", "MIIE", "B" * 75),  # 79 non-IBA chars
+        "//=[REDACTED] tailKeep",
+        "//=[REDACTED] next",
+        "sha256 digest mismatch",
+        "https://[REDACTED] HTTP/1.1",
+        "https://[REDACTED] https://example.invalid",
+        "next=//example.invalid/path",
+        "https://[REDACTED] returned 403",
+        "TOKEN_TTL=3600 max_tokens=100",
+    ]
+    for sample in benign_extra:
+        assert sv._sanitize_diag(sample) == sample, f"over-redacted benign sample: {sample!r}"
+
+
 def test_sanitizer_timing_under_50ms_at_50k() -> None:
     payloads = {
         "brackets": "[" * 50000,
@@ -719,9 +938,19 @@ def test_sanitizer_timing_under_50ms_at_50k() -> None:
         "pct40_rep": "a%40" * 12500,
         "pct2540_rep": "a%2540" * 8333,
         "pct_mixed_rep": "a@b%40c%2540" * 4166,
+        "pct_mixed_50k": "https://" + "%252f%2540" * 5000 + "example.com",
+        "enc2_https_rep_2630": "https://%253a%2540" * 2630,
+        "https_ats_sp_50k": "https://" + "@ " * 25000,
+        "colon_dbl_open_50k": 'token: "' * 6250,
+        "colon_dbl_uncl_50k": 'token: "' + "a" * 50000,
+        "eq_dbl_open_50k": 'TOKEN="' * 7142,
+        "red_sp_at_50k": " " * 25000 + "@ " * 12500,
+        "red_rep_50k": "https://=[REDACTED] " * 2500,
+        "key_rep_50k": "key=" * 12500,
+        "digest_rep_50k": 'Digest username="a", ' * 2380,
         "scheme_rep": "https://" * 6250,
         "escaped_quotes": ('\\"' + '\\\\\\"') * 8000,
-        "cli_u_rep": "curl -u a " * 5000,
+        "cli_u_rep": _join("curl ", "-u ", "a ") * 5000,
         "ansi_csi": "\x1b[" + "1;" * 24998 + "m",
         "ansi_osc_unterm": "\x1b]0;" + "x" * 49996,
         "plain_mixed": "rc=0 path=/usr/bin/sshd ok:true " * 1600,
