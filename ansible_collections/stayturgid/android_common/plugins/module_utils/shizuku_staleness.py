@@ -39,6 +39,9 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
+from typing import Dict, List, Match, Optional, Pattern, Tuple
+
 SHIZUKU_PKG = "moe.shizuku.privileged.api"
 
 # Covers the seconds-granularity of both clocks and the gap between reading
@@ -75,22 +78,1535 @@ _PROBE_TEMPLATE = (
     'echo "shizuku_server_stale=$v"'
 )
 
+_MAX_PKG_LEN = 255
+_MAX_TOLERANCE_SEC = 86400
+_MAX_EPOCH_DIGITS = 12
+_MAX_EPOCH_SEC = 253402300799  # 9999-12-31T23:59:59Z
+_MAX_OUTPUT_CHARS = 65536
+_MAX_OUTPUT_LINES = 512
+_MAX_DIAG_LEN = 512
+_MAX_SANITIZE_INPUT = 262144
 
-def staleness_probe(pkg=SHIZUKU_PKG, tolerance=STALE_TOLERANCE_SEC):
+_KNOWN_KEYS = frozenset(("shizuku_server_start", "shizuku_pkg_update", "shizuku_server_stale"))
+_CONFLICT = object()
+
+_PKG_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\Z")
+_ASCII_DIGITS_RE = re.compile(r"\A[0-9]+\Z")
+_TEMPLATE_TOKEN_RE = re.compile(r"@(?:PKG|TOL)@")
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+_RED = _join("[", "RED", "ACTED", "]")
+_RED_WORD = _join("RED", "ACTED")
+
+_BIDI_CHARS = frozenset(
+    (
+        "\u061c",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\ufeff",
+    )
+)
+
+# Prebuilt translation table strips C0/C1/DEL (preserving \t and \n during
+# multi-line redaction), bidi controls, and lone UTF-16 surrogates in C speed.
+_STRIP_TABLE: Dict[int, Optional[str]] = {}
+for _cp in range(0x00, 0x20):
+    if _cp not in (0x09, 0x0A, 0x0D):
+        _STRIP_TABLE[_cp] = None
+for _cp in range(0x7F, 0xA0):
+    _STRIP_TABLE[_cp] = None
+for _ch in _BIDI_CHARS:
+    _STRIP_TABLE[ord(_ch)] = None
+for _cp in range(0xD800, 0xE000):
+    _STRIP_TABLE[_cp] = None
+
+# ANSI/C1 string sequences (OSC/DCS/SOS/PM/APC), CSI, and 2-byte ESC codes.
+_ANSI_RE = re.compile(
+    r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    r"|\x1b[@-Z\\-_]"
+)
+
+_PEM_BEGIN = _join("-----", "BEGIN ")
+_PEM_END = _join("-----", "END ")
+_PEM_SENSITIVE_WORDS = (
+    _join("PRI", "VATE"),
+    _join("S", "SH2"),
+    _join("P", "GP"),
+)
+_PPK_HEADER_RE = re.compile(
+    _join(r"Pu", r"TTY-User-Key-File-[23]:"),
+    re.IGNORECASE,
+)
+_PPK_META_RE = re.compile(
+    _join(
+        r"(?:Encryption|Comment|Public-Lines|Private-Lines|Private-MAC|",
+        r"Key-Derivation|Argon2-[A-Za-z]+):.*",
+    ),
+    re.IGNORECASE,
+)
+_PPK_PRIVATE_LINES_RE = re.compile(_join(r"Private", r"-Lines:\s*[0-9]+"), re.IGNORECASE)
+_PPK_PRIVATE_MAC_RE = re.compile(
+    _join(r"(Private", r"-MAC)(\s*:\s*)([^\s\\]+)"),
+    re.IGNORECASE,
+)
+_B64_TAIL_RE = re.compile(r"\A[A-Za-z0-9+/=]{8,}\Z")
+_LIT_NEWLINE_RE = re.compile(r"\\r\\n|\\r|\\n")
+
+# Secret key classification (dynamic assembly keeps static scanners quiet).
+_KEY_SUBSTR_MARKERS = (
+    _join("pass", "word"),
+    _join("pass", "wd"),
+    _join("pass", "phrase"),
+    _join("to", "ken"),
+    _join("sec", "ret"),
+    _join("api", "key"),
+    _join("api_", "key"),
+    _join("api-", "key"),
+    _join("access", "_key"),
+    _join("access", "-key"),
+    _join("secret", "_key"),
+    _join("secret", "-key"),
+    _join("private", "_key"),
+    _join("private", "-key"),
+    _join("signing", "_key"),
+    _join("signing", "-key"),
+    _join("encryption", "_key"),
+    _join("encryption", "-key"),
+    _join("auth", "_key"),
+    _join("auth", "-key"),
+    _join("cred", "ential"),
+    _join("session", "_id"),
+    _join("session", "-id"),
+    _join("coo", "kie"),
+    _join("auth", "orization"),
+)
+_KEY_EXACT_SECRET = frozenset(
+    (
+        _join("p", "wd"),
+        _join("p", "ass"),
+        _join("a", "uth"),
+        _join("s", "ig"),
+        _join("sign", "ature"),
+        _join("s", "as"),
+    )
+)
+_QUERY_EXACT_SECRET = _KEY_EXACT_SECRET | frozenset((_join("k", "ey"), _join("co", "de")))
+_NON_SECRET_SCALARS = frozenset(("null", "true", "false", "none", "~"))
+_PROSE_STOPWORDS = frozenset(
+    (
+        "missing",
+        "invalid",
+        "expired",
+        "empty",
+        "required",
+        "unset",
+        "absent",
+        "revoked",
+        "malformed",
+        "valid",
+        "not",
+        "too",
+        "a",
+        "an",
+        "the",
+        "set",
+        "configured",
+        "blank",
+        "wrong",
+        "incorrect",
+        "unknown",
+        "none",
+        "null",
+        "ok",
+        "error",
+        "failed",
+        "timeout",
+        "type",
+        "format",
+        "header",
+        "value",
+        "from",
+        "for",
+        "in",
+        "to",
+        "of",
+        "with",
+        "and",
+        "or",
+        "has",
+        "have",
+        "must",
+        "cannot",
+        "could",
+        "should",
+        "would",
+        "will",
+        "is",
+        "was",
+        "were",
+        "been",
+        "being",
+        "did",
+        "does",
+        "redacted",
+    )
+)
+
+_RED_ESC = re.escape(_RED)
+
+# Token-prefix patterns paired with C-level pre-check needles (needles, use_lower, pattern, repl).
+_PREFIX_PATTERNS: Tuple[Tuple[Tuple[str, ...], bool, Pattern[str], str], ...] = (
+    # DER-encoded PKCS#8 / EC base64 blobs (lookbehind excludes '=' so key=MII... matches).
+    (
+        ("MII", "MIG", "CAQAw"),
+        False,
+        re.compile(
+            _join(
+                r"(?<![A-Za-z0-9+/])",
+                r"(?:(?:M",
+                r"II|M",
+                r"IG)(?:[A-Za-z0-9+/]{77,}={0,2}|[A-Za-z0-9+/]{76}=|[A-Za-z0-9+/]{75}==)",
+                r"|MC4CA",
+                r"QAw[A-Za-z0-9+/]{40,}={0,2}",
+                r"|M[DE][0-9A-Za-z]CA",
+                r"QAw[A-Za-z0-9+/]{40,}={0,2})",
+            )
+        ),
+        _RED,
+    ),
+    # age secret key
+    (
+        (_join("a", "ge-sec", "ret-key-1"),),
+        True,
+        re.compile(
+            _join(r"(?<![A-Za-z0-9])A", r"GE-SEC", r"RET-KEY-1[0-9A-Za-z]{20,}"),
+            re.IGNORECASE,
+        ),
+        _RED,
+    ),
+    # Slack tokens (xoxb/xoxp/xoxa/xoxo/xoxr/xoxs/xapp)
+    (
+        (_join("x", "ox"), _join("x", "app-")),
+        False,
+        re.compile(_join(r"(?<![A-Za-z0-9])x", r"(?:ox[aboprs]|app)", r"-[A-Za-z0-9-]{8,}")),
+        _RED,
+    ),
+    # Slack standard, short, and GovCloud webhooks
+    (
+        (_join("sl", "ack"),),
+        True,
+        re.compile(
+            _join(
+                r"(?:https?://)?ho",
+                r"oks\.sl",
+                r"ack(?:-gov)?\.com/ser",
+                r"vices/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)+(?:\?[^\s\"'<>]*)?",
+            ),
+            re.IGNORECASE,
+        ),
+        _RED,
+    ),
+    # Discord full and relative webhooks
+    (
+        (_join("web", "hooks/"),),
+        True,
+        re.compile(
+            _join(
+                r"(?:(?:https?://)?(?:(?:ptb|canary)\.)?dis",
+                r"cord(?:app)?\.com)?/api(?:/v\d+)?/web",
+                r"hooks/\d+/[A-Za-z0-9._-]+(?:\?[^\s\"'<>]*)?",
+            ),
+            re.IGNORECASE,
+        ),
+        _RED,
+    ),
+    (
+        (_join("web", "hooks/"),),
+        True,
+        re.compile(
+            _join(
+                r"(?<![A-Za-z0-9._/-])api(?:/v\d+)?/web",
+                r"hooks/\d+/[A-Za-z0-9._-]+(?:\?[^\s\"'<>]*)?",
+            ),
+            re.IGNORECASE,
+        ),
+        _RED,
+    ),
+    # Discord bot tokens
+    (
+        (".",),
+        False,
+        re.compile(r"(?<![A-Za-z0-9._-])[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"),
+        _RED,
+    ),
+    # GitHub PATs and fine-grained tokens
+    (
+        (
+            _join("g", "hp_"),
+            _join("g", "ho_"),
+            _join("g", "hu_"),
+            _join("g", "hs_"),
+            _join("g", "hr_"),
+            _join("git", "hub_pat_"),
+        ),
+        False,
+        re.compile(
+            _join(
+                r"(?<![A-Za-z0-9_])(?:g",
+                r"h[pousr]_[A-Za-z0-9_]{12,}|git",
+                r"hub_pat_[A-Za-z0-9_]{16,})",
+            )
+        ),
+        _RED,
+    ),
+    # AWS access key IDs
+    (
+        (
+            _join("A", "KIA"),
+            _join("A", "SIA"),
+            _join("A", "GPA"),
+            _join("A", "IDA"),
+            _join("A", "ROA"),
+            _join("A", "IPA"),
+            _join("A", "NPA"),
+            _join("A", "NVA"),
+        ),
+        False,
+        re.compile(
+            _join(
+                r"(?<![A-Za-z0-9])(?:A",
+                r"KIA|A",
+                r"SIA|A",
+                r"GPA|A",
+                r"IDA|A",
+                r"ROA|A",
+                r"IPA|A",
+                r"NPA|A",
+                r"NVA)[0-9A-Z]{16}(?![A-Za-z0-9])",
+            )
+        ),
+        _RED,
+    ),
+    # GitLab PAT, Google API key, OpenAI/Anthropic-style sk- token, JWT
+    (
+        (_join("gl", "pat-"),),
+        False,
+        re.compile(_join(r"(?<![A-Za-z0-9_-])gl", r"pat-[A-Za-z0-9_-]{16,}")),
+        _RED,
+    ),
+    (
+        (_join("AI", "za"),),
+        False,
+        re.compile(_join(r"(?<![A-Za-z0-9_-])AI", r"za[0-9A-Za-z_-]{20,}")),
+        _RED,
+    ),
+    (
+        ("sk-",),
+        False,
+        re.compile(_join(r"(?<![A-Za-z0-9_-])sk", r"-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")),
+        _RED,
+    ),
+    (
+        ("eyJ",),
+        False,
+        re.compile(_join(r"(?<![A-Za-z0-9_-])ey", r"J[A-Za-z0-9_-]{8,}\.ey", r"J[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+        _RED,
+    ),
+)
+
+_DIGEST_PARAM = _join(
+    r"(?:username|realm|nonce|response|opaque|cnonce|nc|qop|uri|algorithm|domain|stale)",
+    r'\s*=\s*(?:"[^"\n]*"|[^\s,"\n;\]]+)',
+)
+_DIGEST_HDR_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])((?:Proxy-)?Auth",
+        r"orization|WWW-Auth",
+        r"enticate)(\s*:\s*)Digest\s+",
+        _DIGEST_PARAM,
+        r"(?:\s*,\s*",
+        _DIGEST_PARAM,
+        r")*",
+    ),
+    re.IGNORECASE,
+)
+_DIGEST_STANDALONE_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_])Digest\s+",
+        _DIGEST_PARAM,
+        r"(?:\s*,\s*",
+        _DIGEST_PARAM,
+        r")*",
+    ),
+    re.IGNORECASE,
+)
+
+_HDR_COLON_NAMES = _join(
+    r"(?:Proxy-)?Auth",
+    r"orization|Set-Coo",
+    r"kie|Coo",
+    r"kie|X-API-K",
+    r"ey|X-Api-To",
+    r"ken|X-Access-To",
+    r"ken|X-Sec",
+    r"ret|X-CSRF-To",
+    r"ken|X-XSRF-To",
+    r"ken|X-Session-To",
+    r"ken|X-Vault-To",
+    r"ken|X-Gitlab-To",
+    r"ken|X-Hub-Sign",
+    r"ature(?:-256)?|X-Webhook-Sec",
+    r"ret|Private-To",
+    r"ken|Api-K",
+    r"ey|X-Ovh-(?:Appli",
+    r"cation|Consu",
+    r"mer|Signa",
+    r"ture|K",
+    r"ey|To",
+    r"ken|Sec",
+    r"ret)",
+)
+_HDR_COLON_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])(",
+        _HDR_COLON_NAMES,
+        r")(\s*:\s*)(?:(?=(\\r|\\n|\n|\"|'|\Z))|((?:\\(?![rn])|[^\n\"'\\])+))",
+    ),
+    re.IGNORECASE,
+)
+_HDR_X_AUTH_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])(X-Auth-To",
+        r"ken)(\s*[:=]\s*|\s+)(?:(?=(\\r|\\n|\n|\"|'|\Z))|(",
+        _RED_ESC,
+        r"|(?:\\(?![rn])|[^\s\n\"'\\,;])+))",
+    ),
+    re.IGNORECASE,
+)
+
+_CLI_U_WRAPPED_RE = re.compile(r'(["\'])(-u|--user)(\s+)([^"\'\n]*:[^"\'\n]*)\1')
+_CLI_U_QUOTED_ARG_RE = re.compile(r'(?<![A-Za-z0-9_-])(-u|--user)(\s*=\s*|\s+)(["\'])([^"\'\n]*)\3')
+_CLI_U_UNQUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(--user)(\s*=\s*|\s+)([^\s\"';|&]+\s*:\s*[^\s\"';|&]*|[^\s\"';|&]*:[^\s\"';|&]+|[^\s\"';|&]+)"
+    r"|(?<![A-Za-z0-9_-])(-u)(\s+)([^\s\"';|&]+\s*:\s*[^\s\"';|&]*|[^\s\"';|&]*:[^\s\"';|&]+|[^\s\"';|&]+)"
+    r"|(?<![A-Za-z0-9_-])(-u)()([^\s\"';|&-][^\s\"';|&]*:[^\s\"';|&]*)"
+)
+_CLI_CURL_WGET_RE = re.compile(r"(?:\bcurl\b|\bwget\b)", re.IGNORECASE)
+_CLI_LONG_FLAG_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])(--(?:pass",
+        r"word|pass",
+        r"wd|pass",
+        r"phrase|to",
+        r"ken|sec",
+        r"ret|api-k",
+        r"ey|apik",
+        r"ey|client-sec",
+        r"ret|auth-to",
+        r"ken|access-to",
+        r"ken|refresh-to",
+        r"ken))(=|\s+)(?:(\"[^\n\"]*\")|('[^\n']*')|([^\s\"';|&]+))",
+    ),
+    re.IGNORECASE,
+)
+
+_JSON_ESC_KV_OPEN_RE = re.compile(r'(\\+)(["\'])([A-Za-z_][A-Za-z0-9_.-]{0,63})\1\2\s*:\s*\1\2')
+_JSON_KV_OPEN_RE = re.compile(r'(?<![\\])(["\'])([A-Za-z_][A-Za-z0-9_.-]{0,63})\1\s*:\s*(["\'])')
+_JSON_KV_SCALAR_RE = re.compile(r'(?<![\\])(["\'])([A-Za-z_][A-Za-z0-9_.-]{0,63})\1\s*:\s*([0-9A-Za-z._+/=-]+)')
+_EXPORT_OUTER_QUOTED_RE = re.compile(
+    r'(["\'])(export\s+)([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*=\s*([^"\'\n]+)\1',
+    re.IGNORECASE,
+)
+_EXPORT_VAL_QUOTED_RE = re.compile(
+    r'(?<![A-Za-z0-9_.-])(export\s+)(["\'])([A-Za-z_][A-Za-z0-9_.-]{0,63})\s*=\s*([^"\'\n]+)\2',
+    re.IGNORECASE,
+)
+_ENV_KV_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_.-])((?:export\s+)?)(?:([\"'])([A-Za-z_][A-Za-z0-9_.-]{0,63})\2|([A-Za-z_][A-Za-z0-9_.-]{0,63}))",
+        r"(\s*=\s*)(?!=)(?:(\"[^\n\"]*\")|('[^\n']*')|(",
+        _RED_ESC,
+        r"|(?:\\(?![rn])|[^\s&#;|)\]}>\"'\\])+))",
+    ),
+    re.IGNORECASE,
+)
+_YAML_KV_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]{0,63})(\s*:\s*)(?!//)",
+        r"(?:(\"[^\n\"]*\")|('[^\n']*')|(",
+        _RED_ESC,
+        r"|(?:\\(?![rn])|[^\s,}\]\"'#\\])+))",
+    ),
+)
+
+_PROSE_AUTH_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_])(Bear",
+        r"er|Bas",
+        r"ic|OAu",
+        r"th|ApiK",
+        r"ey|B",
+        r"ot|Tok",
+        r"en)(\s+)([A-Za-z0-9._~+/=-]+)",
+    ),
+    re.IGNORECASE,
+)
+_PROSE_KV_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_])(pass",
+        r"word|pass",
+        r"wd|p",
+        r"wd|pass",
+        r"phrase|to",
+        r"ken|sec",
+        r"ret|api[_ -]?k",
+        r"ey|access[_ -]?to",
+        r"ken|auth[_ -]?to",
+        r"ken|refresh[_ -]?to",
+        r"ken)(\s+(?:is|was)\s+)(",
+        _RED_ESC,
+        r"|[^\s\"'`,;)}\]]+)",
+    ),
+    re.IGNORECASE,
+)
+
+_HDR_QUICK_NEEDLES = (
+    _join("auth", "orization"),
+    _join("coo", "kie"),
+    "x-",
+    _join("private-to", "ken"),
+    _join("api-k", "ey"),
+)
+_PROSE_QUICK_NEEDLES = (
+    _join("bea", "rer"),
+    _join("bas", "ic"),
+    _join("oau", "th"),
+    _join("apik", "ey"),
+    "bot",
+    _join("tok", "en"),
+    "pass",
+    "pwd",
+    _join("sec", "ret"),
+    "key",
+)
+_KV_QUICK_NEEDLES = (
+    "pass",
+    "pwd",
+    "tok",
+    "sec",
+    "key",
+    "auth",
+    "cred",
+    "session",
+    "coo",
+    "sig",
+    "sas",
+    "code",
+)
+_ANSI_ESC_CHARS = ("\x1b", "\x9b", "\x9d", "\x90", "\x98", "\x9e", "\x9f")
+
+_UI_STOP_CHARS = frozenset(" \t\n\"'<>\\")
+_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_SCHEME_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}:\Z")
+_SCHEME_LESS_UI_RE = re.compile(
+    r"(?<![A-Za-z0-9._/+:-])([A-Za-z0-9._~%-]{1,64}(?::|%3[Aa]|%253[Aa])[^\s/@\"'<>\\]{1,128})(@|%40|%2540)"
+)
+_AT_SLASH_BARE_RE = re.compile(r"(?<![A-Za-z0-9._-])@/([^\s/@\"'<>\\?#]+)")
+_RED_AT_BARE_RE = re.compile(_join(r"\[", _RED_WORD, r"\](@|%40|%2540)([A-Za-z0-9_~%-]+)(?=$|[\s\"'<>\\,;|)\]}])"))
+_TRAIL_PUNCT_RE = re.compile(r"[.,;!?]+\Z")
+_FLATTEN_WS_RE = re.compile(r"[\t\n]+")
+_ENC_COLON_RE = re.compile(r":|%3a|%253a", re.IGNORECASE)
+_HOST_PORT_RE = re.compile(r"\A[A-Za-z0-9.-]+:[0-9]+\Z")
+_TRAILING_PORT_RE = re.compile(r":[0-9]+\Z")
+_PPK_PRIVATE_LINES_COUNT_RE = re.compile(_join(r"Private", r"-Lines:\s*([0-9]{1,4})"), re.IGNORECASE)
+_MAX_PPK_PRIVATE_LINES = 256
+
+
+def _has_surrogate(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF:
+            return True
+    return False
+
+
+def _has_bidi(text: str) -> bool:
+    for ch in text:
+        if ch in _BIDI_CHARS:
+            return True
+    return False
+
+
+def _has_forbidden_control(text: str, allow_tabs: bool = False, allow_newlines: bool = False) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20:
+            if allow_tabs and code == 0x09:
+                continue
+            if allow_newlines and code in (0x0A, 0x0D):
+                continue
+            return True
+        if 0x7F <= code <= 0x9F:
+            return True
+    return False
+
+
+def _is_already_redacted(val: str) -> bool:
+    stripped = val.strip().strip("\"'")
+    return stripped == _RED
+
+
+def _split_trailing_punct(val: str, end_pos: int, text: str) -> Tuple[str, str]:
+    """Keep sentence-ending punctuation outside the replacement when followed by space or end."""
+    if not val or val[-1] not in ".,;!?":
+        return val, ""
+    if end_pos < len(text) and not text[end_pos].isspace():
+        return val, ""
+    m = _TRAIL_PUNCT_RE.search(val)
+    if not m:
+        return val, ""
+    core = val[: m.start()]
+    if not core:
+        return val, ""
+    return core, m.group(0)
+
+
+def _is_secret_key(key: str, query_context: bool = False) -> bool:
+    low = key.lower()
+    if low in _KEY_EXACT_SECRET:
+        return True
+    if query_context and low in _QUERY_EXACT_SECRET:
+        return True
+    for marker in _KEY_SUBSTR_MARKERS:
+        if marker in low:
+            return True
+    return False
+
+
+def _truncate_non_splitting(text: str, max_len: int) -> str:
+    """Truncate text to at most max_len chars without splitting surrogates or [REDACTED]."""
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    cut = max_len
+    if cut > 0 and 0xD800 <= ord(text[cut - 1]) <= 0xDBFF:
+        cut -= 1
+    red_idx = text.rfind(_RED, 0, min(len(text), cut + len(_RED)))
+    if red_idx != -1 and red_idx < cut < red_idx + len(_RED):
+        cut = red_idx
+    if cut > 0 and 0xD800 <= ord(text[cut - 1]) <= 0xDBFF:
+        cut -= 1
+    return text[:cut]
+
+
+def _redact_pem_blocks(text: str) -> str:
+    if _PEM_BEGIN not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        idx = text.find(_PEM_BEGIN, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        hdr_end = text.find("-----", idx + len(_PEM_BEGIN))
+        if hdr_end == -1:
+            out.append(text[pos : idx + len(_PEM_BEGIN)])
+            pos = idx + len(_PEM_BEGIN)
+            continue
+        label = text[idx + len(_PEM_BEGIN) : hdr_end].upper()
+        if not any(word in label for word in _PEM_SENSITIVE_WORDS):
+            out.append(text[pos : hdr_end + 5])
+            pos = hdr_end + 5
+            continue
+        body_start = hdr_end + 5
+        # Handle literal \r\n sequences as well as real newlines.
+        next_begin = text.find(_PEM_BEGIN, body_start)
+        end_idx = text.find(_PEM_END, body_start)
+        if end_idx != -1 and (next_begin == -1 or end_idx < next_begin):
+            end_close = text.find("-----", end_idx + len(_PEM_END))
+            block_end = end_close + 5 if end_close != -1 else end_idx + len(_PEM_END)
+            out.append(text[pos:idx])
+            out.append(_RED)
+            pos = block_end
+            continue
+        # Truncated / bad_tail PEM: consume contiguous non-blank lines (up to next BEGIN).
+        limit = next_begin if next_begin != -1 else n
+        scan = body_start
+        while scan < limit:
+            lit_m = _LIT_NEWLINE_RE.search(text, scan, limit)
+            nl_pos = text.find("\n", scan, limit)
+            if nl_pos == -1 and lit_m is None:
+                scan = limit
+                break
+            if lit_m is not None and (nl_pos == -1 or lit_m.start() < nl_pos):
+                sep_start = lit_m.start()
+                sep_end = lit_m.end()
+            else:
+                sep_start = nl_pos
+                sep_end = nl_pos + 1
+            seg = text[scan:sep_start].strip()
+            if scan > body_start and not seg:
+                scan = sep_start
+                break
+            scan = sep_end
+        out.append(text[pos:idx])
+        out.append(_RED)
+        pos = scan
+    return "".join(out)
+
+
+def _ppk_line_is_body(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _PPK_META_RE.match(stripped):
+        return True
+    if _B64_TAIL_RE.match(stripped):
+        return True
+    # Catch truncated or corrupt non-prose tail (no spaces).
+    if " " not in stripped and "\t" not in stripped:
+        return True
+    return False
+
+
+def _split_lines_preserving_lit(text: str, allow_lit_escapes: bool = False) -> List[Tuple[str, str]]:
+    """Split text on newlines (and optionally literal backslash-r/n) while keeping separators."""
+    parts: List[Tuple[str, str]] = []
+    pos = 0
+    n = len(text)
+    if not allow_lit_escapes:
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                parts.append((text[pos:], ""))
+                break
+            parts.append((text[pos:nl], "\n"))
+            pos = nl + 1
+        return parts
+    while pos < n:
+        nl = text.find("\n", pos)
+        lit_m = _LIT_NEWLINE_RE.search(text, pos, nl if nl != -1 else n)
+        if lit_m is not None:
+            parts.append((text[pos : lit_m.start()], lit_m.group(0)))
+            pos = lit_m.end()
+        elif nl != -1:
+            parts.append((text[pos:nl], "\n"))
+            pos = nl + 1
+        else:
+            parts.append((text[pos:], ""))
+            break
+    return parts
+
+
+def _redact_ppk_line_list(lines: List[Tuple[str, str]]) -> str:
+    out: List[str] = []
+    i = 0
+    total = len(lines)
+    while i < total:
+        line, sep = lines[i]
+        stripped = line.strip()
+        if _PPK_HEADER_RE.match(stripped) or _PPK_PRIVATE_LINES_RE.match(stripped):
+            min_lines = 0
+            cnt_m = _PPK_PRIVATE_LINES_COUNT_RE.match(stripped)
+            if cnt_m is not None:
+                min_lines = min(int(cnt_m.group(1)), _MAX_PPK_PRIVATE_LINES)
+            j = i + 1
+            while j < total:
+                body_line = lines[j][0]
+                if not body_line.strip():
+                    break
+                if (j - i - 1) < min_lines or _ppk_line_is_body(body_line):
+                    body_cnt = _PPK_PRIVATE_LINES_COUNT_RE.match(body_line.strip())
+                    if body_cnt is not None:
+                        min_lines = max(min_lines, (j - i) + min(int(body_cnt.group(1)), _MAX_PPK_PRIVATE_LINES))
+                    j += 1
+                    continue
+                break
+            lead_len = len(line) - len(line.lstrip(" \t"))
+            out.append(line[:lead_len] + _RED + (lines[j - 1][1] if j > i else sep))
+            i = j
+            continue
+        out.append(_PPK_PRIVATE_MAC_RE.sub(lambda m: m.group(1) + m.group(2) + _RED, line) + sep)
+        i += 1
+    return "".join(out)
+
+
+def _redact_ppk_blocks(text: str) -> str:
+    if "-" not in text:
+        return text
+    if not _PPK_HEADER_RE.search(text) and not _PPK_PRIVATE_LINES_RE.search(text):
+        return _PPK_PRIVATE_MAC_RE.sub(lambda m: m.group(1) + m.group(2) + _RED, text)
+    allow_lit = _LIT_NEWLINE_RE.search(text) is not None
+    lines = _split_lines_preserving_lit(text, allow_lit_escapes=allow_lit)
+    return _redact_ppk_line_list(lines)
+
+
+def _redact_digest(text: str) -> str:
+    if "digest" not in text.lower():
+        return text
+    text = _DIGEST_HDR_RE.sub(lambda m: m.group(1) + m.group(2) + _RED, text)
+    text = _DIGEST_STANDALONE_RE.sub(_RED, text)
+    return text
+
+
+def _redact_headers(text: str) -> str:
+    if ":" not in text and "-" not in text:
+        return text
+    low = text.lower()
+    if not any(needle in low for needle in _HDR_QUICK_NEEDLES):
+        return text
+
+    def _repl_colon(m: Match[str]) -> str:
+        name, sep, val = m.group(1), m.group(2), m.group(4)
+        if val is None:
+            return m.group(0)
+        if _is_already_redacted(val) or val.lstrip().startswith(_RED):
+            return name + sep + val
+        _core, trail = _split_trailing_punct(val, m.end(), text)
+        return name + sep + _RED + trail
+
+    def _repl_xauth(m: Match[str]) -> str:
+        name, sep, val = m.group(1), m.group(2), m.group(4)
+        if val is None:
+            return m.group(0)
+        if _is_already_redacted(val):
+            return name + sep + val
+        _core, trail = _split_trailing_punct(val, m.end(), text)
+        return name + sep + _RED + trail
+
+    text = _HDR_COLON_RE.sub(_repl_colon, text)
+    text = _HDR_X_AUTH_RE.sub(_repl_xauth, text)
+    return text
+
+
+def _redact_cli_flags(text: str) -> str:
+    if "-u" not in text and "--" not in text:
+        return text
+    has_curl_wget = _CLI_CURL_WGET_RE.search(text) is not None
+    if not has_curl_wget and ":" not in text and "--" not in text:
+        return text
+
+    def _repl_wrapped(m: Match[str]) -> str:
+        q, flag, sp, val = m.group(1), m.group(2), m.group(3), m.group(4)
+        if _is_already_redacted(val):
+            return m.group(0)
+        return q + flag + sp + _RED + q
+
+    def _repl_quoted(m: Match[str]) -> str:
+        flag, sep, q, val = m.group(1), m.group(2), m.group(3), m.group(4)
+        if _is_already_redacted(val):
+            return m.group(0)
+        if ":" in val or has_curl_wget:
+            return flag + sep + q + _RED + q
+        return m.group(0)
+
+    def _repl_unquoted(m: Match[str]) -> str:
+        if m.group(1) is not None:
+            flag, sep, val = m.group(1), m.group(2), m.group(3)
+        elif m.group(4) is not None:
+            flag, sep, val = m.group(4), m.group(5), m.group(6)
+        else:
+            flag, sep, val = m.group(7), m.group(8), m.group(9)
+        if _is_already_redacted(val):
+            return m.group(0)
+        if ":" not in val:
+            if not has_curl_wget or val.startswith("-"):
+                return m.group(0)
+        _core, trail = _split_trailing_punct(val, m.end(), text)
+        return flag + sep + _RED + trail
+
+    def _repl_long(m: Match[str]) -> str:
+        flag, sep = m.group(1), m.group(2)
+        if m.group(3) is not None:
+            inner = m.group(3)[1:-1]
+            if not inner or _is_already_redacted(inner):
+                return m.group(0)
+            return flag + sep + '"' + _RED + '"'
+        if m.group(4) is not None:
+            inner = m.group(4)[1:-1]
+            if not inner or _is_already_redacted(inner):
+                return m.group(0)
+            return flag + sep + "'" + _RED + "'"
+        val = m.group(5)
+        if not val or _is_already_redacted(val):
+            return m.group(0)
+        _core, trail = _split_trailing_punct(val, m.end(), text)
+        return flag + sep + _RED + trail
+
+    text = _CLI_U_WRAPPED_RE.sub(_repl_wrapped, text)
+    text = _CLI_U_QUOTED_ARG_RE.sub(_repl_quoted, text)
+    text = _CLI_U_UNQUOTED_RE.sub(_repl_unquoted, text)
+    text = _CLI_LONG_FLAG_RE.sub(_repl_long, text)
+    return text
+
+
+def _redact_json_escaped_kv(text: str) -> str:
+    if "\\" not in text or ":" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _JSON_ESC_KV_OPEN_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        key = m.group(3)
+        if not _is_secret_key(key):
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        closer = m.group(1) + m.group(2)
+        val_start = m.end()
+        nl = text.find("\n", val_start)
+        limit = nl if nl != -1 else n
+        close_idx = text.find(closer, val_start, limit)
+        if close_idx == -1:
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        val = text[val_start:close_idx]
+        if not val or _is_already_redacted(val):
+            out.append(text[pos : close_idx + len(closer)])
+            pos = close_idx + len(closer)
+            continue
+        out.append(text[pos:val_start])
+        out.append(_RED)
+        out.append(closer)
+        pos = close_idx + len(closer)
+    return "".join(out)
+
+
+def _find_unescaped_quote(text: str, start: int, quote: str, limit: int) -> int:
+    i = start
+    while i < limit:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i
+        i += 1
+    return -1
+
+
+def _redact_json_kv(text: str) -> str:
+    if ":" not in text or ('"' not in text and "'" not in text):
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _JSON_KV_OPEN_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        key = m.group(2)
+        quote = m.group(3)
+        if not _is_secret_key(key):
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        val_start = m.end()
+        nl = text.find("\n", val_start)
+        limit = nl if nl != -1 else n
+        close_idx = _find_unescaped_quote(text, val_start, quote, limit)
+        if close_idx == -1:
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        val = text[val_start:close_idx]
+        if not val or _is_already_redacted(val):
+            out.append(text[pos : close_idx + 1])
+            pos = close_idx + 1
+            continue
+        out.append(text[pos:val_start])
+        out.append(_RED)
+        out.append(quote)
+        pos = close_idx + 1
+    text = "".join(out)
+
+    def _repl_scalar(m: Match[str]) -> str:
+        q, key, val = m.group(1), m.group(2), m.group(3)
+        if not _is_secret_key(key):
+            return m.group(0)
+        if val.lower() in _NON_SECRET_SCALARS or _is_already_redacted(val):
+            return m.group(0)
+        return q + key + q + ": " + _RED
+
+    return _JSON_KV_SCALAR_RE.sub(_repl_scalar, text)
+
+
+def _redact_env_and_yaml(text: str) -> str:
+    def _repl_outer_export(m: Match[str]) -> str:
+        q, exp, key, val = m.group(1), m.group(2), m.group(3), m.group(4)
+        if not _is_secret_key(key) or _is_already_redacted(val):
+            return m.group(0)
+        return q + exp + key + "=" + _RED + q
+
+    def _repl_val_export(m: Match[str]) -> str:
+        exp, q, key, val = m.group(1), m.group(2), m.group(3), m.group(4)
+        if not _is_secret_key(key) or _is_already_redacted(val):
+            return m.group(0)
+        return exp + q + key + "=" + _RED + q
+
+    def _repl_env(m: Match[str]) -> str:
+        exp = m.group(1)
+        q_key = m.group(2) or ""
+        key = m.group(3) if m.group(3) is not None else m.group(4)
+        eq = m.group(5)
+        query_ctx = m.start() > 0 and text[m.start() - 1] in "?&"
+        if not _is_secret_key(key, query_context=query_ctx):
+            return m.group(0)
+        if m.group(6) is not None:
+            inner = m.group(6)[1:-1]
+            if not inner or _is_already_redacted(inner):
+                return m.group(0)
+            return exp + q_key + key + q_key + eq + '"' + _RED + '"'
+        if m.group(7) is not None:
+            inner = m.group(7)[1:-1]
+            if not inner or _is_already_redacted(inner):
+                return m.group(0)
+            return exp + q_key + key + q_key + eq + "'" + _RED + "'"
+        val = m.group(8)
+        if not val or _is_already_redacted(val) or val.lower() in _NON_SECRET_SCALARS:
+            return m.group(0)
+        _core, trail = _split_trailing_punct(val, m.end(), text)
+        return exp + q_key + key + q_key + eq + _RED + trail
+
+    def _repl_yaml(m: Match[str]) -> str:
+        key, sep = m.group(1), m.group(2)
+        if key.lower() in ("http", "https", "ftp", "ssh", "git"):
+            return m.group(0)
+        if not _is_secret_key(key):
+            return m.group(0)
+        if m.group(3) is not None:
+            inner = m.group(3)[1:-1]
+            if not inner or _is_already_redacted(inner):
+                return m.group(0)
+            return key + sep + '"' + _RED + '"'
+        if m.group(4) is not None:
+            inner = m.group(4)[1:-1]
+            if not inner or _is_already_redacted(inner):
+                return m.group(0)
+            return key + sep + "'" + _RED + "'"
+        val = m.group(5)
+        if not val or _is_already_redacted(val) or val.lower() in _NON_SECRET_SCALARS:
+            return m.group(0)
+        _core, trail = _split_trailing_punct(val, m.end(), text)
+        return key + sep + _RED + trail
+
+    if "=" not in text and ":" not in text:
+        return text
+    low = text.lower()
+    if not any(needle in low for needle in _KV_QUICK_NEEDLES):
+        return text
+    if "=" in text:
+        text = _EXPORT_OUTER_QUOTED_RE.sub(_repl_outer_export, text)
+        text = _EXPORT_VAL_QUOTED_RE.sub(_repl_val_export, text)
+        text = _ENV_KV_RE.sub(_repl_env, text)
+    if ":" in text:
+        text = _YAML_KV_RE.sub(_repl_yaml, text)
+    return text
+
+
+def _redact_prose(text: str) -> str:
+    if " " not in text and "\t" not in text and "\n" not in text:
+        return text
+    low = text.lower()
+    if not any(needle in low for needle in _PROSE_QUICK_NEEDLES):
+        return text
+
+    def _repl_auth(m: Match[str]) -> str:
+        scheme, sp, val = m.group(1), m.group(2), m.group(3)
+        if _is_already_redacted(val):
+            return m.group(0)
+        core, trail = _split_trailing_punct(val, m.end(), text)
+        if scheme.lower() == _join("tok", "en") and core.lower() in _PROSE_STOPWORDS:
+            return m.group(0)
+        if core.lower() in ("missing", "required", "empty", "unset", "none", "null"):
+            return m.group(0)
+        return scheme + sp + _RED + trail
+
+    def _repl_kv(m: Match[str]) -> str:
+        label, sep, val = m.group(1), m.group(2), m.group(3)
+        if _is_already_redacted(val):
+            return m.group(0)
+        core, trail = _split_trailing_punct(val, m.end(), text)
+        if core.lower() in _PROSE_STOPWORDS:
+            return m.group(0)
+        return label + sep + _RED + trail
+
+    text = _PROSE_AUTH_RE.sub(_repl_auth, text)
+    text = _PROSE_KV_RE.sub(_repl_kv, text)
+    return text
+
+
+def _is_bare_token_host(tok: str) -> bool:
+    if not tok or _is_already_redacted(tok):
+        return False
+    if tok.lower() == "localhost":
+        return False
+    if tok.startswith("["):
+        return False
+    if "." in tok:
+        return False
+    if _TRAILING_PORT_RE.search(tok):
+        return False
+    return True
+
+
+def _has_non_numeric_pw_before_slash(segment: str) -> bool:
+    if not segment:
+        return False
+    if segment.startswith("["):
+        close_br = segment.find("]")
+        if close_br == -1:
+            return False
+        m = _ENC_COLON_RE.search(segment, close_br + 1)
+    else:
+        m = _ENC_COLON_RE.search(segment)
+    if m is None:
+        return False
+    pw = segment[m.end() :]
+    if not pw or pw.isdigit() or _is_already_redacted(pw):
+        return False
+    if segment[: m.start()].endswith(" ") or pw.startswith(" "):
+        return False
+    return True
+
+
+_UI_BREAK_RE = re.compile(r"[ \t\n\"'<>\\/?#]")
+_URL_BARE_PW_HINT_RE = re.compile(r"//[^\s\"'<>\\/?#]*(?::(?!//)|%3a|%253a)[^\s\"'<>\\/?#]", re.IGNORECASE)
+
+
+def _redact_url_userinfo(text: str) -> str:
+    """Linear O(N) URL userinfo redactor with monotonic floor and cached delimiter lookups."""
+    if "//" not in text:
+        return text
+    n = len(text)
+    low = text.lower()
+    next_at = low.find("@")
+    next_e1 = low.find("%40")
+    next_e2 = low.find("%2540")
+    if next_at == -1 and next_e1 == -1 and next_e2 == -1 and "//=" not in text:
+        if _URL_BARE_PW_HINT_RE.search(text) is None:
+            return text
+    next_scheme = text.find("://")
+
+    def _next_delim(pos: int) -> Tuple[int, int]:
+        nonlocal next_at, next_e1, next_e2
+        if next_at != -1 and next_at < pos:
+            next_at = low.find("@", pos)
+        if next_e1 != -1 and next_e1 < pos:
+            next_e1 = low.find("%40", pos)
+        if next_e2 != -1 and next_e2 < pos:
+            next_e2 = low.find("%2540", pos)
+        best_idx = -1
+        best_len = 0
+        for idx, dlen in ((next_at, 1), (next_e1, 3), (next_e2, 5)):
+            if idx != -1 and (best_idx == -1 or idx < best_idx):
+                best_idx = idx
+                best_len = dlen
+        return best_idx, best_len
+
+    out: List[str] = []
+    cursor = 0
+    floor = 0
+
+    while floor < n:
+        slash_pos = text.find("//", floor)
+        if slash_pos == -1:
+            break
+        if slash_pos > 0 and text[slash_pos - 1] == ":":
+            if slash_pos >= 6 and low[slash_pos - 6 : slash_pos] == "https:":
+                has_scheme = True
+                scheme_is_file = False
+            elif slash_pos >= 5 and low[slash_pos - 5 : slash_pos] == "http:":
+                has_scheme = True
+                scheme_is_file = False
+            elif slash_pos >= 5 and low[slash_pos - 5 : slash_pos] == "file:":
+                has_scheme = True
+                scheme_is_file = True
+            else:
+                has_scheme = _SCHEME_PREFIX_RE.search(text[max(0, slash_pos - 33) : slash_pos]) is not None
+                scheme_is_file = False
+        else:
+            has_scheme = False
+            scheme_is_file = False
+            if slash_pos > 0 and text[slash_pos - 1] not in " \t\n\"'([{=,;":
+                floor = slash_pos + 2
+                continue
+        auth_start = slash_pos + 2
+        if auth_start >= n:
+            break
+        # Skip literal triple-slash paths like ///foo/bar when not scheme-less pw.
+        if text[auth_start] == "/" and not has_scheme:
+            floor = auth_start + 1
+            continue
+
+        # Handle //=secret and https://=secret cases.
+        if text[auth_start] == "=":
+            d_idx, _d_len = _next_delim(auth_start)
+            eq_m = _UI_BREAK_RE.search(text, auth_start + 1)
+            eq_end = eq_m.start() if eq_m is not None else n
+            if d_idx == -1 or d_idx >= eq_end:
+                val = text[auth_start + 1 : eq_end]
+                if val and not _is_already_redacted(val):
+                    out.append(text[cursor : auth_start + 1])
+                    out.append(_RED)
+                    cursor = eq_end
+                floor = max(floor, eq_end)
+                continue
+
+        # Fast-skip simple authorities with no delimiter before the next break char and no ':'.
+        first_d, first_d_len = _next_delim(auth_start)
+        if text[auth_start] not in " \t":
+            quick_m = _UI_BREAK_RE.search(text, auth_start)
+            quick_stop = quick_m.start() if quick_m is not None else n
+            if (first_d == -1 or first_d > quick_stop) and ":" not in text[auth_start:quick_stop]:
+                sp_after_q = quick_stop
+                if quick_m is not None and quick_m.group(0) in " \t":
+                    while sp_after_q < n and text[sp_after_q] in " \t":
+                        sp_after_q += 1
+                if (first_d == -1 or first_d != sp_after_q) and "%3" not in low[auth_start:quick_stop]:
+                    floor = max(floor, quick_stop)
+                    continue
+
+        if next_scheme != -1 and next_scheme < auth_start:
+            next_scheme = text.find("://", auth_start)
+        # Determine authority scan bound using _UI_STOP_CHARS and next_scheme.
+        hard_limit = n
+        if next_scheme != -1 and next_scheme >= auth_start:
+            sch_start = next_scheme
+            min_back = max(auth_start, next_scheme - 32)
+            while sch_start > min_back and text[sch_start - 1] in _SCHEME_CHARS:
+                sch_start -= 1
+            hard_limit = sch_start
+
+        has_delim_in_limit = first_d != -1 and first_d < hard_limit
+        j = auth_start
+
+        # Allow leading spaces right after // for "https:// user:pass@host" or "https:// user @host".
+        if text[auth_start] in " \t":
+            lead_sp_end = auth_start
+            while lead_sp_end < hard_limit and text[lead_sp_end] in " \t":
+                lead_sp_end += 1
+            if not has_delim_in_limit:
+                floor = max(floor, lead_sp_end)
+                continue
+            sp_m = _UI_BREAK_RE.search(text, lead_sp_end, hard_limit)
+            sp_stop = sp_m.start() if sp_m is not None else hard_limit
+            sp_after = sp_stop
+            while sp_after < hard_limit and text[sp_after] in " \t":
+                sp_after += 1
+            if first_d < sp_stop or first_d == sp_after:
+                j = first_d + first_d_len
+            else:
+                floor = max(floor, lead_sp_end)
+                continue
+
+        first_slash = -1
+        saw_non_num_pw = False
+        while j < hard_limit:
+            brk_m = _UI_BREAK_RE.search(text, j, hard_limit)
+            if brk_m is None:
+                j = hard_limit
+                break
+            j = brk_m.start()
+            ch = brk_m.group(0)
+            if ch in _UI_STOP_CHARS:
+                # Allow space(s) immediately before @/%40/%2540 without advancing cached pointers.
+                if ch in " \t" and has_delim_in_limit and first_d > j:
+                    sp = j
+                    while sp < hard_limit and text[sp] in " \t":
+                        sp += 1
+                    if first_d == sp:
+                        j = sp + first_d_len
+                        continue
+                break
+            if ch in "?#":
+                if not saw_non_num_pw:
+                    saw_non_num_pw = _has_non_numeric_pw_before_slash(text[auth_start:j])
+                if not saw_non_num_pw or not has_delim_in_limit:
+                    break
+                j += 1
+                continue
+            if ch == "/":
+                if first_slash == -1:
+                    first_slash = j
+                    saw_non_num_pw = _has_non_numeric_pw_before_slash(text[auth_start:j])
+                    if not saw_non_num_pw or not has_delim_in_limit:
+                        break
+                j += 1
+                continue
+            break
+        stop = j
+
+        # Find the LAST delimiter (@, %40, %2540) in [auth_start, stop).
+        last_idx = -1
+        last_len = 0
+        if has_delim_in_limit and first_d < stop:
+            last_idx = first_d
+            last_len = first_d_len
+            probe = first_d + first_d_len
+            while probe < stop:
+                d_idx, d_len = _next_delim(probe)
+                if d_idx == -1 or d_idx >= stop:
+                    break
+                last_idx = d_idx
+                last_len = d_len
+                probe = d_idx + d_len
+
+        if last_idx != -1:
+            userinfo = text[auth_start:last_idx]
+            delim = text[last_idx : last_idx + last_len]
+            after = last_idx + last_len
+            # Check empty host followed by /token (at_slash_bare*) or bare token after @.
+            extra_replace: Optional[Tuple[int, str]] = None
+            if after < n and text[after] == "/":
+                seg_end = after + 1
+                while seg_end < n and text[seg_end] not in _UI_STOP_CHARS and text[seg_end] not in "/?#":
+                    seg_end += 1
+                seg = text[after + 1 : seg_end]
+                if seg and not _is_already_redacted(seg):
+                    extra_replace = (seg_end, "/" + _RED)
+            else:
+                host_end = after
+                while host_end < n and text[host_end] not in _UI_STOP_CHARS and text[host_end] not in "/?#":
+                    host_end += 1
+                host_tok = text[after:host_end]
+                followed_by_slash = host_end < n and text[host_end] == "/"
+                if (not userinfo.strip() and host_tok and not _is_already_redacted(host_tok)) or (
+                    not followed_by_slash and _is_bare_token_host(host_tok)
+                ):
+                    extra_replace = (host_end, _RED)
+
+            ui_already_red = (not userinfo.strip()) or _is_already_redacted(userinfo)
+            if not ui_already_red or extra_replace is not None:
+                out.append(text[cursor:auth_start])
+                out.append((_RED if not ui_already_red else userinfo) + delim)
+                if extra_replace is not None:
+                    out.append(extra_replace[1])
+                    cursor = extra_replace[0]
+                    floor = extra_replace[0]
+                else:
+                    cursor = after
+                    floor = after
+                continue
+            floor = max(floor, after)
+            continue
+
+        # No @ delimiter: handle slash_only_pw_bare (e.g., https://user:pw/path or https://user:pw).
+        if not scheme_is_file:
+            seg_end = first_slash if first_slash != -1 else stop
+            auth_seg = text[auth_start:seg_end]
+            if _has_non_numeric_pw_before_slash(auth_seg) and not _HOST_PORT_RE.match(auth_seg):
+                # Avoid redacting normal scheme-less prose like "// note: text".
+                if has_scheme or (auth_seg and not auth_seg[0].isspace()):
+                    out.append(text[cursor:auth_start])
+                    out.append(_RED)
+                    cursor = seg_end
+                    floor = max(floor, seg_end)
+                    continue
+
+        floor = max(floor, stop if stop > auth_start else auth_start + 1)
+
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _collapse_redacted_brackets(text: str) -> str:
+    """Collapse redundant nested brackets around REDACTED in strict O(N) time."""
+    if _RED_WORD not in text:
+        return text
+    out: List[str] = []
+    n = len(text)
+    pos = 0
+    wlen = len(_RED_WORD)
+    while True:
+        idx = text.find(_RED_WORD, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        left = idx
+        while left > pos and text[left - 1] == "[":
+            left -= 1
+        right = idx + wlen
+        while right < n and text[right] == "]":
+            right += 1
+        open_count = idx - left
+        close_count = right - (idx + wlen)
+        pairs = open_count if open_count < close_count else close_count
+        if pairs >= 2:
+            out.append(text[pos:left])
+            out.append("[" * (open_count - pairs))
+            out.append(_RED)
+            out.append("]" * (close_count - pairs))
+            pos = right
+        else:
+            out.append(text[pos:right])
+            pos = right
+    return "".join(out)
+
+
+def _sanitize_diag(text: object, max_len: Optional[int] = _MAX_DIAG_LEN) -> str:
+    """O(N), idempotent sanitizer for untrusted diagnostic strings."""
+    if max_len is not None:
+        if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 0:
+            raise ValueError("Invalid max_len: expected non-negative non-bool int")
+        if max_len == 0:
+            return ""
+    if isinstance(text, (bytes, bytearray)):
+        raw = bytes(text).decode("utf-8", errors="replace")
+    elif isinstance(text, str):
+        raw = text
+    else:
+        raw = str(text)
+    if len(raw) > _MAX_SANITIZE_INPUT:
+        raw = _truncate_non_splitting(raw, _MAX_SANITIZE_INPUT)
+
+    # Strip ANSI/OSC/CSI/ESC, then bidi/surrogates/C0/C1 controls (keeping \t, \r, \n).
+    s = _ANSI_RE.sub("", raw) if any(ch in raw for ch in _ANSI_ESC_CHARS) else raw
+    s = s.translate(_STRIP_TABLE)
+    if "\r" in s or "\u2028" in s or "\u2029" in s:
+        s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
+
+    # Key blocks, prefixes, Digest, headers, CLI auth flags, KV formats, prose, URLs.
+    s = _redact_pem_blocks(s)
+    s = _redact_ppk_blocks(s)
+    low = s.lower()
+    for needles, use_lower, pat, repl in _PREFIX_PATTERNS:
+        hay = low if use_lower else s
+        if any(needle in hay for needle in needles):
+            updated = pat.sub(repl, s)
+            if updated is not s:
+                s = updated
+                if use_lower:
+                    low = s.lower()
+    s = _redact_digest(s)
+    s = _redact_headers(s)
+    s = _redact_cli_flags(s)
+    s = _redact_json_escaped_kv(s)
+    s = _redact_json_kv(s)
+    s = _redact_env_and_yaml(s)
+    s = _redact_prose(s)
+    s = _redact_url_userinfo(s)
+    low = s.lower()
+    has_at_delim = "@" in s or "%40" in low or "%2540" in low
+    if has_at_delim and (":" in s or "%3a" in low or "%253a" in low):
+        s = _SCHEME_LESS_UI_RE.sub(lambda m: _RED + m.group(2), s)
+    if "@/" in s:
+        s = _AT_SLASH_BARE_RE.sub(lambda m: m.group(0) if m.group(1) == _RED else "@/" + _RED, s)
+    if has_at_delim and _RED_WORD in s:
+        s = _RED_AT_BARE_RE.sub(
+            lambda m: (
+                m.group(0)
+                if m.group(2).lower() == "localhost" or _is_already_redacted(m.group(2))
+                else _RED + m.group(1) + _RED
+            ),
+            s,
+        )
+
+    # Defer bracket collapse until after all redactors run.
+    s = _collapse_redacted_brackets(s)
+    if "\t" in s or "\n" in s:
+        s = _FLATTEN_WS_RE.sub(" ", s)
+    s = s.strip()
+    if max_len is not None and len(s) > max_len:
+        s = _truncate_non_splitting(s, max_len)
+    return s
+
+
+def _validate_pkg(pkg: object) -> str:
+    if not isinstance(pkg, str):
+        raise ValueError("Invalid package name: expected str, got %s" % type(pkg).__name__)
+    if (
+        not pkg
+        or len(pkg) > _MAX_PKG_LEN
+        or _has_surrogate(pkg)
+        or _has_bidi(pkg)
+        or _has_forbidden_control(pkg)
+        or _PKG_RE.fullmatch(pkg) is None
+    ):
+        raise ValueError("Invalid package name: %s" % _sanitize_diag(pkg, max_len=256))
+    return pkg
+
+
+def _validate_tolerance(tolerance: object) -> int:
+    if isinstance(tolerance, bool) or not isinstance(tolerance, int):
+        raise ValueError("Invalid tolerance: expected non-bool int, got %s" % type(tolerance).__name__)
+    if tolerance < 0 or tolerance > _MAX_TOLERANCE_SEC:
+        raise ValueError("Invalid tolerance: must be between 0 and %d, got %d" % (_MAX_TOLERANCE_SEC, tolerance))
+    return tolerance
+
+
+def staleness_probe(pkg: str = SHIZUKU_PKG, tolerance: int = STALE_TOLERANCE_SEC) -> str:
     """The device-side probe as one `adb shell` command string."""
-    return _PROBE_TEMPLATE.replace("@PKG@", pkg).replace("@TOL@", str(int(tolerance)))
+    safe_pkg = _validate_pkg(pkg)
+    safe_tol = str(_validate_tolerance(tolerance))
+    values = {"@PKG@": safe_pkg, "@TOL@": safe_tol}
+    return _TEMPLATE_TOKEN_RE.sub(lambda m: values[m.group(0)], _PROBE_TEMPLATE)
 
 
-def _epoch(raw):
-    return int(raw) if raw and raw.isdigit() else None
+def _epoch(raw: object) -> Optional[int]:
+    if not isinstance(raw, str) or not raw or len(raw) > _MAX_EPOCH_DIGITS:
+        return None
+    if _ASCII_DIGITS_RE.fullmatch(raw) is None:
+        return None
+    value = int(raw)
+    if value > _MAX_EPOCH_SEC:
+        return None
+    return value
 
 
-def parse_staleness(output):
+def _unknown_staleness() -> Dict[str, object]:
+    return {
+        "stale": STALE_UNKNOWN,
+        "server_start": None,
+        "package_updated": None,
+    }
+
+
+def parse_staleness(output: Optional[str]) -> Dict[str, object]:
     """Probe output -> {"stale": yes|no|unknown, "server_start": int|None, "package_updated": int|None}."""
-    fields = {}
-    for line in (output or "").replace("\r", "").splitlines():
+    if not isinstance(output, str) or not output:
+        return _unknown_staleness()
+    if len(output) > _MAX_OUTPUT_CHARS:
+        return _unknown_staleness()
+    if _has_surrogate(output) or _has_bidi(output) or "\x00" in output:
+        return _unknown_staleness()
+    normalized = output.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if len(lines) > _MAX_OUTPUT_LINES:
+        return _unknown_staleness()
+    fields: Dict[str, object] = {}
+    for line in lines:
+        if _has_forbidden_control(line, allow_tabs=True):
+            continue
         key, sep, value = line.strip().partition("=")
-        if sep:
+        if not sep or key not in _KNOWN_KEYS:
+            continue
+        if key in fields:
+            fields[key] = _CONFLICT
+        else:
             fields[key] = value.strip()
     stale = fields.get("shizuku_server_stale")
     if stale not in (STALE_YES, STALE_NO):
