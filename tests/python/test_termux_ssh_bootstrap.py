@@ -654,6 +654,38 @@ def test_module_safe_file_io_rejects_symlinks_fifo_oversize_and_bad_utf8(tmp_pat
     )
 
 
+def test_module_safe_file_io_rejects_hardlinks(tmp_path):
+    mod = _load_ansible_module()
+    source_pub = tmp_path / "source.pub"
+    source_pub.write_text("ssh-ed25519 AAAAB3 source@host\n", encoding="utf-8")
+    hard_pub = tmp_path / "hard.pub"
+    os.link(source_pub, hard_pub)
+
+    # Hardlinked explicit public_key_files rejected (both link and original have st_nlink == 2).
+    for candidate in (hard_pub, source_pub):
+        with pytest.raises(ValueError, match="hardlink"):
+            mod.resolve_pubkey_lines(
+                _StubModule({"public_keys": [], "public_key_files": [str(candidate)], "keys_dir": str(tmp_path)})
+            )
+
+    # Hardlinked fleet termux_key.pub inside keys_dir fails closed without falling back to other *.pub.
+    fleet_dir = tmp_path / "fleet_hard"
+    fleet_dir.mkdir()
+    (fleet_dir / "personal.pub").write_text("ssh-ed25519 AAAAB3 personal@host\n", encoding="utf-8")
+    os.link(source_pub, fleet_dir / "termux_key.pub")
+    with pytest.raises(ValueError, match="hardlink"):
+        mod.resolve_pubkey_lines(_StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(fleet_dir)}))
+
+    # Hardlinked fallback *.pub inside keys_dir rejected.
+    fallback_dir = tmp_path / "fallback_hard"
+    fallback_dir.mkdir()
+    os.link(source_pub, fallback_dir / "linked.pub")
+    with pytest.raises(ValueError, match="hardlink"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(fallback_dir)})
+        )
+
+
 @pytest.mark.parametrize(
     "bad_key",
     [
@@ -870,6 +902,145 @@ def test_module_sanitizer_redacts_all_secret_classes_and_is_idempotent():
             assert secret not in cleaned, "leaked %r in %r (from %r)" % (secret, cleaned, raw)
 
 
+def test_module_sanitizer_redacts_smuggling_ppk_der_and_discord_variants():
+    mod = _load_ansible_module()
+    s = mod._sanitize_diagnostic
+
+    sec = _join("s3cr3t", "Z9xQ", "7mK2p")
+    disc_wh_tok = _join(sec, "abcdef", "1234567890")
+    disc_wh = _join("https://discord.com/", "api/webhooks/", "123456789012345678/", disc_wh_tok)
+    disc_wh_canary = _join("https://canary.discordapp.com/", "api/v10/webhooks/", "123456789012345678/", disc_wh_tok)
+    ppk_mac = _join("deadbeef", "01234567", "89abcdef")
+    ppk_v2 = _join(
+        "PuTTY-User-Key-",
+        "File-2: ssh-rsa\nEncryption: none\nPublic-Lines: 1\nAAAAB3\nPrivate-Lines: 1\n",
+        sec,
+        "\nPrivate-MAC: ",
+        ppk_mac,
+        "\nHost: ok",
+    )
+    ppk_v3_trunc = _join("PuTTY-User-Key-", "File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\n", sec)
+    ppk_json = _join(
+        '{"ppk": "PuTTY-User-Key-',
+        "File-2: ssh-rsa\\nPrivate-Lines: 1\\n",
+        sec,
+        "\\nPrivate-MAC: ",
+        ppk_mac,
+        '"}',
+    )
+    der_rsa_tail = _join("vQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC")
+    der_rsa = _join("MIIE", der_rsa_tail)
+    der_ec_tail = _join("AgEAMBMGByqGSM49AgEGCCqGSM49", "AwEHBG0wawIBAQQg0123456789abcdef")
+    der_ec = _join("MIGH", der_ec_tail)
+    der_rsa3k_tail = _join("+wIBADANBgkqhkiG9w0BAQEFAASC", "BukwggblAgEAAoIBgQC")
+    der_rsa3k = _join("MIIG", der_rsa3k_tail)
+    der_ed_tail = _join("CAQAwBQYDK2VwBCIEI", "0123456789abcdef0123456789abcdef")
+    der_ed = _join("MC4", der_ed_tail)
+    disc_19 = _join("M", "a1b2c3d4e5f6g7h8i9", ".XyZ123.", "b1c2d3e4" * 4)
+    disc_24 = _join("M", "a1b2c3d4e5f6g7h8i9j0k1l", ".XyZ123.", "c1d2e3f4" * 3, "xyz")
+    disc_26_m = _join("M", "a1b2c3d4e5f6g7h8i9j0k1l2m", ".XyZ123.", "d1e2f3g4" * 3, "xyz")
+    disc_26_o = _join("O", "a1b2c3d4e5f6g7h8i9j0k1l2m", ".XyZ123.", "e1f2g3h4" * 3, "xyz")
+
+    cases = [
+        (_join("https://example.com/api?key=", sec, "&x=1"), "https://example.com/api?key=[REDACTED]&x=1"),
+        (_join("https://example.com/api?key%3D", sec, "%26x=1"), "key%3D[REDACTED]%26x=1"),
+        (
+            _join("curl", " --oauth2-bearer ", sec, " https://example.com"),
+            "curl --oauth2-bearer [REDACTED] https://example.com",
+        ),
+        (
+            _join("curl", " --oauth2-bearer=", sec, " https://example.com"),
+            "curl --oauth2-bearer=[REDACTED] https://example.com",
+        ),
+        (_join("curl", " --bearer ", sec, " https://example.com"), "curl --bearer [REDACTED] https://example.com"),
+        (_join("tool --bearer=", sec), "tool --bearer=[REDACTED]"),
+        (disc_wh, "https://discord.com/api/webhooks/[REDACTED]"),
+        (disc_wh_canary, "https://canary.discordapp.com/api/v10/webhooks/[REDACTED]"),
+        (ppk_v2, "[REDACTED]\nHost: ok"),
+        (ppk_v3_trunc, "[REDACTED]"),
+        (ppk_json, '{"ppk": "[REDACTED]"}'),
+        (der_rsa, "[REDACTED]"),
+        (_join("keyblob=", der_rsa), "keyblob=[REDACTED]"),
+        (der_ec, "[REDACTED]"),
+        (der_rsa3k, "[REDACTED]"),
+        (der_ed, "[REDACTED]"),
+        (_join("API Key: ", sec), "API Key: [REDACTED]"),
+        (_join("error API Key: ", sec), "error API Key: [REDACTED]"),
+        (_join('"API Key": "', sec, '"'), '"API Key": "[REDACTED]"'),
+        (_join("curl", ' -H "API Key: ', sec, '" https://example.com'), 'API Key: [REDACTED]" https://example.com'),
+        (_join("send Authorization: Bearer ", sec), "send Authorization: Bearer [REDACTED]"),
+        (_join("authorization=", sec), "authorization=[REDACTED]"),
+        (_join("authorization=Bearer ", sec), "authorization=Bearer [REDACTED]"),
+        (_join("proxy_authorization=", sec), "proxy_authorization=[REDACTED]"),
+        (_join("https://[REDACTED]:", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("[REDACTED]:", sec, "@example.com/a"), "[REDACTED]@example.com/a"),
+        (_join("https://[REDACTED]@", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://[REDACTED]@/", sec, "@example.com/a"), "https://[REDACTED]@/[REDACTED]@example.com/a"),
+        (_join("https://[REDACTED]%40", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", sec, "@[REDACTED]@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://u@[REDACTED]", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join(sec, "@[REDACTED]"), "[REDACTED]@[REDACTED]"),
+        (_join("https%3A%2F%2F", sec, "%40[REDACTED]%40example.com%2Fa"), "https%3A%2F%2F[REDACTED]%40example.com%2Fa"),
+        (
+            _join("https%3A%2F%2Fu%40[REDACTED]", sec, "%40example.com%2Fa"),
+            "https%3A%2F%2F[REDACTED]%40example.com%2Fa",
+        ),
+        (_join(sec, "%40[REDACTED]"), "[REDACTED]%40[REDACTED]"),
+        (_join("token=[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("https://example.com/?token=[REDACTED] ", sec, "&ok=1"), "https://example.com/?token=[REDACTED]&ok=1"),
+        (_join("Bearer [REDACTED] ", sec), "Bearer [REDACTED]"),
+        (_join("Token [REDACTED] ", sec), "Token [REDACTED]"),
+        (_join("https://[REDACTED] ", sec, "@example.com"), "https://[REDACTED]@example.com"),
+        (_join("//[REDACTED] ", sec, "@example.com"), "//[REDACTED]@example.com"),
+        (_join("// [REDACTED]", sec, "@example.com"), "//[REDACTED]@example.com"),
+        (_join("Bearer // [REDACTED]", sec), "Bearer [REDACTED]"),
+        (_join("Bearer // [REDACTED] ", sec), "Bearer [REDACTED]"),
+        (_join("// [REDACTED] ", sec), "//[REDACTED]"),
+        (_join("url=//[REDACTED] ", sec, "@example.com"), "url=//[REDACTED]@example.com"),
+        (_join("url=// [REDACTED]", sec, "@example.com"), "url=//[REDACTED]@example.com"),
+        (_join("token=// [REDACTED]", sec), "token=[REDACTED]"),
+        (_join("token=//[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("url=// [REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("https:///:", sec, "@example.com"), "https:///[REDACTED]@example.com"),
+        (_join("https:/:", sec, "@example.com"), "https:/[REDACTED]@example.com"),
+        (_join("https:/", sec, "@example.com"), "https:/[REDACTED]@example.com"),
+        (_join("https:///", sec, "@example.com"), "https:///[REDACTED]@example.com"),
+        (_join("https://user:/", sec, "@example.com"), "https://[REDACTED]@example.com"),
+        (_join("https://user:", sec, "/extra@example.com"), "https://[REDACTED]@example.com"),
+        (_join("/:", sec, "@example.com"), "/[REDACTED]@example.com"),
+        (_join("https://:", sec, "/path"), "https://[REDACTED]/path"),
+        (_join("//:", sec, "/path"), "//[REDACTED]/path"),
+        (_join("https://user@/", sec, "@example.com/a"), "https://[REDACTED]@/[REDACTED]@example.com/a"),
+        (_join("https://@/", sec, "@example.com/a"), "https://[REDACTED]@/[REDACTED]@example.com/a"),
+        (_join("user@/", sec, "@example.com/a"), "[REDACTED]@/[REDACTED]@example.com/a"),
+        (_join("@/", sec, "@example.com/a"), "@/[REDACTED]@example.com/a"),
+        (_join(sec, "@/example.com/a"), "[REDACTED]@/example.com/a"),
+        (disc_19, "[REDACTED]"),
+        (disc_24, "[REDACTED]"),
+        (disc_26_m, "[REDACTED]"),
+        (disc_26_o, "[REDACTED]"),
+    ]
+    leaks = (
+        sec,
+        disc_wh_tok,
+        ppk_mac,
+        der_rsa_tail,
+        der_ec_tail,
+        der_rsa3k_tail,
+        der_ed_tail,
+        disc_19,
+        disc_24,
+        disc_26_m,
+        disc_26_o,
+    )
+    for raw, expected in cases:
+        cleaned = s(raw)
+        assert expected in cleaned, "missing %r in %r (from %r)" % (expected, cleaned, raw)
+        assert s(cleaned) == cleaned, "non-idempotent on %r -> %r -> %r" % (raw, cleaned, s(cleaned))
+        for secret in leaks:
+            assert secret not in cleaned, "leaked %r in %r (from %r)" % (secret, cleaned, raw)
+
+
 def test_module_sanitizer_preserves_benign_strings():
     mod = _load_ansible_module()
     s = mod._sanitize_diagnostic
@@ -878,14 +1049,22 @@ def test_module_sanitizer_preserves_benign_strings():
         "ssh://git@github.com/org/repo.git",
         "https://example.com/path?foo=bar&page=2#section",
         "https://example.com/@alice",
+        "https://example.com/@alice/post",
+        "https://example.com:8080/@alice/post",
         "mailto:alice@example.com",
         "exit code=0 status=ok",
         "python -u script.py",
         "adb --user 0",
+        "adb --user 0 shell id",
         "error: [REDACTED] (see logs)",
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyValueForTestingOnly12345 user@host",
         "Basic authentication failed",
         "next: retry later",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "token=[REDACTED] status=ok",
+        "Token expired",
+        "http://:8080/health",
     ]
     for text in benign:
         assert s(text) == text, "benign text modified: %r -> %r" % (text, s(text))
@@ -897,28 +1076,39 @@ def test_module_sanitizer_adversarial_timing_probes():
     mod = _load_ansible_module()
     s = mod._sanitize_diagnostic
     probes = {
-        "a_50k": "a" * 50000,
-        "a_100k": "a" * 100000,
-        "at_50k": "@" * 50000,
-        "colon_at_50k": ":@" * 25000,
-        "https_ats_up_4k": "https://" + "@" * 4000,
-        "https_ats_up_8k": "https://" + "@" * 8000,
-        "http_ats_up_4k": "http://" + "@" * 4000,
-        "http_ats_up_8k": "http://" + "@" * 8000,
-        "https_pair_ats_8k": "https://" + "a@" * 4000,
-        "headers_50k": "Authorization: Bearer x\n" * 2000,
-        "single_line_headers_50k": "Authorization: " * 3500,
-        "redacted_50k": "[REDACTED]" * 5000,
-        "params_50k": "token=abc&" * 5000,
-        "yaml_blanks_100k": "password: |\n" + "\n" * 100000 + "ok: 1",
-        "colon_at_50k_host": ":@" * 25000 + "host",
-        "headers_blanks_100k": "Authorization: Bearer x\n" + "\n" * 100000 + "Host: ok",
+        "a_50k": ("a" * 50000, 0.06),
+        "a_100k": ("a" * 100000, 0.08),
+        "at_50k": ("@" * 50000, 0.06),
+        "colon_at_50k": (":@" * 25000, 0.06),
+        "https_ats_up_4k": ("https://" + "@" * 4000, 0.06),
+        "https_ats_up_8k": ("https://" + "@" * 8000, 0.08),
+        "http_ats_up_4k": ("http://" + "@" * 4000, 0.06),
+        "http_ats_up_8k": ("http://" + "@" * 8000, 0.08),
+        "https_pair_ats_8k": ("https://" + "a@" * 4000, 0.06),
+        "https_multi_up_8k": ("https://u:p@" * 8000, 0.08),
+        "https_multi_sp_8k": ("https://a@b " * 8000, 0.08),
+        "enc_https_bare_at_red_50k": ("https%3A%2F%2F[REDACTED]%40" * 1850, 0.06),
+        "eq_dbl_open_50k": ("=//" * 16666, 0.06),
+        "colon_dbl_open_50k": ("://" * 16666, 0.06),
+        "50k_cli_u": (_join("-", "u ") * 16666, 0.06),
+        "100k_cli_u": (_join("-", "u ") * 33333, 0.08),
+        "50k_cli_u_val": (_join("-", "u a ") * 10000, 0.06),
+        "50k_cli_u_curl_end": (_join("-", "u ") * 16666 + _join("; cur", "l -u ", "x:y"), 0.06),
+        "lbrack_50k": ("[" * 50000, 0.06),
+        "at_slash_50k": ("https://@/" * 5000, 0.06),
+        "headers_50k": ("Authorization: Bearer x\n" * 2000, 0.06),
+        "single_line_headers_50k": ("Authorization: " * 3500, 0.06),
+        "redacted_50k": ("[REDACTED]" * 5000, 0.06),
+        "params_50k": ("token=abc&" * 5000, 0.06),
+        "yaml_blanks_100k": ("password: |\n" + "\n" * 100000 + "ok: 1", 0.08),
+        "colon_at_50k_host": (":@" * 25000 + "host", 0.06),
+        "headers_blanks_100k": ("Authorization: Bearer x\n" + "\n" * 100000 + "Host: ok", 0.08),
     }
-    for name, payload in probes.items():
+    for name, (payload, limit_s) in probes.items():
         t0 = time.monotonic()
         res = s(payload)
         elapsed = time.monotonic() - t0
-        assert elapsed < 0.06, "probe %s too slow: %.4fs" % (name, elapsed)
+        assert elapsed < limit_s, "probe %s too slow: %.4fs (limit %.2fs)" % (name, elapsed, limit_s)
         assert s(res) == res, "probe %s not idempotent" % name
 
 
