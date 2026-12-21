@@ -498,9 +498,10 @@ def test_lock_held_nightly_notifies_once_with_a_stable_text(monkeypatch, tmp_pat
 def test_conftest_keeps_telemetry_out_of_the_live_stats_dir(tmp_path):
     import stats
 
+    assert stats.STATS_DIR == tmp_path / "stats"
+
     from control.lib import stats as stats_pkg
 
-    assert stats.STATS_DIR == tmp_path / "stats"
     assert stats_pkg.termux_pkg_path() == tmp_path / "stats" / "termux_pkg.jsonl"
 
 
@@ -774,6 +775,23 @@ def test_safe_json_loads_gates():
         nightly._safe_json_loads(_SubStr('{"a": 1}'))
     with pytest.raises(ValueError):
         nightly._safe_json_loads('{"a": [1, 2}')
+    for bad_surrogate in (
+        '{"a": "\ud800"}',
+        '{"a": "\udfff"}',
+        '{"a": "\\uD800"}',
+        '{"a": "\\uDC00"}',
+        '{"a": "\\udfff"}',
+        '{"\\uD800": 1}',
+        '["\\uDC00"]',
+        '"\\uD800"',
+        '{"a": "\\uD83D\\u0041"}',
+        '{"a": "\\uDE00\\uD83D"}',
+        '{"a": "\\uD83D\\uD83D"}',
+    ):
+        with pytest.raises(ValueError):
+            nightly._safe_json_loads(bad_surrogate)
+    assert nightly._safe_json_loads('{"emoji": "\\uD83D\\uDE00"}') == {"emoji": "\U0001f600"}
+    assert nightly._safe_json_loads('{"lit": "\\\\uD800"}') == {"lit": "\\uD800"}
 
 
 def test_subprocess_bounded_capture_timeout_killpg_and_env(monkeypatch, tmp_path):
@@ -910,8 +928,8 @@ def test_validation_rejects_injection_traversal_and_bad_chars(monkeypatch, tmp_p
 
 def test_sanitizer_covers_all_required_patterns_and_idempotency():
     pw = _join("s3cr", "3tP", "ass!")
-    tok = _join("t0k", "9x8", "z7q")
-    key = _join("k9y", "4m2", "p6r")
+    tok = _join("t0k", "9x8", "z7q", "5w3")
+    key = _join("k9y", "4m2", "p6r", "8v1")
     hook = _join("https://", "hooks.", "slack", ".com/", "services/", "T000", "AAA", "/B000", "BBB/", "f00", "b4r")
     pem = _join(
         "-----BEG",
@@ -928,6 +946,18 @@ def test_sanitizer_covers_all_required_patterns_and_idempotency():
     aws_ak = _join("AK", "IA", "IOSFODNN7EXAMPLE")
     aws_as = _join("AS", "IA", "IOSFODNN7EXAMPLE")
     jwt = _join("eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiIxMjM0NTYifQ.", "sig", "nature123456")
+    sk_proj = _join("sk-", "proj-", "AbCdEfGhIjKlMnOpQrStUvWx")
+    sk_ant = _join("sk-", "ant-", "api03-AbCdEfGhIjKlMnOpQrSt")
+    xai_tok = _join("xa", "i-", "AbCdEfGhIjKlMnOpQrStUvWx")
+    glpat = _join("gl", "pat-", "AbCdEfGhIjKlMnOp.01.xyz123")
+    ya29 = _join("ya", "29.", "a0AfH6SMB_xyz-123456.7890")
+    hf_tok = _join("hf", "_", "AbCdEfGhIjKlMnOpQrStUvWx")
+    npm_tok = _join("np", "m_", "AbCdEfGhIjKlMnOpQrStUvWx")
+    discord_tok = _join("MTAw", "MTIzNDU2Nzg5MDEyMzQ1Ng", ".", "GhIjKl", ".", "AbCdEfGhIjKlMnOpQrStUvWxYz01234")
+    discord_mfa = _join("mf", "a.", "A" * 45, "B" * 20)
+    st_live = _join("sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUv")
+    sigv4_cred = _join("AK", "IA", "IOSFODNN7EXAMPLE/20261221/us-east-1/s3/aws4_request")
+    sigv4_sig = _join("0123456789abcdef", "0123456789abcdef", "0123456789abcdef", "0123456789abcdef")
 
     ansi_out = nightly._sanitize_text("\x1b[31merr\x1b[0m\x1b]0;title\x07\x9b32m\x85\u202eok", preserve_newlines=True)
     assert "\x1b" not in ansi_out
@@ -954,8 +984,38 @@ def test_sanitizer_covers_all_required_patterns_and_idempotency():
         (f"Set-Cookie: sid={tok}; HttpOnly", (tok,)),
         (f"X-API-Key: {key}", (key,)),
         (f"X-Auth-Token: {tok}", (tok,)),
+        (f"PRIVATE-TOKEN: {tok}", (tok,)),
+        (f"X-Amz-Security-Token: {tok}", (tok,)),
+        (_join("https://s3.example.com/obj?X-Amz-Security-Token=", tok), (tok,)),
+        (_join("https://s3.example.com/obj?X-Amz-Signature=", sigv4_sig), (sigv4_sig,)),
+        (_join("https://storage.example.com/obj?X-Goog-Signature=", sigv4_sig), (sigv4_sig,)),
+        (_join("https://bucket.example.com/obj?x%2damz%2dsignature=", sigv4_sig), (sigv4_sig,)),
+        (_join("https://bucket.example.com/obj?sig=", tok), (tok,)),
+        (_join("https://app.example.com/callback?code=", tok, "&state=xyz"), (tok,)),
+        (_join("https%3A%2F%2Fapp.example.com%2Fcb%3Fcode%3D", tok, "%26state%3Dxyz"), (tok,)),
+        (
+            _join(
+                "AWS4-HMAC-SHA256 ",
+                "Creden",
+                "tial=",
+                sigv4_cred,
+                ", SignedHeaders=host;x-amz-date, ",
+                "Signa",
+                "ture=",
+                sigv4_sig,
+            ),
+            (sigv4_cred, sigv4_sig),
+        ),
         (f"https://api.example.com/v1?key={key}&ok=1", (key,)),
         (f"https://{tok}/@host/path", (tok,)),
+        (_join("connect failed: ", "ali", "ce", ":", pw, "@db.example.com:5432/app"), (pw, "alice:")),
+        (_join("ali", "ce", ":p@", "ss", "@api.example.com/v1"), ("p@ss", "alice:")),
+        (_join("ali", "ce", ":", pw, "@[::1]:8080/x"), (pw,)),
+        (_join("https%3A%2F%2F", "ali", "ce", "%3A", pw, "%40api.example.com%2Fv1"), (pw, "alice")),
+        (_join("https%3a%2f%2f", "ali", "ce", "%3a", pw, "%40api.example.com%2fv1"), (pw, "alice")),
+        (_join("https%253A%252F%252F", "ali", "ce", "%253A", pw, "%2540api.example.com%252Fv1"), (pw, "alice")),
+        (_join("https%253a%252f%252f", "ali", "ce", "%253a", pw, "%2540api.example.com%252fv1"), (pw, "alice")),
+        (_join("https://", "ali", "ce", ":", pw, "%40api.example.com/v1"), (pw, "alice")),
         ("https://user:/@host/path", ("user:/@",)),
         ("https://:/@host/path", (":/@",)),
         (f"https://example.com/?api%5fkey={key}&access%255ftoken={tok}", (key, tok)),
@@ -968,16 +1028,44 @@ def test_sanitizer_covers_all_required_patterns_and_idempotency():
         (f'{{"Authorization": "[REDACTED]\\" {tok}"}}', (tok,)),
         (f'{{\\"Authorization\\": \\"[REDACTED]\\\\\\" {tok}\\"}}', (tok,)),
         (f"https://[REDACTED]//{pw}@host/", (pw,)),
+        (f"https://[REDACTED] {tok}@host/", (tok,)),
+        (f"https://[REDACTED] {tok} @host/", (tok,)),
+        (f"https://[REDACTED]// {tok}@host/", (tok,)),
+        (f"https://[REDACTED] // {tok}@host/", (tok,)),
+        (f"//[REDACTED] {tok}@host/", (tok,)),
+        (f"// [REDACTED] {tok}@host/", (tok,)),
+        (f"token=//[REDACTED] {tok}", (tok,)),
+        (f"token=// [REDACTED] {tok}", (tok,)),
+        (f"https%3A%2F%2F[REDACTED]%20{tok}%40host/", (tok,)),
         (f"https://[REDACTED]@first@{pw}@host/", (pw,)),
         (f"https://[REDACTED]/{tok}@host/", (tok,)),
         (f"https://[REDACTED]]{pw}@host/", (pw,)),
         (f"token=[REDACTED]]{tok}", (tok,)),
         (f"token=[[{tok}]]", (tok,)),
         (f"Authorization: Bearer [[{tok}]]", (tok,)),
+        (f"cmd --token {tok}", (tok,)),
+        (f'cmd --token "{tok}"', (tok,)),
+        (f"cmd --token={tok}", (tok,)),
+        (f"cmd --api-key {key}", (key,)),
+        (f"cmd --api_key {key}", (key,)),
+        (f"cmd --api-key={key}", (key,)),
+        (f"cmd --password {pw}", (pw,)),
+        (f"cmd --password={pw}", (pw,)),
+        (_join("cu", "rl", " -u ", "ali", "ce", ":", pw, " https://api.example.com"), (pw, "alice:")),
+        (_join("cu", "rl", ' -u "', "ali", "ce", ":", pw, '" https://api.example.com'), (pw,)),
+        (_join("cu", "rl", ' -u"', "ali", "ce", ":", pw, '" https://api.example.com'), (pw,)),
+        (_join("cu", "rl", " --us", "er ", "ali", "ce", ":", pw, " https://api.example.com"), (pw,)),
+        (_join("cu", "rl", " --us", "er=", "ali", "ce", ":", pw, " https://api.example.com"), (pw,)),
+        (_join("cu", "rl", " -U ", "ali", "ce", ":", pw, " https://api.example.com"), (pw,)),
         (hook, ("f00b4r",)),
         (f"Authorization: Bearer {tok}\n  continuation_{key}\nX-Ok: 1", (tok, key)),
         (f"Authorization: Bearer {tok}\r\n  continuation_{key}\r\nX-Ok: 1", (tok, key)),
         (f"a={gh_tok} b={gh_pat} c={aws_ak} d={aws_as} e={jwt}", (gh_tok, gh_pat, aws_ak, aws_as, jwt)),
+        (
+            f"p1={sk_proj} p2={sk_ant} p3={xai_tok} p4={glpat}. p5={ya29}. p6={hf_tok} p7={npm_tok}",
+            (sk_proj, sk_ant, xai_tok, glpat, ya29, hf_tok, npm_tok),
+        ),
+        (f"d1={discord_tok} d2={discord_mfa} s1={st_live}", (discord_tok, discord_mfa, st_live)),
     ]
     for raw, secrets in cases:
         once = nightly._sanitize_text(raw, preserve_newlines=True)
@@ -987,28 +1075,44 @@ def test_sanitizer_covers_all_required_patterns_and_idempotency():
         assert once == twice, f"not idempotent: {once!r} != {twice!r}"
 
     # Ensure ordinary diagnostics remain intact.
-    assert nightly._sanitize_text("apt-get full-upgrade failed: E: Could not get lock") == (
-        "apt-get full-upgrade failed: E: Could not get lock"
-    )
-    assert nightly._sanitize_text("https://packages-cf.termux.dev/apt/termux-main") == (
-        "https://packages-cf.termux.dev/apt/termux-main"
-    )
+    for clean in (
+        "apt-get full-upgrade failed: E: Could not get lock",
+        "https://packages-cf.termux.dev/apt/termux-main",
+        "git@github.com:org/repo.git",
+        "contact: alice@example.com",
+        "mailto:alice@example.com",
+        "exit code=100 failed",
+        "ssh -u deploy host.example.com",
+        "python3 -u /opt/app/main.py:12",
+        "https://[REDACTED]@api.example.com/v1",
+        "basic auth failed after 3 retries",
+    ):
+        assert nightly._sanitize_text(clean) == clean
 
 
 def test_sanitizer_strict_linear_time_on_stress_inputs():
     stress_inputs = {
         "https_bare_at_50k": "https://" + ("a" * 50_000) + "@",
         "https_ats_up_8k": "https://" + ("a@" * 4_000),
+        "enc_https_bare_at_50k": "https%3A%2F%2F" + ("a" * 50_000) + "%40",
+        "enc2_https_bare_at_50k": "https%253A%252F%252F" + ("a" * 50_000) + "%2540",
         "auth_red_2700": "Authorization: " + ("[REDACTED] " * 2_700),
         "token_eq_x5000": "token=" * 5_000,
         "50k_pem_hdr": _join("-----BEG", "IN ") + ("A" * 50_000),
         "50k_query": "https://example.com/?" + ("a=1&" * 12_500),
+        "50k_eq": "a=" * 25_000,
+        "50k_colon": "a:" * 25_000,
         "50k_auth_nl": "Authorization: " + ("\n " * 25_000),
         "50k_cookie": "Cookie: " + ("a=1; " * 10_000),
+        "50k_red_sp": "https://" + ("[REDACTED] " * 4_500),
+        "50k_bare_at": "a:b@c " * 8_333,
+        "50k_dash": "-a " * 16_666,
+        "50k_dot_M": ("M" * 24 + ".") * 2_000,
     }
     for name, payload in stress_inputs.items():
         t0 = time.monotonic()
         out = nightly._sanitize_text(payload, preserve_newlines=True)
         elapsed = time.monotonic() - t0
-        assert elapsed < 0.08, f"{name} took {elapsed:.4f}s (limit 0.08s)"
+        limit = 0.06 if name in ("50k_eq", "50k_colon") else 0.08
+        assert elapsed < limit, f"{name} took {elapsed:.4f}s (limit {limit:.2f}s)"
         assert isinstance(out, str)
