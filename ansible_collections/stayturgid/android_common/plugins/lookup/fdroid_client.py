@@ -110,7 +110,7 @@ _PEM_END_RE = re.compile(
 _PPK_BEGIN_RE = re.compile(re.escape(_PPK_HEADER_PREFIX) + r"\d+:", re.IGNORECASE | re.ASCII)
 _PPK_END_RE = re.compile(r"Private-(?:MAC|Hash):[ \t]*[0-9A-Fa-f]+", re.IGNORECASE | re.ASCII)
 _PPK_PRIV_LINES_RE = re.compile(
-    r"Private-Lines:[ \t]*\d+(?:\\r\\n|\\n|\r?\n|[ \t]+)[A-Za-z0-9+/=]{16,}",
+    r"Private-Lines:[ \t]*\d+(?:\\r\\n|\\n|\\r|\r?\n|[ \t]+)[A-Za-z0-9+/=]{16,}",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -133,10 +133,18 @@ _TOKEN_PRE_GUARDS = (
     "github_" + "pat_",
     "AK" + "IA",
     "AS" + "IA",
+    "xo" + "xb-",
+    "xo" + "xp-",
+    "xo" + "xa-",
+    "xo" + "xr-",
+    "xo" + "xs-",
+    "AGE-" + "SECRET-" + "KEY-",
 )
 _GH_CLASSIC_PREFIX = "gh" + "[pousr]_"
 _GH_FINE_PREFIX = "github_" + "pat_"
 _AWS_KEY_PREFIX = "AK" + "IA|AS" + "IA"
+_SLACK_TOKEN_PREFIX = "xo" + "x[baprs]-"
+_AGE_SECRET_PREFIX = "AGE-" + "SECRET-" + "KEY-"
 _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     + _GH_CLASSIC_PREFIX
@@ -144,12 +152,16 @@ _TOKEN_PREFIX_RE = re.compile(
     + _GH_FINE_PREFIX
     + r"[A-Za-z0-9_]{20,}|(?:"
     + _AWS_KEY_PREFIX
-    + r")[0-9A-Z]{16,})(?![A-Za-z0-9])",
+    + r")[0-9A-Z]{16,}|"
+    + _SLACK_TOKEN_PREFIX
+    + r"[0-9A-Za-z-]{10,}|"
+    + _AGE_SECRET_PREFIX
+    + r"1[0-9A-Z]{20,})(?![A-Za-z0-9])",
     re.ASCII,
 )
 
 _DISCORD_WEBHOOK_RE = re.compile(
-    r"(https?://(?:(?:canary|ptb|www)\.)?" + _DISCORD_HOST + r"/api/(?:v\d+/)?webhooks/)\d+/[A-Za-z0-9._-]+",
+    r"((?:https?://(?:(?:canary|ptb|www)\.)?" + _DISCORD_HOST + r")?/api/(?:v\d+/)?webhooks/)\d+/[A-Za-z0-9._-]+",
     re.IGNORECASE | re.ASCII,
 )
 _SLACK_WEBHOOK_RE = re.compile(
@@ -283,7 +295,7 @@ _BARE_AT_SLASH_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _BARE_SMUGGLE_PREFIX_RE = re.compile(
-    r"(?P<p>@//|@/|:/|//|/|%2540%252f|%40%2f|%253a%252f|%3a%2f|%252f|%2f|@|%40|%2540)[ \t]*(?=\[+REDACTED\]+)",
+    r"(?P<p>@//|@/|:/|//[ \t]*=|//|/|%2540%252f|%40%2f|%253a%252f|%3a%2f|%252f|%2f|@|%40|%2540)[ \t]*(?=\[+REDACTED\]+)",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -555,7 +567,7 @@ def _is_smuggled_token(token: str) -> bool:
 
 def _is_secret_key(key: str, *, allow_bare_key: bool = False) -> bool:
     """Classify an identifier as secret-bearing using snake/kebab/camel segments."""
-    normalized = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key).lower().replace("-", "_")
+    normalized = (key if key.islower() else _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key).lower()).replace("-", "_")
     segs = tuple(part for part in normalized.split("_") if part)
     if not segs:
         return False
@@ -842,19 +854,19 @@ def _consume_secret_tail(
                 if tok_end > sep_pos:
                     tok = text[sep_pos:tok_end]
                     space_after_sep = text[sep_pos - 1] in " \t"
+                    sep_is_multi_smuggle = text[ws:sep_pos].strip(" \t").lower() not in ("/", "@")
                     if (
                         force_smuggle
                         or saw_slash
                         or saw_double
                         or redacted_count >= 2
                         or space_after_sep
+                        or sep_is_multi_smuggle
                         or _is_smuggled_token(tok)
                     ):
                         pos = tok_end
                         saw_slash = True
                         continue
-                break
-            if ws == pos:
                 break
             nxt_red = _match_redacted_at(text, ws)
             if nxt_red is not None:
@@ -862,6 +874,8 @@ def _consume_secret_tail(
                 redacted_count += 1
                 saw_double = saw_double or nxt_dbl
                 continue
+            if ws == pos:
+                break
             tok_end = _read_unquoted_token(text, ws, stop_chars=stop_chars)
             if tok_end == ws:
                 break
@@ -946,17 +960,19 @@ def _consume_secret_tail(
             ws = pos
             while ws < n and text[ws] in " \t":
                 ws += 1
-            if ws == pos:
-                break
             nxt_red = _match_redacted_at(text, ws)
             if nxt_red is not None:
                 pos, _ = nxt_red
+                saw_redacted = True
+                redacted_count += 1
                 continue
+            if ws == pos:
+                break
             nxt_end = _read_unquoted_token(text, ws, stop_chars=stop_chars)
             if nxt_end == ws:
                 break
             nxt_tok = text[ws:nxt_end]
-            if _is_smuggled_token(nxt_tok):
+            if (saw_redacted and saw_slash) or redacted_count >= 2 or _is_smuggled_token(nxt_tok):
                 pos = nxt_end
                 continue
             break
@@ -1153,6 +1169,10 @@ def _redact_userinfo(text: str) -> str:
         if next_2540 != -1 and next_2540 < after_at:
             next_2540 = text.find("%2540", after_at)
 
+        if last_redacted_at_end == -1 and best_pos == scan_floor + 1 and text[scan_floor] in " \t":
+            scan_floor = after_at
+            continue
+
         slash_check = after_at
         while slash_check < n and (text[slash_check] == " " or text[slash_check] == "\t"):
             slash_check += 1
@@ -1226,6 +1246,27 @@ def _redact_userinfo(text: str) -> str:
                             ) and _is_smuggled_token(tok_part):
                                 scan = ws_end
                                 continue
+                    if scan == best_pos and prev_ch not in _URL_HARD_BOUNDARY_CHARS and prev_ch != "@":
+                        tok_start = ws_end
+                        while (
+                            tok_start > scan_floor
+                            and text[tok_start - 1] not in _URL_HARD_BOUNDARY_CHARS
+                            and text[tok_start - 1] not in " \t/"
+                        ):
+                            tok_start -= 1
+                        pre_ws = tok_start
+                        while pre_ws > scan_floor and (text[pre_ws - 1] == " " or text[pre_ws - 1] == "\t"):
+                            pre_ws -= 1
+                        if pre_ws > scan_floor and pre_ws < tok_start:
+                            start_slice = pre_ws - 15 if pre_ws - 15 > scan_floor else scan_floor
+                            pre_lower = text[start_slice:pre_ws].lower()
+                            tok_part = text[tok_start:ws_end]
+                            if pre_lower.endswith(_SCHEME_SEPS) or (
+                                pre_lower.endswith((":", "%3a", "%253a"))
+                                and (_is_smuggled_token(tok_part) or tok_part.startswith(("/", "%2f", "%252f")))
+                            ):
+                                scan = tok_start
+                                continue
                 break
             scan -= 1
 
@@ -1295,13 +1336,27 @@ def _redact_userinfo(text: str) -> str:
                     and _is_smuggled_token(rest)
                 ):
                     replace_start = cand_start
+            elif cand_lower.endswith(("/", "%2f", "%252f")):
+                if cand_lower.endswith("/"):
+                    trimmed = candidate[:-1]
+                elif cand_lower.endswith("%2f"):
+                    trimmed = candidate[:-3]
+                else:
+                    trimmed = candidate[:-5]
+                trimmed_lower = trimmed.lower()
+                slash_pos, slash_len = _find_last_sep(trimmed_lower, ("/", "%2f", "%252f"))
+                if slash_pos != -1:
+                    middle = trimmed[slash_pos + slash_len :].strip(" \t")
+                    if middle and _is_smuggled_token(middle):
+                        replace_start = cand_start
 
         if replace_start is None:
             scan_floor = after_at
             last_redacted_at_end = -1
             continue
         if text[replace_start:best_pos] == _REDACTED:
-            out.append(text[last_end:after_at])
+            out.append(text[last_end:best_pos])
+            out.append(text[best_pos:after_at])
             last_end = after_at
             scan_floor = after_at
             last_redacted_at_end = after_at
@@ -1843,17 +1898,17 @@ def _redact_standalone_redacted_tails(text: str) -> str:
                 break
             sep_hit = True
             sep_end = nxt_sep
-            if text[sep_start:sep_end].lower() in ("/", "@", "%40", "%2540"):
-                continue
+            while sep_end < n and text[sep_end] == "@":
+                sep_end += 1
         if not sep_hit:
             pos = right
             continue
-        sep_lower = text[sep_start:sep_end].lower()
+        sep_lower = text[sep_start:sep_end].lower() if sep_end - sep_start <= 5 else ""
         val_start = sep_end
         while val_start < n and text[val_start] in " \t":
             val_start += 1
         if val_start >= n:
-            pos = right
+            pos = sep_end
             continue
         has_ws_after = val_start > sep_end
         nxt_red = _match_redacted_at(text, val_start)
@@ -1868,7 +1923,7 @@ def _redact_standalone_redacted_tails(text: str) -> str:
                 if not any(pre_lower.endswith(s) for s in _SCHEME_SEPS):
                     accept = True
         elif sep_lower == "/":
-            if has_ws_after and (nxt_red is not None or _is_smuggled_token(tok)):
+            if nxt_red is not None or (has_ws_after and _is_smuggled_token(tok)):
                 accept = True
         else:
             if nxt_red is not None or (tok and (has_ws_after or _is_smuggled_token(tok))):

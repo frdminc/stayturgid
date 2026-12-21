@@ -865,3 +865,88 @@ def test_sanitizer_wave2_regressions() -> None:
     assert mod._sanitize_diagnostic(o_8k, max_len=200_000) == o_8k
     assert mod._sanitize_diagnostic(o_50k, max_len=200_000) == o_50k
     assert t_50k <= 0.30, f"https_ats_sp_50k too slow: {t_50k:.4f}s (8k={t_8k:.4f}s)"
+
+
+def test_sanitizer_wave3_regressions() -> None:
+    tok = _join("Zk9", "Lm8", "Pq7", "Rs6", "Tv5", "Wx4")
+    red = _join("[RED", "ACTED]")
+    rr = _join("[[RED", "ACTED]]")
+    slack_real_tail = _join("123456789012", "-", "123456789012", "-", "AbCdEfGhIjKlMnOpQrStUvWx")
+    slack_short_tail = _join("123456789012", "-", "AbCdEfGhIjKlMnOp")
+    xoxb_synth = _join("xo", "xb-", "1234567890", "-", tok)
+    xoxb_real = _join("xo", "xb-", slack_real_tail)
+    xoxp_tok = _join("xo", "xp-", slack_real_tail)
+    xoxa_tok = _join("xo", "xa-", slack_short_tail)
+    xoxr_tok = _join("xo", "xr-", slack_short_tail)
+    xoxs_tok = _join("xo", "xs-", slack_short_tail)
+    age_41 = _join("AGE-", "SECRET-", "KEY-1", "Q" * 20, "Z" * 20)
+    age_59 = _join("AGE-", "SECRET-", "KEY-1", "Q" * 29, "Z" * 29)
+
+    probes: list[tuple[str, str, str]] = [
+        ("slack_xoxb_synth", xoxb_synth, tok),
+        ("slack_xoxb_real", xoxb_real, "AbCdEfGhIjKlMnOp"),
+        ("slack_xoxp", xoxp_tok, "AbCdEfGhIjKlMnOp"),
+        ("slack_xoxa", xoxa_tok, "AbCdEfGhIjKlMnOp"),
+        ("slack_xoxr", xoxr_tok, "AbCdEfGhIjKlMnOp"),
+        ("slack_xoxs", xoxs_tok, "AbCdEfGhIjKlMnOp"),
+        ("key_slack_xoxb", _join("k", "ey=", xoxb_real), "AbCdEfGhIjKlMnOp"),
+        ("tok_slack_xoxb", _join("tok", "en=", xoxb_synth), tok),
+        ("json_slack_xoxb", _join('{"tok', 'en":"', xoxb_real, '"}'), "AbCdEfGhIjKlMnOp"),
+        ("age_secret_41", age_41, "Q" * 15),
+        ("age_secret_59", age_59, "Q" * 15),
+        ("key_age_secret", _join("k", "ey=", age_59), "Q" * 15),
+        ("ppk_v3_r_only_hdrless", _join("Private-Lines: 1", r"\r", "AAAA", tok, r"\r", "Private-Body"), tok),
+        ("ppk_v3_r_only_no_end", _join("Private-Lines: 1", r"\r", "AAAA", tok), tok),
+        ("discord_rel_v9", _join("/api/v9/webhooks/", "123456789012345678/", tok), tok),
+        ("discord_rel_v10", _join("/api/v10/webhooks/", "123456789012345678/", tok), tok),
+        ("discord_rel_unver", _join("/api/webhooks/", "123456789012345678/", tok), tok),
+        ("red_slash_nosp_red_sp", _join(red, "/", red, " ", tok), tok),
+        ("dbl_slash_eq_red_sp", _join("//=", red, " ", tok), tok),
+        ("dbl_slash_sp_eq_red_sp", _join("// =", red, " ", tok), tok),
+        ("tok_eq_dbl_slash_eq_red_sp", _join("tok", "en=//=", red, " ", tok), tok),
+        ("eq_dbl_slash_eq_red_sp", _join("=//=", red, " ", tok), tok),
+        ("tok_eq_dbl_slash_red_red_nosp", _join("tok", "en=//", red, red, " ", tok), tok),
+        ("eq_dbl_slash_red_red_nosp", _join("=//", red, red, " ", tok), tok),
+        ("eq_dbl_slash_sp_red_red_nosp", _join("=// ", red, red, " ", tok), tok),
+        ("tok_eq_dbl_slash_eq_red_red", _join("tok", "en=//=", red, " ", red, " ", tok), tok),
+        ("tok_eq_red_at_slash_short", _join("tok", "en=", red, " @/", "abc"), "abc"),
+        ("tok_eq_red_dbl_slash_short", _join("tok", "en=", red, " //", "abc"), "abc"),
+        ("slash_only_pw_bare_mid", _join("user/", tok, "/@example.com"), tok),
+        ("https_sp_at_both", _join("https:// ", tok, " @example.com"), tok),
+        ("https_sp_at_user_colon", _join("https:// alice: ", tok, " @example.com"), tok),
+        ("https_sp_at_slash", _join("https:// ", tok, " @/path"), tok),
+        ("https_sp_at_dbl_red", _join("https:// ", rr, " @example.com"), "[[RED"),
+    ]
+    for name, payload, secret in probes:
+        once = mod._sanitize_diagnostic(payload)
+        twice = mod._sanitize_diagnostic(once)
+        assert secret not in once, f"leaked {name}: {once!r}"
+        assert twice == once, f"idempotency failed {name}: {once!r} -> {twice!r}"
+        assert red in once, f"missing redaction marker {name}: {once!r}"
+
+    # Verify benign tokens, @mentions, repo refs, paths, and Slack-like short prefixes stay intact.
+    preserved = [
+        _join("xo", "xb-short"),
+        _join("AGE-", "SECRET-", "KEY-short"),
+        "visit https://example.com @mention",
+        "visit https://foo:8080 @alice",
+        "updated my-org/my-repo@v1.0.0 ok",
+        _join("adb push ", red, " /sdcard/foo"),
+        _join("https://", red, "/file.py"),
+        _join("/tmp/", red, "/report.txt"),
+        _join("https://", red, "@/path"),
+    ]
+    for sample in preserved:
+        assert mod._sanitize_diagnostic(sample) == sample
+
+    assert mod._sanitize_diagnostic(_join("tok", "en=foo bar")) == _join("tok", "en=", red, " bar")
+    assert mod._sanitize_diagnostic(_join("k", "ey=", xoxb_real)) == _join("k", "ey=", red)
+    assert mod._sanitize_diagnostic(_join("https://", red, "@", red, "@host")) == _join("https://", red, "@host")
+    assert mod._sanitize_diagnostic(_join("https://", red, "@foo@host")) == _join("https://", red, "@host")
+
+    bare_at_50k = "https://" + "@" * 50_000
+    t0 = time.perf_counter()
+    bare_out = mod._sanitize_diagnostic(bare_at_50k, max_len=200_000)
+    bare_elapsed = time.perf_counter() - t0
+    assert mod._sanitize_diagnostic(bare_out, max_len=200_000) == bare_out
+    assert bare_elapsed <= 0.30, f"https_bare_at_50k too slow: {bare_elapsed:.4f}s"
