@@ -98,6 +98,8 @@ _HEADER_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _NEXT_HEADER_COMMA_RE = re.compile(r",[ \t]*[A-Za-z0-9_\"'\-]+:")
+_NEXT_HDR_LINE_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]*:(?:[ \t]|\Z)")
+_UNQUOTED_HDR_STOP_RE = re.compile(r"[\n}\"'\\, \t]")
 
 _SCHEME_BODY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _URI_LEVELS = (
@@ -220,7 +222,9 @@ for _last in frozenset(k[-1] for k in _ALL_KV_KEYS):
     _group = tuple(sorted((k for k in _ALL_KV_KEYS if k[-1] == _last), key=len, reverse=True))
     _KV_KEYS_BY_LAST[_last] = _group
     _KV_KEYS_BY_LAST[_last.upper()] = _group
-_KV_TRIGGERS = frozenset(_KV_KEYS_BY_LAST.keys()) | frozenset({" ", "\t", '"', "'"})
+_KV_LAST2_SET = frozenset(
+    c1 + c2 for k in _ALL_KV_KEYS for c1 in (k[-2], k[-2].upper()) for c2 in (k[-1], k[-1].upper())
+)
 _KV_KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")
 _HDR_FIRST_CHARS = frozenset("AaPpSsCcXx")
 _KV_PCT_WINDOW = 48
@@ -291,6 +295,11 @@ _DIGEST_PARAM_START_RE = re.compile(
     r"^(?:\[REDACTED\]|(?:username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm)=)",
     re.IGNORECASE,
 )
+_STANDALONE_HAWK_RE = re.compile(r"(?<![A-Za-z0-9_\-])(Hawk)[ \t]+([^\n}]+)", re.IGNORECASE)
+_HAWK_PARAM_START_RE = re.compile(
+    r"^(?:\[REDACTED\]|(?:id|ts|nonce|ext|mac|hash|dlg|app)=)",
+    re.IGNORECASE,
+)
 _SLASH_RAW_RE = re.compile(r"/")
 _SLASH_PCT1_RE = re.compile(r"(?:%2[Ff]|/)")
 _SLASH_PCT2_RE = re.compile(r"(?:%252[Ff]|%2[Ff]|/)")
@@ -358,6 +367,23 @@ _API_KEY_PATTERNS = (
     r"ey" + r"J[A-Za-z0-9_\-]{5,}\.ey" + r"J[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]*",
 )
 _API_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(_API_KEY_PATTERNS) + r")", re.IGNORECASE)
+_SLACK_SEP = r"(?:/|%2[Ff]|%252[Ff])"
+_SLACK_WEBHOOK_RE = re.compile(
+    r"(hooks\.slack"
+    + r"(?:-gov)?\.com"
+    + _SLACK_SEP
+    + r"services"
+    + _SLACK_SEP
+    + r")"
+    + r"(?!\[REDACTED\](?!(?:[A-Za-z0-9_\-]|"
+    + _SLACK_SEP
+    + r"[A-Za-z0-9_\-])))"
+    + r"(?:\[REDACTED\][A-Za-z0-9_\-]*|[A-Za-z0-9_\-]+)"
+    + r"(?:"
+    + _SLACK_SEP
+    + r"[A-Za-z0-9_\-]+)*",
+    re.IGNORECASE,
+)
 _WS_RUN_RE = re.compile(r"[ \t\n]+")
 
 
@@ -393,33 +419,49 @@ def _trim_unmatched_closers(
     text: str,
     start: int,
     end: int,
-    prefix_end: int,
-    open_sq: int | None = None,
-    open_paren: int | None = None,
+    open_sq: int,
+    open_paren: int,
 ) -> int:
-    if end <= start or text[end - 1] not in ("]", ")"):
+    if end <= start or (open_sq <= 0 and open_paren <= 0) or text[end - 1] not in ("]", ")"):
         return end
-    if open_sq is None:
-        open_sq = text.count("[", 0, prefix_end) - text.count("]", 0, prefix_end)
-    if open_paren is None:
-        open_paren = text.count("(", 0, prefix_end) - text.count(")", 0, prefix_end)
+    excess_sq = text.count("]", start, end) - text.count("[", start, end) if open_sq > 0 else 0
+    excess_paren = text.count(")", start, end) - text.count("(", start, end) if open_paren > 0 else 0
     trimmed_end = end
     while trimmed_end > start:
         ch = text[trimmed_end - 1]
-        if ch == "]" and open_sq > 0:
-            candidate = text[start:trimmed_end]
-            if candidate.count("]") > candidate.count("["):
-                trimmed_end -= 1
-                open_sq -= 1
-                continue
-        if ch == ")" and open_paren > 0:
-            candidate = text[start:trimmed_end]
-            if candidate.count(")") > candidate.count("("):
-                trimmed_end -= 1
-                open_paren -= 1
-                continue
+        if ch == "]" and open_sq > 0 and excess_sq > 0:
+            trimmed_end -= 1
+            open_sq -= 1
+            excess_sq -= 1
+            continue
+        if ch == ")" and open_paren > 0 and excess_paren > 0:
+            trimmed_end -= 1
+            open_paren -= 1
+            excess_paren -= 1
+            continue
         break
     return trimmed_end
+
+
+def _trim_header_closers(text: str, start: int, end: int, prefix_end: int, bal: list[int]) -> int:
+    if end <= start:
+        return end
+    last_ch = text[end - 1]
+    if last_ch == "]":
+        if not bal[0]:
+            return end
+    elif last_ch == ")":
+        if not bal[3]:
+            return end
+    else:
+        return end
+    if bal[0] and bal[1] < prefix_end:
+        bal[2] += text.count("[", bal[1], prefix_end) - text.count("]", bal[1], prefix_end)
+        bal[1] = prefix_end
+    if bal[3] and bal[4] < prefix_end:
+        bal[5] += text.count("(", bal[4], prefix_end) - text.count(")", bal[4], prefix_end)
+        bal[4] = prefix_end
+    return _trim_unmatched_closers(text, start, end, bal[2] if bal[0] else 0, bal[5] if bal[3] else 0)
 
 
 def _redacted_quote_end(text: str, pos: int) -> int:
@@ -441,21 +483,49 @@ def _scan_unquoted_header_value(
     text: str,
     start: int,
     prefix_end: int,
+    bal_state: list[int],
     allow_quoted_smug: bool = False,
 ) -> int:
     length = len(text)
-    head = text[start : start + 24].lstrip().lower()
-    head_parts = head.split(None, 1)
-    first_word = head_parts[0] if head_parts else ""
-    is_compound = first_word in ("digest", "aws4-hmac-sha256", "hawk") and len(head_parts) > 1
-    is_auth_scheme = first_word in _KNOWN_AUTH_SCHEMES
+    if start < length and text[start] == "[":
+        first_word = ""
+        is_compound = False
+        is_auth_scheme = False
+    else:
+        head = text[start : start + 24].lstrip().lower()
+        head_parts = head.split(None, 1)
+        first_word = head_parts[0] if head_parts else ""
+        is_compound = first_word in ("digest", "aws4-hmac-sha256", "hawk") and len(head_parts) > 1
+        is_auth_scheme = first_word in _KNOWN_AUTH_SCHEMES
+        if not is_compound and start < length:
+            first_ch = text[start]
+            if (
+                ("a" <= first_ch <= "z") or ("A" <= first_ch <= "Z")
+            ) and _NEXT_HDR_LINE_RE.match(text, start) is not None:
+                return start
+    in_dquote = False
     pos = start
+    stop_search = _UNQUOTED_HDR_STOP_RE.search
     while pos < length:
+        stop_m = stop_search(text, pos)
+        if stop_m is None:
+            pos = length
+            break
+        pos = stop_m.start()
         ch = text[pos]
         if ch == "\n" or ch == "}":
             break
-        if ch in ('"', "'") and _count_preceding_backslashes(text, pos) == 0:
+        if ch == "\\":
+            bs_end = pos + 1
+            while bs_end < length and text[bs_end] == "\\":
+                bs_end += 1
+            if bs_end - pos == 1 and bs_end < length and text[bs_end] in ("r", "n"):
+                break
+            pos = bs_end + 1 if (bs_end < length and text[bs_end] in ('"', "'")) else bs_end
+            continue
+        if ch in ('"', "'"):
             if is_compound and ch == '"' and first_word in ("digest", "hawk"):
+                in_dquote = not in_dquote
                 pos += 1
                 continue
             if is_auth_scheme or allow_quoted_smug:
@@ -470,27 +540,26 @@ def _scan_unquoted_header_value(
                         pos = close_end + 1
                         continue
             break
-        if ch in ("r", "n"):
-            bs = _count_preceding_backslashes(text, pos)
-            if bs == 1:
-                pos -= 1
+        if ch == ",":
+            if not is_compound and _NEXT_HEADER_COMMA_RE.match(text, pos):
                 break
-        if ch == "," and not is_compound and _NEXT_HEADER_COMMA_RE.match(text, pos):
-            break
-        if ch in (" ", "\t") and pos + 1 < length and text[pos + 1] in _HDR_FIRST_CHARS:
-            if _HEADER_KEY_RE.match(text, pos + 1) is not None:
+            pos += 1
+            continue
+        if not in_dquote and pos + 1 < length:
+            nxt = text[pos + 1]
+            if nxt in _HDR_FIRST_CHARS and _HEADER_KEY_RE.match(text, pos + 1) is not None:
+                break
+            if (("a" <= nxt <= "z") or ("A" <= nxt <= "Z")) and _NEXT_HDR_LINE_RE.match(text, pos + 1) is not None:
                 break
         pos += 1
-    return _trim_unmatched_closers(text, start, pos, prefix_end)
+    return _trim_header_closers(text, start, pos, prefix_end, bal_state)
 
 
 def _format_auth_header_value(raw_val: str, is_auth_header: bool) -> str:
     trimmed = raw_val.strip()
     if not trimmed:
         return raw_val
-    if not is_auth_header:
-        return _REDACTED
-    if trimmed == _REDACTED:
+    if not is_auth_header or trimmed[0] == "[":
         return _REDACTED
     parts = trimmed.split(None, 1)
     if parts[0].lower() in _KNOWN_AUTH_SCHEMES:
@@ -504,8 +573,10 @@ def _redact_headers(text: str) -> str:
     parts: list[str] = []
     cursor = 0
     length = len(text)
+    bal_state = [1 if "[" in text else 0, 0, 0, 1 if "(" in text else 0, 0, 0]
     for match in _HEADER_KEY_RE.finditer(text):
-        if match.start() < cursor:
+        name_start = match.start()
+        if name_start < cursor:
             continue
         name = match.group("name")
         is_auth = name.lower() in _AUTH_HEADER_NAMES
@@ -513,7 +584,11 @@ def _redact_headers(text: str) -> str:
         val_start = match.end()
 
         if endq is not None:
-            val_q_match = _VAL_QUOTE_RE.match(text, val_start)
+            val_q_match = (
+                _VAL_QUOTE_RE.match(text, val_start)
+                if val_start < length and text[val_start] in ('"', "'", "\\")
+                else None
+            )
             if val_q_match is not None:
                 val_q = val_q_match.group(0)
                 content_start = val_q_match.end()
@@ -523,7 +598,7 @@ def _redact_headers(text: str) -> str:
                 parts.append(replacement)
                 cursor = content_end
                 continue
-            val_end = _scan_unquoted_header_value(text, val_start, match.start("name"))
+            val_end = _scan_unquoted_header_value(text, val_start, name_start, bal_state)
             raw_val = text[val_start:val_end]
             # Unquoted JSON value stops before comma/whitespace delimiters.
             comma_pos = raw_val.find(",")
@@ -536,7 +611,10 @@ def _redact_headers(text: str) -> str:
             cursor = val_end
             continue
 
-        open_q_match = _OPEN_QUOTE_RE.search(text, cursor, match.start("name"))
+        if name_start > cursor and text[name_start - 1] in ('"', "'"):
+            open_q_match = _OPEN_QUOTE_RE.search(text, max(cursor, name_start - 4), name_start)
+        else:
+            open_q_match = None
         if open_q_match is not None:
             open_q = open_q_match.group(1)
             val_end = _scan_quoted_value(text, val_start, open_q[-1], len(open_q) - 1)
@@ -546,7 +624,11 @@ def _redact_headers(text: str) -> str:
             cursor = val_end
             continue
 
-        val_q_match = _VAL_QUOTE_RE.match(text, val_start)
+        val_q_match = (
+            _VAL_QUOTE_RE.match(text, val_start)
+            if val_start < length and text[val_start] in ('"', "'", "\\")
+            else None
+        )
         if val_q_match is not None:
             val_q = val_q_match.group(0)
             content_start = val_q_match.end()
@@ -567,7 +649,8 @@ def _redact_headers(text: str) -> str:
                     ext_end = _scan_unquoted_header_value(
                         text,
                         check_pos,
-                        match.start("name"),
+                        name_start,
+                        bal_state,
                         allow_quoted_smug=len(val_q) == 1,
                     )
                     if ext_end > check_pos and text[check_pos:ext_end].strip():
@@ -581,7 +664,7 @@ def _redact_headers(text: str) -> str:
             cursor = content_end
             continue
 
-        val_end = _scan_unquoted_header_value(text, val_start, match.start("name"))
+        val_end = _scan_unquoted_header_value(text, val_start, name_start, bal_state)
         replacement = _format_auth_header_value(text[val_start:val_end], is_auth)
         parts.append(text[cursor:val_start])
         parts.append(replacement)
@@ -857,7 +940,7 @@ def _extract_kv_key(text: str, sep_start: int, has_pct: bool) -> tuple[str, int,
         while bs < 3 and pos > 0 and text[pos - 1] == "\\":
             bs += 1
             pos -= 1
-    if pos == 0:
+    if pos < 2 or text[pos - 2 : pos] not in _KV_LAST2_SET:
         return None
     last_ch = text[pos - 1]
     cands = _KV_KEYS_BY_LAST.get(last_ch)
@@ -869,7 +952,10 @@ def _extract_kv_key(text: str, sep_start: int, has_pct: bool) -> tuple[str, int,
         k_start -= 1
     tok_len = pos - k_start
     if tok_len >= _MIN_KV_KEY_LEN:
-        low_tok = text[k_start:pos].lower()
+        raw_tok = text[k_start:pos]
+        if raw_tok in _ALL_KV_KEYS_SET:
+            return raw_tok, k_start, endq_present
+        low_tok = raw_tok.lower()
         if low_tok in _ALL_KV_KEYS_SET:
             return low_tok, k_start, endq_present
         if "_" in low_tok:
@@ -1125,6 +1211,7 @@ def _redact_kv_secrets(text: str) -> str:
     if "=" not in text and ":" not in text and "%3" not in text and "%253" not in text:
         return text
     has_pct = "%" in text
+    has_semi = ";" in text or has_pct
     parts: list[str] = []
     cursor = 0
     length = len(text)
@@ -1132,24 +1219,25 @@ def _redact_kv_secrets(text: str) -> str:
     bal_sq = 0
     bal_paren = 0
     for sep_start, val_start, sep in _iter_kv_separators(text):
-        if sep_start < cursor or sep_start == 0:
+        if sep_start < cursor or sep_start < 2:
             continue
-        if text[sep_start - 1] not in _KV_TRIGGERS:
+        prev_ch = text[sep_start - 1]
+        if prev_ch not in (" ", "\t", '"', "'") and text[sep_start - 2 : sep_start] not in _KV_LAST2_SET:
             continue
         key_info = _extract_kv_key(text, sep_start, has_pct)
         if key_info is None:
             continue
         name, key_start, endq_present = key_info
+        prev1 = text[key_start - 1 : key_start]
         if name in _BOUNDARY_ONLY_KV_KEYS:
-            prev1 = text[key_start - 1 : key_start]
             if prev1 not in ("?", "&", "#", ";"):
                 if not (key_start >= 3 and text[key_start - 3 : key_start] in _RESTRICTED_KEY_PCT_PREFIXES) and not (
                     key_start >= 5 and text[key_start - 5 : key_start] in _RESTRICTED_KEY_PCT_PREFIXES
                 ):
                     continue
-        elif not _kv_boundary_ok(text, key_start, name):
+        elif prev1 not in ("?", "&", "#", ";", " ", "") and not _kv_boundary_ok(text, key_start, name):
             continue
-        is_matrix = _is_matrix_prefix(text, key_start)
+        is_matrix = has_semi and _is_matrix_prefix(text, key_start)
         while val_start < length and text[val_start] in (" ", "\t"):
             val_start += 1
 
@@ -1193,7 +1281,7 @@ def _redact_kv_secrets(text: str) -> str:
                 bal_sq += text.count("[", bal_pos, key_start) - text.count("]", bal_pos, key_start)
                 bal_paren += text.count("(", bal_pos, key_start) - text.count(")", bal_pos, key_start)
                 bal_pos = key_start
-            val_end = _trim_unmatched_closers(text, val_start, raw_end, key_start, bal_sq, bal_paren)
+            val_end = _trim_unmatched_closers(text, val_start, raw_end, bal_sq, bal_paren)
         else:
             val_end = raw_end
         raw_val = text[val_start:val_end]
@@ -1245,7 +1333,7 @@ def _redact_standalone_sigv4(match: re.Match[str]) -> str:
     return match.group(0)
 
 
-def _redact_standalone_digest(match: re.Match[str]) -> str:
+def _redact_standalone_kv_scheme(match: re.Match[str], param_start_re: re.Pattern[str]) -> str:
     scheme = match.group(1)
     rest = match.group(2)
     trimmed = rest.strip()
@@ -1263,12 +1351,20 @@ def _redact_standalone_digest(match: re.Match[str]) -> str:
                     return scheme + " " + _REDACTED
                 return match.group(0)
             return scheme + " " + _REDACTED
-    if _DIGEST_PARAM_START_RE.match(trimmed) is not None:
+    if param_start_re.match(trimmed) is not None:
         trailing = ""
         if rest.endswith('"') and rest.count('"') % 2 == 1 and not rest.endswith('\\"'):
             trailing = '"'
         return scheme + " " + _REDACTED + trailing
     return match.group(0)
+
+
+def _redact_standalone_digest(match: re.Match[str]) -> str:
+    return _redact_standalone_kv_scheme(match, _DIGEST_PARAM_START_RE)
+
+
+def _redact_standalone_hawk(match: re.Match[str]) -> str:
+    return _redact_standalone_kv_scheme(match, _HAWK_PARAM_START_RE)
 
 
 def _redact_standalone_scheme(text: str, pattern: re.Pattern[str], allow_plain_word: bool) -> str:
@@ -1357,20 +1453,35 @@ def sanitize_diagnostic(text: str, max_len: int | None = None) -> str:
     if not text or max_len == 0:
         return ""
 
-    cleaned = _ANSI_RE.sub("", text)
+    cleaned = _ANSI_RE.sub("", text) if ("\x1b" in text or not text.isascii()) else text
     cleaned = _clean_controls(cleaned)
-    cleaned = _PEM_RE.sub(_REDACTED, cleaned)
+    if "-----" in cleaned:
+        cleaned = _PEM_RE.sub(_REDACTED, cleaned)
+    cleaned = cleaned.strip()
+    if "\n" in cleaned or "\t" in cleaned or "  " in cleaned:
+        cleaned = _WS_RUN_RE.sub(" ", cleaned)
     cleaned = _redact_headers(cleaned)
     for hint, sep_re, slash_re, at_re, colon_re, stop_re in _URI_LEVELS:
         cleaned = _redact_uri_level(cleaned, hint, sep_re, slash_re, at_re, colon_re, stop_re)
     cleaned = _redact_proto_rel_and_bare_at(cleaned)
     cleaned = _redact_kv_secrets(cleaned)
-    cleaned = _STANDALONE_SIGV4_RE.sub(_redact_standalone_sigv4, cleaned)
-    cleaned = _STANDALONE_DIGEST_RE.sub(_redact_standalone_digest, cleaned)
-    cleaned = _redact_standalone_scheme(cleaned, _STANDALONE_BEARER_RE, allow_plain_word=False)
-    cleaned = _redact_standalone_scheme(cleaned, _STANDALONE_BASIC_RE, allow_plain_word=True)
+    low = cleaned.lower()
+    if "aws4-hmac-sha256" in low:
+        cleaned = _STANDALONE_SIGV4_RE.sub(_redact_standalone_sigv4, cleaned)
+    if "digest" in low:
+        cleaned = _STANDALONE_DIGEST_RE.sub(_redact_standalone_digest, cleaned)
+    if "hawk" in low:
+        cleaned = _STANDALONE_HAWK_RE.sub(_redact_standalone_hawk, cleaned)
+    if "bearer" in low:
+        cleaned = _redact_standalone_scheme(cleaned, _STANDALONE_BEARER_RE, allow_plain_word=False)
+    if "basic" in low:
+        cleaned = _redact_standalone_scheme(cleaned, _STANDALONE_BASIC_RE, allow_plain_word=True)
+    if "hooks.slack" in low:
+        cleaned = _SLACK_WEBHOOK_RE.sub(lambda m: m.group(1) + _REDACTED, cleaned)
     cleaned = _API_KEY_RE.sub(_REDACTED, cleaned)
-    cleaned = _WS_RUN_RE.sub(" ", cleaned).strip()
+    cleaned = cleaned.strip()
+    if "\n" in cleaned or "\t" in cleaned or "  " in cleaned:
+        cleaned = _WS_RUN_RE.sub(" ", cleaned)
     if max_len is not None:
         cleaned = _truncate_clean(cleaned, max_len)
     return cleaned

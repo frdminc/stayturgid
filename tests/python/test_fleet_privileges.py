@@ -11,7 +11,9 @@ from typing import Any
 
 import pytest
 
-from ansible_collections.stayturgid.android_common.plugins.module_utils import fleet_privileges as fp
+from ansible_collections.stayturgid.android_common.plugins.module_utils import (
+    fleet_privileges as fp,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_UTILS_DIR = REPO_ROOT / "ansible_collections" / "stayturgid" / "android_common" / "plugins" / "module_utils"
@@ -700,6 +702,51 @@ SECRET_PROBES: list[tuple[str, str, list[str]]] = [
         _join('Proxy-Authorization: Hawk id="', "hawkId2", '", mac="', "hawkMac2", '"'),
         ["hawkId2", "hawkMac2"],
     ),
+    (
+        "slk_hook_st",
+        _join("https://hooks.", "slack", ".com", "/", "services/", "T00000000/", "B00000000/", "slkTok1234567890"),
+        ["T00000000", "B00000000", "slkTok1234567890"],
+    ),
+    (
+        "slk_hook_gov",
+        _join("https://hooks.", "slack-gov", ".com", "/", "services/", "T111/", "B222/", "slkGovTok99"),
+        ["T111", "B222", "slkGovTok99"],
+    ),
+    (
+        "slk_hook_query",
+        _join("https://hooks.", "slack", ".com", "/", "services/", "T11/", "B22/", "slkQTok88", "?retry=1"),
+        ["T11", "B22", "slkQTok88"],
+    ),
+    (
+        "slk_hook_pct1",
+        _join("?u=https%3A%2F%2Fhooks.", "slack", ".com%2F", "services%2F", "T33%2F", "B44%2F", "slkPct1Tok", "%26ok%3D1"),
+        ["T33", "B44", "slkPct1Tok"],
+    ),
+    (
+        "slk_hook_pct2",
+        _join("?u=https%253A%252F%252Fhooks.", "slack", ".com%252F", "services%252F", "T55%252F", "B66%252F", "slkPct2"),
+        ["T55", "B66", "slkPct2"],
+    ),
+    (
+        "st_hawk_quoted",
+        _join('Hawk id="', "stHawkId1", '", ts="1353832234", nonce="j4h3g2", mac="', "stHawkMac1", '"'),
+        ["stHawkId1", "stHawkMac1"],
+    ),
+    (
+        "st_hawk_err_prefix",
+        _join('auth failed Hawk id="', "stHawkId2", '", mac="', "stHawkMac2", '"'),
+        ["stHawkId2", "stHawkMac2"],
+    ),
+    (
+        "st_hawk_bare",
+        _join("Hawk id=", "stHawkId3", ", mac=", "stHawkMac3"),
+        ["stHawkId3", "stHawkMac3"],
+    ),
+    (
+        "st_hawk_json_embedded",
+        _join('{"err": "Hawk id=\\"', "stHawkId4", '\\", mac=\\"', "stHawkMac4", '\\""}'),
+        ["stHawkId4", "stHawkMac4"],
+    ),
 ]
 
 
@@ -941,6 +988,30 @@ SMUGGLING_PROBES: list[tuple[str, str, str, list[str]]] = [
         "https://example.com/?next=//[REDACTED]@evil.example.test/p",
         ["naLeak4"],
     ),
+    (
+        "red_smug_slk_hook_slash",
+        _join("https://hooks.", "slack", ".com", "/", "services/", "[REDACTED]/", "slkLeak1"),
+        _join("https://hooks.", "slack", ".com", "/", "services/", "[REDACTED]"),
+        ["slkLeak1"],
+    ),
+    (
+        "red_smug_slk_hook_glued",
+        _join("https://hooks.", "slack", ".com", "/", "services/", "[REDACTED]", "slkLeak2"),
+        _join("https://hooks.", "slack", ".com", "/", "services/", "[REDACTED]"),
+        ["slkLeak2"],
+    ),
+    (
+        "red_smug_slk_hook_clean",
+        _join("https://hooks.", "slack", ".com", "/", "services/", "[REDACTED]"),
+        _join("https://hooks.", "slack", ".com", "/", "services/", "[REDACTED]"),
+        ["]]"],
+    ),
+    (
+        "red_smug_bare_hawk_quote",
+        _join('Hawk "[REDACTED]" ', "hawkLeak1"),
+        "Hawk [REDACTED]",
+        ["hawkLeak1"],
+    ),
 ]
 
 
@@ -1014,6 +1085,7 @@ BENIGN_PROBES = [
     "Bearer token missing",
     "Basic check failed",
     "Digest mismatch",
+    "Hawk auth missing",
     "Authorization required",
     "2026-12-21T02:00:00Z status=active mode=allow",
 ]
@@ -1022,6 +1094,121 @@ BENIGN_PROBES = [
 @pytest.mark.parametrize("probe", BENIGN_PROBES)
 def test_benign_diagnostics_preserved(probe: str) -> None:
     assert fp.sanitize_diagnostic(probe) == probe
+
+
+MULTILINE_HEADER_PROBES: list[tuple[str, str, str, list[str]]] = [
+    (
+        "multiline_hdr_bearer_folded",
+        _join("Authorization: Bearer\n  ", "multiTok99", "\nHost: example.com"),
+        "Authorization: Bearer [REDACTED] Host: example.com",
+        ["multiTok99"],
+    ),
+    (
+        "crlf_hdr_bearer_folded",
+        _join("Authorization: Bearer\r\n  ", "crlfTok99", "\r\nHost: example.com"),
+        "Authorization: Bearer [REDACTED] Host: example.com",
+        ["crlfTok99"],
+    ),
+    (
+        "multiline_hdr_nl_before_bearer",
+        _join("Authorization:\n  Bearer ", "multiTok88", "\nHost: example.com"),
+        "Authorization: Bearer [REDACTED] Host: example.com",
+        ["multiTok88"],
+    ),
+    (
+        "crlf_hdr_nl_before_bearer",
+        _join("Authorization:\r\n  Bearer ", "crlfTok88", "\r\nHost: example.com"),
+        "Authorization: Bearer [REDACTED] Host: example.com",
+        ["crlfTok88"],
+    ),
+    (
+        "multiline_hdr_raw_folded",
+        _join("Authorization:\n  ", "multiTok77", "\nHost: example.com"),
+        "Authorization: [REDACTED] Host: example.com",
+        ["multiTok77"],
+    ),
+    (
+        "crlf_hdr_raw_folded",
+        _join("Authorization:\r\n  ", "crlfTok77", "\r\nHost: example.com"),
+        "Authorization: [REDACTED] Host: example.com",
+        ["crlfTok77"],
+    ),
+    (
+        "multiline_hdr_empty_before_host",
+        "Authorization:\r\nHost: example.com",
+        "Authorization: Host: example.com",
+        [],
+    ),
+    (
+        "multiline_hdr_bearer_no_indent",
+        _join("Authorization: Bearer\n", "noIndentTok1"),
+        "Authorization: Bearer [REDACTED]",
+        ["noIndentTok1"],
+    ),
+    (
+        "multiline_hdr_raw_no_indent",
+        _join("Authorization:\n", "noIndentTok2"),
+        "Authorization: [REDACTED]",
+        ["noIndentTok2"],
+    ),
+    (
+        "multiline_hdr_next_host",
+        _join("Authorization: Bearer ", "nlHostTok1", "\nHost: example.com"),
+        "Authorization: Bearer [REDACTED] Host: example.com",
+        ["nlHostTok1"],
+    ),
+    (
+        "crlf_hdr_next_host",
+        _join("Authorization: Bearer ", "crlfHostTok1", "\r\nHost: example.com"),
+        "Authorization: Bearer [REDACTED] Host: example.com",
+        ["crlfHostTok1"],
+    ),
+    (
+        "crlf_hdr_x_api_key",
+        _join("X-Api-Key:\r\n  ", "xKeyCrlf99", "\r\nAccept: */*"),
+        "X-Api-Key: [REDACTED] Accept: */*",
+        ["xKeyCrlf99"],
+    ),
+    (
+        "crlf_hdr_cookie_folded",
+        _join("Cookie: a=1;\r\n  sid=", "cookCrlf99", "\r\nHost: example.com"),
+        "Cookie: [REDACTED] Host: example.com",
+        ["cookCrlf99"],
+    ),
+    (
+        "multiline_hdr_quoted_json",
+        _join('{"Authorization": "Bearer\n  ', 'qNlTok1"}'),
+        '{"Authorization": "Bearer [REDACTED]"}',
+        ["qNlTok1"],
+    ),
+    (
+        "crlf_hdr_digest_colon_in_quote",
+        _join('Authorization: Digest username="u", realm="a: b", response="', "dResp1", '"\r\nHost: example.com'),
+        "Authorization: Digest [REDACTED]",
+        ["dResp1"],
+    ),
+    (
+        "crlf_hdr_redacted_folded_smug",
+        _join("Authorization: [REDACTED]\r\n  ", "smugFold99", "\r\nHost: example.com"),
+        "Authorization: [REDACTED] Host: example.com",
+        ["smugFold99"],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "name,payload,expected,forbidden",
+    MULTILINE_HEADER_PROBES,
+    ids=[p[0] for p in MULTILINE_HEADER_PROBES],
+)
+def test_multiline_and_crlf_headers_redacted_and_idempotent(
+    name: str, payload: str, expected: str, forbidden: list[str]
+) -> None:
+    out = fp.sanitize_diagnostic(payload)
+    assert out == expected, f"{name}: got {out!r}, expected {expected!r}"
+    for leak in forbidden:
+        assert leak not in out, f"{name} leaked {leak!r} in {out!r}"
+    assert fp.sanitize_diagnostic(out) == out, f"{name} not idempotent: {out!r}"
 
 
 ADVERSARIAL_INPUTS: list[tuple[str, str]] = [
@@ -1057,6 +1244,10 @@ ADVERSARIAL_INPUTS: list[tuple[str, str]] = [
     ("eq_dbl_slash_50k", "=//" * 16000 + "@"),
     ("nested_scheme_50k", "a://" * 12500 + "@h"),
     ("bare_at_slash_50k", "u:p@s/" * 8000),
+    ("auth_sq_unmatched_50k", "[Authorization: " + "a" + "]" * 50000),
+    ("kv_sq_unmatched_50k", "[token=" + "a" + "]" * 50000),
+    ("auth_paren_unmatched_50k", "(Authorization: " + "a" + ")" * 50000),
+    ("slack_flood_50k", (_join("hooks.", "slack", ".com", "/", "services/") + "a/" * 25000)[:50000]),
 ]
 
 
@@ -1066,4 +1257,24 @@ def test_adversarial_inputs_linear_time(name: str, payload: str) -> None:
     out = fp.sanitize_diagnostic(payload)
     elapsed = time.perf_counter() - start
     assert elapsed < 0.1, f"{name} took {elapsed:.3f}s (>= 0.1s)"
+    assert fp.sanitize_diagnostic(out) == out, f"{name} not idempotent"
+
+
+@pytest.mark.parametrize(
+    "name,payload,limit",
+    [
+        ("auth_red_2700", "Authorization: [REDACTED]) " * 2700, 0.08),
+        ("auth_red_sp_2700", "Authorization: [REDACTED] " * 2700, 0.08),
+        ("auth_red_nl_2700", "Authorization: [REDACTED]\n" * 2700, 0.08),
+        ("auth_red_sq_2700", "Authorization: [REDACTED]] " * 2700, 0.08),
+        ("auth_red_5000", "Authorization: [REDACTED]) " * 5000, 0.08),
+        ("50k_query_a1", ("https://example.com/?" + "a=1&" * 12500)[:50000], 0.05),
+    ],
+    ids=["auth_red_2700", "auth_red_sp_2700", "auth_red_nl_2700", "auth_red_sq_2700", "auth_red_5000", "50k_query_a1"],
+)
+def test_auth_red_and_query_tight_latency(name: str, payload: str, limit: float) -> None:
+    start = time.perf_counter()
+    out = fp.sanitize_diagnostic(payload)
+    elapsed = time.perf_counter() - start
+    assert elapsed < limit, f"{name} took {elapsed:.4f}s (>= {limit:.2f}s)"
     assert fp.sanitize_diagnostic(out) == out, f"{name} not idempotent"
