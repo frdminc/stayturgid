@@ -1899,12 +1899,182 @@ def test_memory_and_cache_reject_symlinks_and_hardlinks_and_write_0600(
 
     # flock OSError fails closed.
     def fail_flock(fd: int, op: int) -> None:
-        if op == fcntl.LOCK_EX:
+        if op & fcntl.LOCK_EX:
             raise OSError("lock unavailable")
 
     monkeypatch.setattr(mod.fcntl, "flock", fail_flock)
     with pytest.raises(RuntimeError, match="APK cache error"):
         mod.cached_download(stub, lambda: str(real_apk))
+
+
+def test_sanitizer_wave2_regressions_and_trailing_urls() -> None:
+    sec = _join("SYNTH", "_W2_SEC99")
+    der = _join("MI", "IEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQD", "A" * 40)
+    sl12 = _join("a1B2", "c3D4", "e5F6")
+    red = _join("[", "RED", "ACTED]")
+    dred = _join("[", "[", "RED", "ACTED", "]", "]")
+
+    curl_u = _join("cu", "rl ", "-", "u ")
+    curl_u_eq = _join("cu", "rl ", "-", "u=")
+    cases: list[tuple[str, str, list[str], list[str]]] = [
+        ("cli_u", _join(curl_u, "alice:", sec, " https://example.com/"), [sec], ["https://example.com/"]),
+        (
+            "cli_u_spaced",
+            _join(curl_u, red, " ", sec, " https://example.com"),
+            [sec],
+            ["https://example.com"],
+        ),
+        ("cli_u_eq", _join(curl_u_eq, "alice:", sec, " https://example.com/"), [sec], ["https://example.com/"]),
+        ("cli_u_quoted", _join(curl_u, '"alice:', sec, '" https://example.com'), [sec], ["https://example.com"]),
+        ("cli_u_half_q", _join(curl_u, 'alice:"', sec, '" https://example.com'), [sec], ["https://example.com"]),
+        ("cli_u_user_col_sp", _join(curl_u, "alice: ", sec, " https://example.com"), [sec], ["https://example.com"]),
+        ("trail_quote", _join(curl_u, "alice:", sec, ' "https://example.com/p"'), [sec], ['"https://example.com/p"']),
+        ("trail_comma", _join(curl_u, "alice:", sec, " https://example.com/p,"), [sec], ["https://example.com/p,"]),
+        (
+            "trail_paren",
+            _join("(", curl_u, "alice:", sec, " https://example.com/p)"),
+            [sec],
+            ["https://example.com/p)"],
+        ),
+        (
+            "trail_brack",
+            _join("[", curl_u, "alice:", sec, " https://example.com/p]"),
+            [sec],
+            ["https://example.com/p]"],
+        ),
+        ("trail_semi", _join(curl_u, "alice:", sec, " https://example.com/p;"), [sec], ["https://example.com/p;"]),
+        (
+            "trail_dot_sp",
+            _join(curl_u, "alice:", sec, " https://example.com/p. next"),
+            [sec],
+            ["https://example.com/p. next"],
+        ),
+        ("der_b64_pkcs8_80", _join("key=", der), [der[:32]], []),
+        (
+            "slack_wh_short",
+            _join("https://hooks.", "sla", "ck.com/services/T123456/B123456/", sl12),
+            [sl12, "T123456"],
+            [],
+        ),
+        ("red_smug_at_slash", _join("https://", red, "@/", sec, "@example.com"), [sec], ["@example.com"]),
+        ("red_smug_colon_slash", _join("https://", red, ":/", sec, "@example.com"), [sec], ["@example.com"]),
+        ("red_smug_colon_slash_bare", _join("https://", red, ":/", sec), [sec], []),
+        ("red_smug_slash", _join("https://", red, "/", sec, "@example.com"), [sec], ["@example.com"]),
+        ("red_smug_pct_slash", _join("https://", red, "%2f", sec, "@example.com"), [sec], ["@example.com"]),
+        ("red_smug_pct_slash_2x", _join("https://", red, "%252f", sec, "@example.com"), [sec], ["@example.com"]),
+        ("dbl_slash_eq_red_sp", _join("//=", red, " ", sec), [sec], []),
+        ("slash_only_pw_bare", _join("err /", sec, "@example.com"), [sec], ["@example.com"]),
+        ("slash_only_pw_triple", _join("///", sec, "@example.com"), [sec], ["@example.com"]),
+        ("at_slash_bare_uri", _join("https://@/", sec), [sec], []),
+        ("at_slash_bare_pct_uri", _join("https%3A%2F%2F%40%2F", sec), [sec], []),
+        ("at_slash_bare_raw", _join("err @/", sec), [sec], []),
+        ("dbl_bracket_digest", _join("Dig", "est ", dred, ' response="', sec, '"'), [sec], []),
+        ("dbl_bracket_digest_comma", _join("Dig", "est ", dred, ", ", sec), [sec], []),
+        ("json_esc_kv", _join('{\\"tok', 'en\\": \\"', sec, '\\"}'), [sec], []),
+        ("json_esc_pw", _join('{\\"pass', 'word\\": \\"', sec, '\\"}'), [sec], []),
+        ("red_at_bare_tok", _join("err ", red, "@", sec), [sec], []),
+        ("https_sp_at", _join("https://user:", sec, " @example.com"), [sec], ["@example.com"]),
+        ("https_sp_at_lead", _join("https:// ", sec, " @example.com"), [sec], ["@example.com"]),
+        ("https_sp_at_col", _join("https://user: ", sec, "@example.com"), [sec], ["@example.com"]),
+        ("env_export_pw", _join("export DB_PASS", "WORD=", sec), [sec], []),
+        ("env_export_pg_pw", _join("export PGPASS", "WORD=", sec), [sec], []),
+        ("ovh_app_key", _join("X-Ovh-App", "lication: ", sec), [sec], []),
+        ("ovh_app_sec", _join("X-Ovh-App", "lication-Secret: ", sec), [sec], []),
+        ("ovh_consumer", _join("X-Ovh-Con", "sumer: ", sec), [sec], []),
+        ("ovh_sig", _join("X-Ovh-Sig", "nature: $1$", sec), [sec], []),
+    ]
+    for name, raw, forbidden, must_keep in cases:
+        once = mod._sanitize_diagnostic(raw)
+        twice = mod._sanitize_diagnostic(once)
+        for secret in forbidden:
+            assert secret not in once, f"{name}: leaked {secret!r} in {once!r}"
+        for expected in must_keep:
+            assert expected in once, f"{name}: dropped {expected!r} in {once!r}"
+        assert once == twice, f"{name}: not idempotent: {once!r} != {twice!r}"
+
+    benign = [
+        "curl -u https://example.com/api",
+        "python3 -u script.py",
+        "git status -u no",
+        _join("[https://", red, "] user@example.com"),
+        _join("https://", red, "@example.com/path"),
+    ]
+    for item in benign:
+        assert mod._sanitize_diagnostic(item) == item
+
+    # Truncation must never leave a partial redaction marker.
+    assert mod._sanitize_diagnostic(_join("abc ", red, " xyz"), max_len=8) == "abc "
+    assert mod._sanitize_diagnostic(_join("abc ", red, " xyz"), max_len=14) == _join("abc ", red)
+    assert mod._sanitize_diagnostic(red, max_len=5) == ""
+
+
+def test_safe_json_loads_rejects_duplicate_keys_and_oversized_ints() -> None:
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        mod._safe_json_loads('{"a": 1, "a": 2}')
+
+    ok_int = "9" * mod.MAX_JSON_INT_DIGITS
+    assert mod._safe_json_loads('{"n": ' + ok_int + "}") == {"n": int(ok_int)}
+
+    too_big = "9" * (mod.MAX_JSON_INT_DIGITS + 1)
+    with pytest.raises(ValueError, match="digits"):
+        mod._safe_json_loads('{"n": ' + too_big + "}")
+    with pytest.raises(ValueError, match="digits"):
+        mod._safe_json_loads('{"n": -' + too_big + "}")
+
+
+def test_open_lock_file_checks_uid_timeout_and_inode_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = tmp_path / "apk.lock"
+    # Wrong owner uid fails closed.
+    monkeypatch.setattr(mod.os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(OSError, match="owner mismatch"):
+        mod._open_lock_file(str(lock_path), timeout=0.5)
+    monkeypatch.setattr(mod.os, "geteuid", os.getuid)
+
+    # Contended flock times out without blocking indefinitely.
+    holder = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(mod, "_now", lambda: clock["t"])
+        monkeypatch.setattr(mod, "_sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+        with pytest.raises(TimeoutError, match="timed out acquiring lock file"):
+            mod._open_lock_file(str(lock_path), timeout=0.1)
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    # Post-flock inode swap triggers bounded retry and succeeds on the new inode.
+    real_lstat = os.lstat
+    swapped = {"done": False}
+
+    def swap_once(path: Any) -> Any:
+        if str(path) == str(lock_path) and not swapped["done"]:
+            swapped["done"] = True
+            replacement = tmp_path / "replacement.lock"
+            replacement.write_bytes(b"")
+            os.replace(replacement, lock_path)
+        return real_lstat(path)
+
+    monkeypatch.setattr(mod.os, "lstat", swap_once)
+    fd = mod._open_lock_file(str(lock_path), timeout=1.0)
+    try:
+        assert swapped["done"] is True
+        assert os.fstat(fd).st_ino == real_lstat(lock_path).st_ino
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    # Continuous inode churn exhausts bounded retries.
+    def always_swap(path: Any) -> Any:
+        if str(path) == str(lock_path):
+            replacement = tmp_path / "churn.lock"
+            replacement.write_bytes(b"")
+            os.replace(replacement, lock_path)
+        return real_lstat(path)
+
+    monkeypatch.setattr(mod.os, "lstat", always_swap)
+    with pytest.raises(OSError, match="changed too many times"):
+        mod._open_lock_file(str(lock_path), timeout=1.0, max_retries=3)
 
 
 def test_apk_path_symlink_rejected(mocker: Any, tmp_path: Path) -> None:
