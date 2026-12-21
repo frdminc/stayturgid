@@ -98,8 +98,11 @@ _PPK_FIELD_RE = re.compile(
     r"^(?:Encryption|Comment|Public-Lines|Key-Derivation|Argon2-Memory|Argon2-Passes"
     r"|Argon2-Parallelism|Argon2-Salt|Private-Lines|Private-MAC|Private-Hash):[^\n]*$"
 )
-_PPK_SENSITIVE_FIELD_RE = re.compile(r"(?:Private-Lines|Private-MAC|Private-Hash):[ \t]*(?:[^\n\"\\]|\\(?![nr\"]))*")
-_PPK_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+_PPK_SENSITIVE_FIELD_RE = re.compile(
+    r"(?:Public-Lines|Argon2-Salt|Private-Lines|Private-MAC|Private-Hash):[ \t]*(?:[^\n\"\\]|\\(?![nr\"]))*"
+)
+_PPK_PUBLIC_LINES_RE = re.compile(r"^Public-Lines:[ \t]*[0-9]+$")
+_PPK_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 
 _DER_B64_RE = re.compile(
     r"(?<![A-Za-z0-9+/_-])"
@@ -267,7 +270,9 @@ _URI_RAW_INTRO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]{2,}[ \t]*
 _URI_RAW_STOP_RE = re.compile(r"[\s/?#\"'<>(){},;`]|\\[/\"'nrt\\]")
 _URI_RAW_CONT_STOP_RE = re.compile(r"[\s?#&\"'<>(){},;`]|\\[/\"'nrt\\]")
 
-_URI_ENC2_INTRO_RE = re.compile(r"(?i)%253a(?:%252f){2,}(?:[ \t]|%2520|%20)*|(?:^|(?<=[\s\"'(=,;{\[|]))(?:%252f){2,}")
+_URI_ENC2_INTRO_RE = re.compile(
+    r"(?i)(?::|%3a|%253a)(?:/|%2f|%252f){2,}(?:[ \t]|%2520|%20)*|(?:^|(?<=[\s\"'(=,;{\[|]))(?:%252f|%2f|/){2,}"
+)
 _URI_ENC2_STOP_RE = re.compile(r"(?i)[\s/?#\"'&;<>(){},`]|%25(?:2[0237f]|3f|0[ad])|%(?:2[0237f]|3f|0[ad])")
 _URI_ENC2_CONT_STOP_RE = re.compile(r"(?i)[\s?#\"'&;<>(){},`]|%25(?:2[0237]|3f|0[ad])|%(?:2[0237]|3f|0[ad])")
 
@@ -557,12 +562,12 @@ _DISCORD_TOKEN_RE = re.compile(
 )
 
 _DISCORD_WEBHOOK_RE = re.compile(
-    r"(?i)(https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v[0-9]+)?/webhooks/)[0-9]{15,22}/[A-Za-z0-9_-]{20,}"
+    r"(?i)(https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v[0-9]+)?/webhooks/)[0-9]{8,22}/[A-Za-z0-9_-]{20,}"
 )
 _SLACK_WEBHOOK_RE = re.compile(
-    r"(?i)(https://hooks\.slack\.com/(?:services|workflows)/)"
-    r"(?:T[A-Z0-9]{6,}/[A-Z0-9]{6,}/[A-Za-z0-9]{12,}"
-    r"|T[A-Z0-9]{6,}/[A-Z0-9]{6,}/[0-9]{8,}/[A-Za-z0-9]{12,})"
+    r"(?i)(https://hooks\.slack(?:-gov)?\.com/(?:services|workflows)/)"
+    r"(?:T[A-Z0-9]{5,}/[A-Z0-9]{5,}/[A-Za-z0-9]{12,}"
+    r"|T[A-Z0-9]{5,}/[A-Z0-9]{5,}/[0-9]{8,}/[A-Za-z0-9]{12,})"
 )
 
 
@@ -947,6 +952,8 @@ def _redact_pem_blocks(text: str) -> str:
 def _redact_putty_ppk(text: str) -> str:
     if (
         "PuTTY-User-Key-File-" not in text
+        and "Public-Lines:" not in text
+        and "Argon2-Salt:" not in text
         and "Private-Lines:" not in text
         and "Private-MAC:" not in text
         and "Private-Hash:" not in text
@@ -993,7 +1000,13 @@ def _redact_putty_ppk(text: str) -> str:
             out.append(text[cursor:])
         text = "".join(out)
 
-    if "Private-Lines:" in text or "Private-MAC:" in text or "Private-Hash:" in text:
+    if (
+        "Public-Lines:" in text
+        or "Argon2-Salt:" in text
+        or "Private-Lines:" in text
+        or "Private-MAC:" in text
+        or "Private-Hash:" in text
+    ):
         n = len(text)
         out = []
         cursor = 0
@@ -1005,6 +1018,9 @@ def _redact_putty_ppk(text: str) -> str:
             start = match.start()
             end_pos = _next_line_end(text, start)
             first_line = text[start:end_pos].strip()
+            if first_line.startswith("Public-Lines:") and _PPK_PUBLIC_LINES_RE.fullmatch(first_line) is None:
+                pos = match.end()
+                continue
             scan = end_pos
             if first_line.startswith("Private-Lines:"):
                 while scan < n:
@@ -1019,6 +1035,28 @@ def _redact_putty_ppk(text: str) -> str:
                         end_pos = line_end
                         break
                     if _PPK_BODY_LINE_RE.fullmatch(line_raw) is not None:
+                        end_pos = line_end
+                        scan = line_end
+                        continue
+                    break
+            elif first_line.startswith("Public-Lines:"):
+                in_body = True
+                while scan < n:
+                    next_start, had_sep = _consume_line_sep(text, scan)
+                    if not had_sep:
+                        break
+                    line_end = _next_line_end(text, next_start)
+                    line_raw = text[next_start:line_end].strip()
+                    if not line_raw:
+                        break
+                    if _PPK_FIELD_RE.fullmatch(line_raw) is not None:
+                        end_pos = line_end
+                        scan = line_end
+                        if line_raw.startswith(("Private-MAC:", "Private-Hash:")):
+                            break
+                        in_body = line_raw.startswith(("Public-Lines:", "Private-Lines:"))
+                        continue
+                    if in_body and _PPK_BODY_LINE_RE.fullmatch(line_raw) is not None:
                         end_pos = line_end
                         scan = line_end
                         continue
@@ -1618,7 +1656,7 @@ def _redact_bare_creds(text: str) -> str:
         if at_idx == -1:
             break
         left_floor = cursor if cursor > min_tok_left else min_tok_left
-        if (at_idx == left_floor or text[at_idx - 1] in _BARE_CRED_LEFT_DELIMS) and (
+        if (at_idx == left_floor or (text[at_idx - 1] in _BARE_CRED_LEFT_DELIMS and text[at_idx - 1] != "/")) and (
             at_idx + 1 >= n or text[at_idx + 1] in _BARE_CRED_RIGHT_DELIMS
         ):
             pos = at_idx + 1
@@ -1640,6 +1678,59 @@ def _redact_bare_creds(text: str) -> str:
             tok_right += 1
 
         left_part = text[tok_left:last_at]
+        if not left_part and tok_left > left_floor and text[tok_left - 1] == "/":
+            slash_start = tok_left
+            while slash_start > left_floor and text[slash_start - 1] == "/":
+                slash_start -= 1
+            prev_left = slash_start
+            while prev_left > left_floor and text[prev_left - 1] not in _BARE_CRED_LEFT_DELIMS:
+                prev_left -= 1
+            prev_tok = text[prev_left:slash_start]
+            at_delim_right = (last_at + 1 == n) or (text[last_at + 1] in _BARE_CRED_RIGHT_DELIMS)
+            right_host = text[last_at + 1 : tok_right]
+            right_is_host_or_end = (
+                at_delim_right or "." in right_host or ":" in right_host or right_host.lower() == "localhost"
+            )
+            prev_colon = prev_tok.find(":")
+            if prev_colon != -1 and right_is_host_or_end:
+                u_part = prev_tok[:prev_colon]
+                p_part = prev_tok[prev_colon + 1 :]
+                is_host_port = (
+                    p_part.isdigit() and 1 <= len(p_part) <= 5 and (u_part.lower() == "localhost" or "." in u_part)
+                )
+                is_non_cred = prev_tok.count(":") == 1 and u_part.lower() in _NON_CRED_SCHEMES
+                if p_part and not is_host_port and not is_non_cred:
+                    out.append(text[cursor:prev_left])
+                    out.append(_REDACTED)
+                    cursor = last_at
+                    pos = last_at + 1
+                    min_tok_left = pos
+                    continue
+            elif (
+                prev_tok
+                and not prev_tok.startswith("[")
+                and right_is_host_or_end
+                and prev_left > left_floor
+                and text[prev_left - 1] == "/"
+            ):
+                prev_slash_start = prev_left
+                while prev_slash_start > 0 and text[prev_slash_start - 1] == "/":
+                    prev_slash_start -= 1
+                if prev_slash_start > 0 and text[prev_slash_start - 1] == ":":
+                    sch_start = prev_slash_start - 1
+                    while sch_start > 0 and (text[sch_start - 1].isalnum() or text[sch_start - 1] in ("+", "-", ".")):
+                        sch_start -= 1
+                    scheme = text[sch_start : prev_slash_start - 1].lower()
+                    single_slash = prev_left - prev_slash_start == 1
+                    if (single_slash and scheme not in _NON_CRED_COLON_SLASH_SCHEMES) or (
+                        not single_slash and scheme not in _NON_CRED_SCHEMES
+                    ):
+                        out.append(text[cursor:prev_left])
+                        out.append(_REDACTED)
+                        cursor = last_at
+                        pos = last_at + 1
+                        min_tok_left = pos
+                        continue
         if not left_part and not (last_at + 1 < n and text[last_at + 1] == "/"):
             pos = last_at + 1
             min_tok_left = pos
@@ -1729,12 +1820,31 @@ def _redact_bare_creds(text: str) -> str:
                     min_tok_left = pos
                     continue
                 if not pass_part and left_part.endswith(":") and has_valid_right:
+                    trim_end = tok_right
+                    while trim_end > last_at + 1 and text[trim_end - 1] == ".":
+                        trim_end -= 1
+                    right_tok = text[last_at + 1 : trim_end]
+                    has_slash = tok_right < n and text[tok_right] == "/"
+                    if last_at + 1 < trim_end and _is_bare_secret_after_redacted_at(right_tok, has_slash=has_slash):
+                        out.append(text[cursor:tok_left])
+                        out.append(_REDACTED)
+                        cursor = trim_end
+                        pos = trim_end
+                        min_tok_left = pos
+                        continue
                     out.append(text[cursor:tok_left])
                     out.append(_REDACTED)
                     cursor = last_at
                     pos = last_at + 1
                     min_tok_left = pos
                     continue
+        elif left_part.startswith("@") and last_at > at_idx:
+            out.append(text[cursor:at_idx])
+            out.append(_REDACTED)
+            cursor = last_at
+            pos = last_at + 1
+            min_tok_left = pos
+            continue
         elif left_part and has_valid_right and preceded_by_slash:
             slash_start = tok_left
             while slash_start > 0 and text[slash_start - 1] == "/":
@@ -2894,7 +3004,7 @@ def _redact_tokens_and_webhooks(text: str) -> str:
     low = text.lower()
     if "discord.com/api" in low or "discordapp.com/api" in low:
         text = _DISCORD_WEBHOOK_RE.sub(r"\1" + _REDACTED, text)
-    if "hooks.slack.com/" in low:
+    if "hooks.slack.com/" in low or "hooks.slack-gov.com/" in low:
         text = _SLACK_WEBHOOK_RE.sub(r"\1" + _REDACTED, text)
     if "eyJ" in text:
         text = _JWT_RE.sub(_REDACTED, text)
