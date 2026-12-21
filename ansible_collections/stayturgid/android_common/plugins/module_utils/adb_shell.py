@@ -116,6 +116,8 @@ _SECRET_HEADER_RE = re.compile(
     r"|X-Session-Token|X-Goog-Api-Key|X-Vault-Token|Private-Token|Api-Key)[ \t]*:[ \t]*([^\r\n]+)"
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)([ \t]+|\+)([A-Za-z0-9._~+/=\-\[\]]+)")
+_AUTH_TOKEN_NEXT_RE = re.compile(r"(?:[ \t]+|\+)([A-Za-z0-9._~+/=\-\[\]]+)")
+_AUTH_SCHEME_KEYWORDS = frozenset(("bearer", "basic", "digest"))
 _DIGEST_AUTH_RE = re.compile(
     r"(?i)\b(Digest)([ \t]+[A-Za-z0-9_\-]+=(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
     r"(?:[ \t]*,[ \t]*[A-Za-z0-9_\-]+=(?:\"[^\"]*\"|'[^']*'|[^\s,;]+))*)"
@@ -271,6 +273,7 @@ _ENCODED_URI_BACK_DELIMS = frozenset(
     (" ", "\t", "\n", "\r", "'", '"', "<", ">", "`", "(", ")", "[", "]", ",", ";", "&", "?")
 )
 _BARE_USER_PASS_AT_RE = re.compile(r"^[^/\s:]+:[^\s@]+@[^\s]+\Z")
+_BARE_SLASH_AT_RE = re.compile(r"/@|@/")
 _BARE_SLASH_AT_BACK_DELIMS = frozenset(
     (" ", "\t", "\n", "\r", "'", '"', "<", ">", "`", "(", ")", "[", "]", ",", ";", "&", "?", "#", "@", "=")
 )
@@ -593,33 +596,37 @@ def _redact_auth_headers(text: str) -> str:
 
 
 def _redact_bare_slash_at(text: str) -> str:
-    if "/@" not in text or ":" not in text:
+    if ("/@" not in text and "@/" not in text) or ":" not in text:
         return text
     out: list[str] = []
-    cursor = 0
+    out_cursor = 0
+    scan_pos = 0
     length = len(text)
-    while cursor < length:
-        at_pos = text.find("/@", cursor)
-        if at_pos == -1:
+    while scan_pos < length:
+        m = _BARE_SLASH_AT_RE.search(text, scan_pos)
+        if m is None:
             break
-        tok_start = at_pos
-        while tok_start > cursor and text[tok_start - 1] not in _BARE_SLASH_AT_BACK_DELIMS:
+        replace_end = m.start()
+        at_pos = replace_end + 1 if m.group(0) == "/@" else replace_end
+        tok_start = replace_end
+        while tok_start > scan_pos and text[tok_start - 1] not in _BARE_SLASH_AT_BACK_DELIMS:
             tok_start -= 1
-        prefix = text[tok_start:at_pos]
+        prefix = text[tok_start:replace_end]
         if "://" in prefix or prefix.startswith("//"):
-            cursor = at_pos + 2
+            scan_pos = at_pos + 1
             continue
-        colon = text.find(":", tok_start, at_pos)
-        if colon > tok_start and colon + 1 < at_pos and text[colon + 1] != "/":
+        colon = text.find(":", tok_start, replace_end)
+        if colon > tok_start and colon + 1 < replace_end and text[colon + 1] != "/":
             if text[tok_start:colon].lower() != "mailto":
-                out.append(text[cursor:tok_start])
+                out.append(text[out_cursor:tok_start])
                 out.append(_REDACTED)
-                cursor = at_pos + 1
+                out_cursor = at_pos
+                scan_pos = at_pos + 1
                 continue
-        cursor = at_pos + 2
+        scan_pos = at_pos + 1
     if not out:
         return text
-    out.append(text[cursor:])
+    out.append(text[out_cursor:])
     return "".join(out)
 
 
@@ -669,11 +676,54 @@ def _secret_header_repl(m: re.Match[str]) -> str:
     return "%s: %s" % (header, _REDACTED)
 
 
-def _auth_scheme_repl(m: re.Match[str]) -> str:
-    scheme, sep, token = m.group(1), m.group(2), m.group(3)
-    if _looks_like_auth_token(token):
-        return "%s%s%s" % (scheme, sep, _REDACTED)
-    return m.group(0)
+def _redact_auth_schemes(text: str) -> str:
+    out: list[str] = []
+    cursor = 0
+    pos = 0
+    length = len(text)
+    while pos < length:
+        m = _AUTH_SCHEME_RE.search(text, pos)
+        if m is None:
+            break
+        scheme, sep, token = m.group(1), m.group(2), m.group(3)
+        if _REDACTED in token:
+            scan = m.end()
+            smug_end = -1
+            while scan < length:
+                nm = _AUTH_TOKEN_NEXT_RE.match(text, scan)
+                if nm is None:
+                    break
+                next_tok = nm.group(1)
+                if next_tok == _REDACTED:
+                    scan = nm.end()
+                    continue
+                if next_tok.lower() in _AUTH_SCHEME_KEYWORDS:
+                    break
+                if _REDACTED in next_tok:
+                    smug_end = nm.end()
+                    scan = nm.end()
+                    continue
+                if _looks_like_auth_token(next_tok):
+                    smug_end = nm.end()
+                break
+            if smug_end != -1 or token != _REDACTED:
+                end_pos = smug_end if smug_end != -1 else m.end()
+                out.append(text[cursor : m.start()])
+                out.append("%s%s%s" % (scheme, sep, _REDACTED))
+                cursor = end_pos
+                pos = end_pos
+                continue
+            pos = scan
+            continue
+        if _looks_like_auth_token(token):
+            out.append(text[cursor : m.start()])
+            out.append("%s%s%s" % (scheme, sep, _REDACTED))
+            cursor = m.end()
+        pos = m.end()
+    if not out:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _digest_auth_repl(m: re.Match[str]) -> str:
@@ -712,7 +762,7 @@ def _redact_secrets_plain(text: str) -> str:
     if has_colon and ("cookie" in low or "key" in low or "token" in low):
         text = _SECRET_HEADER_RE.sub(_secret_header_repl, text)
     if "bearer" in low or "basic" in low:
-        text = _AUTH_SCHEME_RE.sub(_auth_scheme_repl, text)
+        text = _redact_auth_schemes(text)
     if has_eq and "digest" in low:
         text = _DIGEST_AUTH_RE.sub(_digest_auth_repl, text)
     if "aws4_request" in text:

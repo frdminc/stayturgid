@@ -434,6 +434,19 @@ def _secret_cases() -> list[tuple[str, str, str]]:
         ("red_smug_pct23_id", _join("%23id", "_tok", "en%3D", "%5BREDACTED%5D", tok), tok),
         ("red_smug_pct23_id_raw", _join("%23id", "_tok", "en%3D", "[REDACTED]", tok), tok),
         ("eq_dbl_slash_bare_tok", _join("tok", "en=//", tok), tok),
+        ("at_slash_bare_after_repo", _join("u_rev", ":", tok, "@/repo"), tok),
+        ("at_slash_bare_after_user_pw", _join("usr", ":", pw, "@/repo/sub"), pw),
+        ("at_slash_bare_after_eq", _join("next=", "u_rev", ":", tok, "@/repo"), tok),
+        ("at_slash_bare_after_pct", _join("next=", "u_rev%3A", tok, "%40%2Frepo"), tok),
+        ("at_slash_bare_red_prefix", _join("[REDACTED]:", tok, "@/repo"), tok),
+        ("at_slash_bare_both", _join("usr", ":", pw, "/@/repo"), pw),
+        ("red_smug_bare_auth", _join("Bea", "rer [REDACTED] ", tok), tok),
+        ("red_smug_bare_auth_basic", _join("Bas", "ic [REDACTED] ", b64_dummy), b64_dummy),
+        ("red_smug_bare_auth_plus", _join("Bea", "rer+[REDACTED]+", tok), tok),
+        ("red_smug_bare_auth_dbl_red", _join("Bea", "rer [REDACTED] [REDACTED] ", tok), tok),
+        ("red_smug_bare_auth_dbl_brack", _join("Bea", "rer [[REDACTED]] ", tok), tok),
+        ("red_smug_bare_auth_pct", _join("auth=", "Bea", "rer%20%5BREDACTED%5D%20", tok), tok),
+        ("red_smug_bare_auth_chain", _join("Bea", "rer [REDACTED] ", "Bas", "ic ", b64_dummy), b64_dummy),
     ]
 
 
@@ -518,9 +531,19 @@ def test_sanitizer_preserves_benign_strings():
         _join("%23id", "_tok", "en%3D[REDACTED]"),
         "foo%3Dbar%26baz%3Dqux",
         "https://example.com/login?next=https%3A%2F%2Fexample.com%2Fsearch%3Ftoken_count%3D42",
+        _join("Bea", "rer [REDACTED]"),
+        _join("Bea", "rer [REDACTED] expired"),
+        _join("Bas", "ic [REDACTED] ok"),
+        "mailto:alice@/repo",
     ]
     for s in benign:
         assert adb_shell.sanitize_diagnostic(s) == s
+
+    pw = _join("my", "zz", "99", "val")
+    mixed = _join("usr", ":", pw, "/@h1 and https://example.com/@alice")
+    mixed_out = adb_shell.sanitize_diagnostic(mixed)
+    assert pw not in mixed_out
+    assert mixed_out == "[REDACTED]@h1 and https://example.com/@alice"
 
 
 def test_sanitizer_adversarial_linear_time_under_100ms():
@@ -548,6 +571,10 @@ def test_sanitizer_adversarial_linear_time_under_100ms():
         ("auth_json_unterm_50k", _join('{"Auth', 'orization": "') + "a" * 50000),
         ("auth_json_esc_50k", _join('{\\"Auth', 'orization\\": \\"') + '\\\\\\"' * 8000 + '\\"}'),
         ("bare_slash_at_50k", "a:" * 25000 + "/@h"),
+        ("bare_at_slash_50k", "a:" * 25000 + "@/h"),
+        ("bare_at_slash_rep_50k", "u:p@/r " * 7142),
+        ("bare_auth_red_rep_50k", _join("Bea", "rer ") + "[REDACTED] " * 4500),
+        ("bare_auth_red_hdr_rep_50k", _join("Bea", "rer [REDACTED] ") * 2777),
         ("red_smug_50k", "[REDACTED]:" * 4500 + "@h"),
         ("pct3d_50k", "a%3D1%26" * 6250),
         ("pct253d_50k", "%2523id_token%253D" * 2700),
