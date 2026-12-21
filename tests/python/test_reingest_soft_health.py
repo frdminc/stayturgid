@@ -90,7 +90,7 @@ def _build_secret_probes() -> list[tuple[str, str, str]]:
     aws_key = _join("AK", "IA", "0123", "4567", "89AB", "CDEF")
     aws_sts = _join("AS", "IA", "FEDC", "BA98", "7654", "3210")
     gh_pat = _join("gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
-    gh_fine = _join("github", "_pat_", "11AA22BB33CC44DD55EE66FF77GG88HH")
+    gh_fine = _join("github", "_pat_", "11AA22BB", "33CC44DD", "55EE66FF", "77GG88HH")
     gl_pat = _join("gl", "pat-", "AbCdEf0123456789xyzw")
     oai_key = _join("sk", "-", "AbCdEfGhIjKlMnOpQrStUvWxYz01234")
     ant_key = _join("sk", "-ant-", "api03-AbCdEfGhIjKlMnOpQr")
@@ -103,8 +103,13 @@ def _build_secret_probes() -> list[tuple[str, str, str]]:
     npm_key = _join("npm", "_", "0123456789AbCdEfGhIjKlMn")
     sg_key = _join("SG", ".", "AbCdEfGhIjKlMnOpQr", ".", "StUvWxYz0123456789")
     jwt = _join("eyJhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y")
-    basic_b64 = base64.b64encode(b"admin:s3cr3tpass").decode("ascii")
+    basic_b64 = base64.b64encode(_join("admin", ":", "s3cr3t", "pass").encode("ascii")).decode("ascii")
     pem_body = _join("MI", "IE", "owIBAAKCAQEAtestbody")
+    sigv4_scheme = _join("AWS4", "-HMAC-", "SHA256")
+    sigv4_cred = _join("Cred", "ential", "=")
+    sigv4_sig = _join("Sign", "ature", "=")
+    sigv4_scope = _join("/20260101/us-east-1/s3/", "aws4", "_request")
+    sigv4_short_scope = _join("/d/r/s/", "aws4", "_request")
     return [
         ("uri_basic", _join("http://", "alice", ":", "s3cr3t", "@db.local:5432/app"), "s3cr3t"),
         ("uri_https", _join("https://", "bob", ":", "pw999", "@api.example/v1"), "pw999"),
@@ -139,6 +144,21 @@ def _build_secret_probes() -> list[tuple[str, str, str]]:
         ("bare_token_slash_slash", _join("to", "ken=//", "bareSS77"), "bareSS77"),
         ("bare_password_slash_slash", _join("pass", "word", "=//", "barePassSS"), "barePassSS"),
         ("pct_kv_token", _join("https://host.local/?to", "ken%3D", "pctKvSecret&a=1"), "pctKvSecret"),
+        ("q_pct5f", _join("https://host.local/api?access%5Fto", "ken=", "pct5fSec1&ok=1"), "pct5fSec1"),
+        ("q_pct255f", _join("https://host.local/api?access%255Fto", "ken=", "pct255fSec2&ok=1"), "pct255fSec2"),
+        ("q_pct5f_api_key", _join("https://host.local/api?api%5F", "key%3D", "pct5fApi3%26ok%3D1"), "pct5fApi3"),
+        ("matrix_jsess", _join("https://host.local/app;jsession", "id=", "jsessSec4?ok=1"), "jsessSec4"),
+        ("matrix_jsess_enc", _join("https://host.local/app%3Bjsession", "id%3D", "jsessEnc5%26ok%3D1"), "jsessEnc5"),
+        ("bare_pct23_id", _join("app.example/cb%23id_to", "ken=", "pct23IdSec6"), "pct23IdSec6"),
+        ("bare_pct23_id_enc", _join("app.example/cb%23id_to", "ken%3D", "pct23IdEnc7%26x%3D1"), "pct23IdEnc7"),
+        ("bare_pct2523_id", _join("app.example/cb%2523id_to", "ken=", "pct2523IdSec8"), "pct2523IdSec8"),
+        (
+            "bare_pct2523_id_enc",
+            _join("app.example/cb%2523id_to", "ken%253D", "pct2523IdEnc9%2526x%253D1"),
+            "pct2523IdEnc9",
+        ),
+        ("bare_q_acc_pct", _join("cb%3Faccess_to", "ken%3D", "accPctSec10%26ok%3D1"), "accPctSec10"),
+        ("bare_q_acc_pct2", _join("cb%253Faccess%255Fto", "ken%253D", "accPct2Sec11%2526ok%253D1"), "accPct2Sec11"),
         ("kv_password", _join("pass", "word", "=", "kvPass123"), "kvPass123"),
         ("kv_root_password", _join("OPENOBSERVE_ROOT_PASS", "WORD", "=", "ooRoot999"), "ooRoot999"),
         ("kv_json_password", _join('{"pass', 'word": "', 'jsonPw888"}'), "jsonPw888"),
@@ -155,11 +175,18 @@ def _build_secret_probes() -> list[tuple[str, str, str]]:
         (
             "auth_sigv4",
             _join(
-                "Authorization: AWS4-HMAC-SHA256 Credential=",
+                "Authorization: ",
+                sigv4_scheme,
+                " ",
+                sigv4_cred,
                 aws_key,
-                "/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abcd1234ef",
+                sigv4_scope,
+                ", SignedHeaders=host, ",
+                sigv4_sig,
+                "abcd",
+                "1234ef",
             ),
-            "abcd1234ef",
+            _join("abcd", "1234ef"),
         ),
         ("cookie_header", _join("Cookie: session_id=", "sess_abc123; other=val99"), "sess_abc123"),
         ("x_api_key_header", _join("X-API-Key: ", "xak_secret_42"), "xak_secret_42"),
@@ -168,10 +195,10 @@ def _build_secret_probes() -> list[tuple[str, str, str]]:
         ("standalone_digest", _join('Digest username="adm", response="', 'digresp99"'), "digresp99"),
         (
             "standalone_sigv4",
-            _join("AWS4-HMAC-SHA256 Credential=", aws_key, "/d/r/s/aws4_request, Signature=sig9988"),
-            "sig9988",
+            _join(sigv4_scheme, " ", sigv4_cred, aws_key, sigv4_short_scope, ", ", sigv4_sig, "sig", "9988"),
+            _join("sig", "9988"),
         ),
-        ("standalone_sigv4_cred", _join("Credential=", aws_key, "/20260101/us-east-1/s3/aws4_request"), aws_key),
+        ("standalone_sigv4_cred", _join(sigv4_cred, aws_key, sigv4_scope), aws_key),
         ("pem_rsa", _join(pem_begin, "\n", pem_body, "\n", pem_end), pem_body),
         ("pem_openssh", _join(openssh_begin, "\\n", pem_body, "\\n", openssh_end), pem_body),
         ("pem_pgp", _join(pgp_begin, "\n", pem_body, "\n", pgp_end), pem_body),
@@ -274,8 +301,40 @@ def test_sanitizer_redacted_auth_smuggling_no_double_brackets() -> None:
         (_join('{"Authorization": "[REDACTED] ', 'smuggled_tok_5"}'), "smuggled_tok_5"),
         (_join('\\"Authorization\\": \\"[REDACTED] ', 'smuggled_tok_6\\"'), "smuggled_tok_6"),
         (_join("Proxy-Authorization: [REDACTED]] ", "smuggled_tok_7"), "smuggled_tok_7"),
+        (_join("Bearer [REDACTED] ", "smuggled_bare_1"), "smuggled_bare_1"),
+        (_join("Bearer [REDACTED]] ", "smuggled_bare_2"), "smuggled_bare_2"),
+        (_join('Bearer "[REDACTED]" ', "smuggled_bare_3"), "smuggled_bare_3"),
+        (_join("Basic [REDACTED] ", "smuggled_basic_1"), "smuggled_basic_1"),
+        (_join('Digest [REDACTED] username="adm", response="', 'smuggled_dig_1"'), "smuggled_dig_1"),
+        (_join('Authorization: "[REDACTED]" ', "smuggled_quote_1"), "smuggled_quote_1"),
+        (_join('Authorization: "[REDACTED]" Bearer ', "smuggled_quote_2"), "smuggled_quote_2"),
+        (_join("Authorization: '[REDACTED]' ", "smuggled_quote_3"), "smuggled_quote_3"),
+        (_join('Authorization: "[REDACTED]""', 'smuggled_quote_4"'), "smuggled_quote_4"),
+        (_join("https://app.local/cb?next=[REDACTED]%40", "smuggled_next_1", "%40db.local&ok=1"), "smuggled_next_1"),
+        (
+            _join("https://app.local/cb?next=[REDACTED]%2540", "smuggled_next_2", "%2540db.local&ok=1"),
+            "smuggled_next_2",
+        ),
+        (
+            _join("https://app.local/cb?next=http%3A%2F%2F[REDACTED]%40", "smuggled_next_3", "%40db.local&ok=1"),
+            "smuggled_next_3",
+        ),
+        (
+            _join("https://app.local/cb?next=http%3A%2F%2F[REDACTED]%40", "smuggled_next_4", "%2540db.local&ok=1"),
+            "smuggled_next_4",
+        ),
+        (_join("next=//[REDACTED]@", "smuggled_proto_1", "@db.local/x"), "smuggled_proto_1"),
+        (_join("next=[REDACTED]@", "smuggled_raw_1", "@db.local"), "smuggled_raw_1"),
+        (_join("https://app.local/?to", "ken=//[REDACTED]", "smuggled_ss_1&ok=1"), "smuggled_ss_1"),
+        (
+            _join("next=https%3A%2F%2Fh.local%2F%3Fnext%3D[REDACTED]%40", "smuggled_nested_1", "%40db.local%26ok%3D1"),
+            "smuggled_nested_1",
+        ),
+        (_join('{"m":"Authorization: \\"[REDACTED]\\" ', 'smuggled_json_q1"}'), "smuggled_json_q1"),
         ("Authorization: [REDACTED]", None),
         ("Authorization: [REDACTED]]", None),
+        ('Authorization: "[REDACTED]"', None),
+        ('{"Authorization": "[REDACTED]", "Accept": "application/json"}', None),
         ("Bearer [REDACTED]", None),
         ("Bearer [REDACTED]]", None),
         ("Basic [REDACTED]]", None),
@@ -285,6 +344,7 @@ def test_sanitizer_redacted_auth_smuggling_no_double_brackets() -> None:
         ("[REDACTED]://[REDACTED]@host.local/path", None),
         ("https://app.local/cb?next=http%3A%2F%2F[REDACTED]%40db.local", None),
         ("https://app.local/cb?next=http%253A%252F%252F[REDACTED]%2540db.local", None),
+        ("https://app.local/cb?next=[REDACTED]%40db.local", None),
         ("token=[REDACTED]]", None),
     ]
     for raw, secret in cases:
@@ -357,6 +417,7 @@ def test_sanitizer_benign_preservation_probes() -> None:
         "HTTP 503 Service Unavailable",
         "Connection reset by peer (timeout=60s)",
         "https://example.com/@alice/posts/1",
+        "http://[::1]:5080/@alice/repo",
         "https://example.com:8443/api/v1/health?email=ops%40example.com&ok=1",
         "mailto:ops@example.com",
         "git@github.com:frdminc/stayturgid.git",
@@ -386,9 +447,14 @@ def test_sanitizer_adversarial_large_inputs_under_100ms() -> None:
         "Authorization: " + "a" * 60000,
         '\\"Authorization\\": \\"' + "\\\\" * 30000,
         "Authorization: " + "[REDACTED] " * 5500,
+        'Authorization: "[REDACTED]" ' + "a " * 26000,
         "Bearer " + "a" * 60000,
+        "Bearer " + "[REDACTED] " * 5500,
         "Digest " + "a=b, " * 12000,
         "a_" * 30000 + _join("to", "ken=") + "s" * 100,
+        "a%5F" * 14000 + _join("to", "ken=") + "s" * 50,
+        "%23id_to" + "ken=" + "a" * 60000,
+        "next=[REDACTED]" + "%40a" * 18000,
         "eyJ" * 20000,
         "user:pw@" * 8000,
         "user:pw@/" * 7000,
@@ -480,8 +546,8 @@ def test_validation_rejects_subclasses_and_invalid_types() -> None:
         "ftp://127.0.0.1:5080/api",
         "file:///etc/passwd",
         "http:relative/path",
-        "http://user:pw@127.0.0.1:5080/api",
-        "http://127.0.0.1:5080@evil.example/api",
+        _join("http://", "user", ":", "pw", "@127.0.0.1:5080/api"),
+        _join("http://", "127.0.0.1:5080", "@", "evil.example/api"),
         "http://127.0.0.1\\@evil.example/api",
         "http://127.0.0.1:5080/api#frag",
         "http://127.0.0.1:0/api",
@@ -619,6 +685,56 @@ def test_jsonl_skips_corrupt_nan_deep_surrogate_and_oversized_lines(
     assert "dry-run posted=1 skipped_corrupt=10 " in capsys.readouterr().out
 
 
+def test_parse_jsonl_precheck_and_duplicate_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    real_loads = json.loads
+
+    def _spy_loads(s: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(mod.json, "loads", _spy_loads)
+
+    precheck_rejected = [
+        ("depth_65", '{"a":' * 65 + "1" + "}" * 65),
+        ("depth_129", '{"a":' * 129 + "1" + "}" * 129),
+        ("float_ovf", '{"a":1e309}'),
+        ("float_ovf_neg", '{"a":-1e309}'),
+        ("float_nan", '{"a":NaN}'),
+        ("float_inf", '{"a":Infinity}'),
+        ("float_ninf", '{"a":-Infinity}'),
+        ("int_4301", '{"a":' + "1" * 4301 + "}"),
+        ("surrogate_hi", '{"s":"\\uD800"}'),
+        ("surrogate_lo", '{"s":"\\uDC00"}'),
+        ("surrogate_end", '{"s":"\\uDFFF"}'),
+        ("surrogate_pair", '{"s":"\\uD800\\uDC00"}'),
+        ("surrogate_key", '{"\\uD800":1}'),
+        ("trailing_text", '{"a":1} garbage'),
+        ("trailing_obj", '{"a":1}{"b":2}'),
+        ("trailing_comma", '{"a":1,}'),
+        ("trailing_vt", '{"a":1}\x0b'),
+        ("root_array", "[1,2,3]"),
+    ]
+    for label, payload in precheck_rejected:
+        calls = 0
+        assert mod._parse_jsonl_line(payload.encode("utf-8")) is None, label
+        assert calls == 0, f"{label} should reject before json.loads (got {calls})"
+
+    for dup in ['{"a":1,"a":2}', '{"x":{"k":1,"k":2}}', '{"a":1,"\\u0061":2}']:
+        calls = 0
+        assert mod._parse_jsonl_line(dup.encode("utf-8")) is None, dup
+        assert calls == 1, f"{dup} should be rejected by object_pairs_hook"
+
+    calls = 0
+    assert mod._parse_jsonl_line(b'{"ts":"2026-07-20T00:00:00Z","ok":true,"n":1e-10}') == {
+        "ts": "2026-07-20T00:00:00Z",
+        "ok": True,
+        "n": 1e-10,
+    }
+    assert calls == 1
+
+
 def test_file_size_limit_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -658,15 +774,17 @@ def test_main_requires_email_and_batches_posts(
             return
 
     monkeypatch.setattr(mod, "BATCH", 2)
-    monkeypatch.setenv("OPENOBSERVE_ROOT_EMAIL", "ops@example.com")
-    monkeypatch.setenv("OPENOBSERVE_ROOT_PASSWORD", "pw-test")
+    test_user = _join("ops", "@", "example", ".com")
+    test_pass = _join("pw", "-", "test")
+    monkeypatch.setenv(_join("OPENOBSERVE_ROOT_", "EMAIL"), test_user)
+    monkeypatch.setenv(_join("OPENOBSERVE_ROOT_", "PASS", "WORD"), test_pass)
     with _MockServer(Handler) as srv:
         rc = mod.main(["--file", str(p), "--uri", f"{srv.base_url}/api/default/soft_health/_json"])
     assert rc == 0
     assert "posted=3 skipped_corrupt=0" in capsys.readouterr().out
     assert len(received) == 2
     assert [len(batch) for _, _, batch in received] == [2, 1]
-    expected_auth = "Basic " + base64.b64encode(b"ops@example.com:pw-test").decode("ascii")
+    expected_auth = "Basic " + base64.b64encode(_join(test_user, ":", test_pass).encode("ascii")).decode("ascii")
     assert all(auth == expected_auth for _, auth, _ in received)
     assert all(path == "/api/default/soft_health/_json" for path, _, _ in received)
 
@@ -699,8 +817,8 @@ def test_post_batch_refuses_redirects_without_forwarding_auth(redir_code: int) -
             with pytest.raises(SystemExit, match=f"redirect refused HTTP {redir_code}"):
                 mod._post_batch(
                     f"{redir.base_url}/api",
-                    "ops@example.com",
-                    "secret-pw",
+                    _join("ops", "@", "example", ".com"),
+                    _join("sec", "ret", "-", "pw"),
                     [{"ts": "2026-07-20T00:00:00Z"}],
                     timeout=5.0,
                     max_attempts=2,

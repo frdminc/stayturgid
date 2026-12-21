@@ -72,6 +72,7 @@ MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_JSON_DEPTH = 64
 MAX_JSON_KEYS_PER_OBJECT = 1024
 MAX_JSON_NODES = 10000
+MAX_JSON_INT_DIGITS = 4300
 MAX_PATH_LEN = 4096
 MAX_URI_LEN = 2048
 MAX_BASE_URI_LEN = 512
@@ -89,6 +90,7 @@ _REDACTED = "[REDACTED]"
 
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?)?$")
+_JSON_STR_SCAN_RE = re.compile(r'["\\\x00-\x1f\ud800-\udfff]')
 
 # ANSI / OSC / DCS / SOS / PM / APC / 2-byte ESC sequences with bounded quantifiers (O(N)).
 _ANSI_RE = re.compile(
@@ -107,18 +109,50 @@ _URI_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})://")
 _PCT1_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})%3a%2f%2f", re.IGNORECASE)
 _PCT2_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})%253a%252f%252f", re.IGNORECASE)
 _PROTO_REL_CREDS_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s=\"'(&?]))//([^/\s?#\"'<>()\[\]{},;:@]{0,128}:[^/\s?#\"'<>()\[\]{},;@]{0,256})@(?=[A-Za-z0-9\[/])"
+    r"(?:(?<=^)|(?<=[\s=\"'(&?]))//"
+    r"(\[REDACTED\]@[^/\s?#\"'<>()\[\]{},;]{0,256}|[^/\s?#\"'<>()\[\]{},;:@]{0,128}:[^/\s?#\"'<>()\[\]{},;]{0,256})"
+    r"@(?=[A-Za-z0-9\[/])"
 )
-_BARE_AT_SLASH_RE = re.compile(r"(?<![A-Za-z0-9_./:-])([^\s/:@\"'<>()\[\]{},;]{1,64}:[^\s@\"'<>()\[\]{},;]{0,128})@/")
-_BARE_Q_NEXT_ENC_RE = re.compile(
-    r"(?:(?<=^)|(?<=[?&;\s\"',({]))"
-    r"((?:next|redirect|return|return_to|url|uri|target|dest|goto|continue|callback)=)"
-    r"([^&\s\"'<>()\[\]{},;]{1,512})",
+_BARE_AT_SLASH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])"
+    r"(\[REDACTED\]@[^\s/\"'<>()\[\]{},;]{0,128}|[^\s/:@\"'<>()\[\]{},;]{1,64}:[^\s/\"'<>()\[\]{},;]{0,128})@/"
+)
+_BARE_Q_NEXT_KEY_RE = re.compile(
+    r"(?:(?<=^)|(?<=[?&;\s\"',({])|(?<=%2[36])|(?<=%3[bBfF])|(?<=%252[36])|(?<=%253[bBfF]))"
+    r"((?:next|redirect|return|return_to|url|uri|target|dest|goto|continue|callback)(?:=|%(?:25)?3[dD]))",
     re.IGNORECASE,
 )
+_BARE_Q_NEXT_VAL_RE = re.compile(r"((?:\[REDACTED\]\]*|[^&\s\"'<>()\[\]{},;]){1,512})")
 _ENC_COLON_RE = re.compile(r"%253a|%3a", re.IGNORECASE)
-_ENC_AT_RE = re.compile(r"%2540|%40", re.IGNORECASE)
+_ENC_AT_RE = re.compile(r"%2540|%40|@", re.IGNORECASE)
+_ENC_SLASH_RE = re.compile(r"%252f|%2f|/", re.IGNORECASE)
 _URI_STOP_RE = re.compile(r"[ \t\n\"')]},;?#]")
+_PCT1_BOUNDARY_TOKS = frozenset(
+    {
+        "%20",
+        "%22",
+        "%23",
+        "%26",
+        "%27",
+        "%28",
+        "%29",
+        "%2c",
+        "%2f",
+        "%3a",
+        "%3b",
+        "%3c",
+        "%3d",
+        "%3e",
+        "%3f",
+        "%5b",
+        "%5d",
+        "%7b",
+        "%7d",
+    }
+)
+_PCT2_BOUNDARY_TOKS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_BOUNDARY_TOKS)
+_PCT1_VALUE_STOPS = frozenset({"%20", "%22", "%23", "%26", "%27", "%2c", "%3b", "%3f", "%0a", "%0d"})
+_PCT2_VALUE_STOPS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_VALUE_STOPS)
 
 _AUTH_HEADER_RE = re.compile(
     r"(?<![A-Za-z0-9_-])"
@@ -127,7 +161,24 @@ _AUTH_HEADER_RE = re.compile(
     r"(\\{0,3}[\"'])?[ \t]*[:=][ \t]*",
     re.IGNORECASE,
 )
-_KV_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9_-]{0,63})(\\{0,3}[\"'])?[ \t]*([:=])[ \t]*")
+_KV_KEY_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])"
+    r"|(?<=%2[0236789cCfF])"
+    r"|(?<=%3[aAbBcCdDeEfF])"
+    r"|(?<=%5[bBdD])"
+    r"|(?<=%7[bBdD])"
+    r"|(?<=%252[0236789cCfF])"
+    r"|(?<=%253[aAbBcCdDeEfF])"
+    r"|(?<=%255[bBdD])"
+    r"|(?<=%257[bBdD]))"
+    r"([A-Za-z](?:[A-Za-z0-9_-]|%(?:25)?(?:5[fF]|2[dD])){0,63})"
+    r"(\\{0,3}[\"'])?[ \t]*([:=]|%(?:25)?3[dD])[ \t]*"
+)
+_SCHEME_RED_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(Bearer|Basic|Digest|AWS4-HMAC-SHA256)[ \t]+",
+    re.IGNORECASE,
+)
+_KV_CONT_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_-]{0,31}=")
 _AUTH_HEADER_NAMES = frozenset(
     {
         "authorization",
@@ -177,6 +228,9 @@ _SECRET_KEY_EXACT = frozenset(
         "session_id",
         "session-id",
         "sessionid",
+        "jsessionid",
+        "phpsessid",
+        "aspsessionid",
         "x-amz-signature",
         "x-amz-credential",
         "x-amz-security-token",
@@ -202,6 +256,8 @@ _SECRET_KEY_SUFFIXES = (
     "-apikey",
     "_access_key",
     "-access-key",
+    "_secret_key",
+    "-secret-key",
     "_private_key",
     "-private-key",
     "_passphrase",
@@ -210,6 +266,10 @@ _SECRET_KEY_SUFFIXES = (
     "-signature",
     "_credential",
     "-credential",
+    "_session_id",
+    "-session-id",
+    "_sessionid",
+    "-sessionid",
 )
 
 _BEARER_RE = re.compile(
@@ -236,12 +296,6 @@ _SIGV4_RE = re.compile(
 )
 _SIGV4_CRED_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(Credential=)[^,\s\"'&\n]{1,256}/aws4_request",
-    re.IGNORECASE,
-)
-_PCT_KV_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
-    r"(token|password|passwd|secret|api_key|api-key|apikey|access_token|refresh_token|signature|sig)"
-    r"(%3[dD])([^&\s\"'<>()\[\]{},;\n]+)",
     re.IGNORECASE,
 )
 
@@ -502,7 +556,11 @@ def _redact_scheme_uris(
         else:
             # Possible slash inside password before '@' (e.g. user:/@host or user:p/w@host)
             before_slash = span_low[:slash_pos]
-            colon_pos, colon_len = _find_first(before_slash, colon_toks)
+            colon_search_start = 0
+            if before_slash.startswith("["):
+                close_br = before_slash.find("]")
+                colon_search_start = len(before_slash) if close_br == -1 else close_br + 1
+            colon_pos, colon_len = _find_first(before_slash, colon_toks, colon_search_start)
             if colon_pos != -1:
                 pw_prefix = before_slash[colon_pos + colon_len :]
                 # Check slash-only password right after colon: user:/@host, user://@host
@@ -550,7 +608,7 @@ def _redact_uri_creds(text: str) -> str:
         text,
         _PCT1_SCHEME_RE,
         slash_tokens=("%2f", "/"),
-        at_tokens=("%40", "@"),
+        at_tokens=("%40", "%2540", "@"),
         encoded_stops=("%26", "&", "%3f", "%23"),
     )
     text = _redact_scheme_uris(
@@ -573,24 +631,59 @@ def _redact_uri_creds(text: str) -> str:
             return match.group(0)
         return f"{_REDACTED}@/"
 
-    def _repl_bare_q_next(match: re.Match[str]) -> str:
-        key_eq = match.group(1)
-        val = match.group(2)
-        if _PCT1_SCHEME_RE.search(val) is not None or _PCT2_SCHEME_RE.search(val) is not None:
-            return match.group(0)
-        if _ENC_COLON_RE.search(val) is None:
-            return match.group(0)
-        at_match = _ENC_AT_RE.search(val)
-        if at_match is None:
-            return match.group(0)
-        if val[: at_match.start()] == _REDACTED:
-            return match.group(0)
-        return f"{key_eq}{_REDACTED}{val[at_match.start() :]}"
-
     text = _PROTO_REL_CREDS_RE.sub(_repl_proto_rel, text)
     text = _BARE_AT_SLASH_RE.sub(_repl_bare_at_slash, text)
-    text = _BARE_Q_NEXT_ENC_RE.sub(_repl_bare_q_next, text)
-    return text
+    if "@" not in text and "%40" not in text.lower() and "%2540" not in text.lower():
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for km in _BARE_Q_NEXT_KEY_RE.finditer(text):
+        if km.start() < cursor:
+            continue
+        val_m = _BARE_Q_NEXT_VAL_RE.match(text, km.end())
+        if val_m is None:
+            continue
+        key_eq = km.group(1)
+        full_val = val_m.group(1)
+        val = full_val
+        if "%" in key_eq:
+            low_val = full_val.lower()
+            stop_idx = len(full_val)
+            for tok in _PCT2_VALUE_STOPS:
+                found = low_val.find(tok)
+                if found != -1 and found < stop_idx:
+                    stop_idx = found
+            for tok in _PCT1_VALUE_STOPS:
+                found = low_val.find(tok)
+                if found != -1 and found < stop_idx:
+                    stop_idx = found
+            val = full_val[:stop_idx]
+        if (
+            _URI_SCHEME_RE.search(val) is not None
+            or _PCT1_SCHEME_RE.search(val) is not None
+            or _PCT2_SCHEME_RE.search(val) is not None
+        ):
+            continue
+        slash_m = _ENC_SLASH_RE.search(val)
+        auth_limit = len(val) if slash_m is None else slash_m.start()
+        at_matches = list(_ENC_AT_RE.finditer(val, 0, auth_limit))
+        if not at_matches:
+            continue
+        last_at = at_matches[-1].start()
+        prefix = val[:last_at]
+        if prefix == _REDACTED:
+            continue
+        has_colon = ":" in prefix or _ENC_COLON_RE.search(prefix) is not None
+        is_redacted_prefix = prefix.startswith(_REDACTED)
+        if not has_colon and not is_redacted_prefix and len(at_matches) < 2:
+            continue
+        parts.append(text[cursor : km.end()])
+        parts.append(_REDACTED)
+        cursor = km.end() + last_at
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _match_open_quote(text: str, pos: int) -> tuple[str, str, int]:
@@ -654,12 +747,218 @@ def _consume_unquoted_value(text: str, start: int, *, single_token: bool) -> int
             ch = text[i]
             if ch in " \t\n&\"'<>(),;}\r":
                 break
-            if ch == "]" and not text[start:i].startswith(_REDACTED):
+            if ch == "]" and not text[start : i + 1].startswith(_REDACTED):
                 break
             i += 1
         return i
     end = text.find("\n", start)
     return n if end == -1 else end
+
+
+def _normalize_kv_key(raw_key: str) -> str:
+    low = raw_key.lower()
+    if "%" not in low:
+        return low
+    return low.replace("%255f", "_").replace("%5f", "_").replace("%252d", "-").replace("%2d", "-")
+
+
+def _has_encoded_boundary_before(text_low: str, pos: int) -> bool:
+    if pos >= 5 and text_low[pos - 5 : pos] in _PCT2_BOUNDARY_TOKS:
+        return True
+    if pos >= 3 and text_low[pos - 3 : pos] in _PCT1_BOUNDARY_TOKS:
+        return True
+    return False
+
+
+def _consume_kv_unquoted_value(
+    text: str,
+    text_low: str,
+    start: int,
+    *,
+    stop_encoded: bool,
+    stop_url_delims: bool,
+    stop_slash: bool,
+) -> int:
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch in " \t\n&\"'<>(),;}\r":
+            break
+        if stop_url_delims and ch in "?#":
+            break
+        if stop_slash and ch == "/":
+            break
+        if ch == "]" and not text[start : i + 1].lstrip("/").startswith(_REDACTED):
+            break
+        if stop_encoded and ch == "%":
+            if i + 5 <= n and text_low[i : i + 5] in _PCT2_VALUE_STOPS:
+                break
+            if i + 3 <= n and text_low[i : i + 3] in _PCT1_VALUE_STOPS:
+                break
+        i += 1
+    return i
+
+
+def _consume_smuggled_header_tail(text: str, pos: int, *, bs: int) -> int:
+    """If a quoted auth header value is followed by smuggled text, return end offset; else -1."""
+    n = len(text)
+    if pos >= n:
+        return -1
+    j = pos
+    while j < n and text[j] in " \t":
+        j += 1
+    if j >= n or text[j] == "\n":
+        return -1
+    if j == pos:
+        if text[j] in ('"', "'") and bs == 0:
+            pass
+        elif text[j] == "\\" and bs > 0:
+            k = 0
+            while j + k < n and text[j + k] == "\\":
+                k += 1
+            if not (k == bs and j + k < n and text[j + k] in ('"', "'")):
+                return -1
+        else:
+            return -1
+    elif text[j] in ",;})>]":
+        return -1
+    elif bs > 0 and text[j] in ('"', "'"):
+        return -1
+    elif bs > 0 and text[j] == "\\":
+        k = 0
+        while j + k < n and text[j + k] == "\\":
+            k += 1
+        if k < bs and j + k < n and text[j + k] in ('"', "'"):
+            return -1
+
+    end = j
+    while end < n:
+        ch = text[end]
+        if ch == "\n":
+            break
+        if bs > 0 and ch in ('"', "'"):
+            break
+        if bs > 0 and ch == "\\":
+            k = 0
+            while end + k < n and text[end + k] == "\\":
+                k += 1
+            if k < bs and end + k < n and text[end + k] in ('"', "'"):
+                break
+            end += k
+            if end < n and text[end] != "\n":
+                end += 1
+            continue
+        end += 1
+    return end
+
+
+def _consume_scheme_kv_value(text: str, pos: int) -> int:
+    n = len(text)
+    vq, vqch, vbs = _match_open_quote(text, pos)
+    if vq:
+        _, end = _find_close_quote(text, pos + len(vq), vqch, vbs)
+        return end
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch in " \t\n,;})>\"'\\":
+            break
+        if ch == "]" and not text[pos : i + 1].startswith(_REDACTED):
+            break
+        i += 1
+    return i
+
+
+def _consume_standalone_redacted_tail(text: str, pos: int, *, allow_kv_commas: bool) -> int:
+    """If a standalone auth scheme starts with [REDACTED], consume any smuggled tail."""
+    n = len(text)
+    open_q, qch, open_bs = _match_open_quote(text, pos)
+    if open_q:
+        val_start = pos + len(open_q)
+        if not text.startswith(_REDACTED, val_start):
+            return -1
+        i = val_start + len(_REDACTED)
+        while i < n and text[i] == "]":
+            i += 1
+        c_end, after_close = _find_close_quote(text, i, qch, open_bs)
+        if c_end != i:
+            return -1
+        i = after_close
+    elif text.startswith(_REDACTED, pos):
+        open_bs = -1
+        i = pos + len(_REDACTED)
+        while i < n and text[i] == "]":
+            i += 1
+    else:
+        return -1
+
+    while i < n:
+        j = i
+        while j < n and text[j] in " \t":
+            j += 1
+        if j >= n or text[j] == "\n":
+            break
+        ch = text[j]
+        if ch in ",;})>]":
+            if allow_kv_commas and ch == ",":
+                km = _KV_CONT_RE.match(text, j + 1)
+                if km is not None:
+                    i = _consume_scheme_kv_value(text, km.end()) if km.end() < n else km.end()
+                    continue
+            break
+        if j == i:
+            break
+        if ch == "\\":
+            k = 0
+            while j + k < n and text[j + k] == "\\":
+                k += 1
+            if j + k < n and text[j + k] in ('"', "'"):
+                if open_bs == -1 or k <= open_bs:
+                    break
+            j += k
+            if j < n and text[j] != "\n":
+                j += 1
+            i = j
+            continue
+        if ch in ('"', "'"):
+            if open_bs > 0:
+                break
+            _, i = _find_close_quote(text, j + 1, ch, 0)
+            continue
+        while j < n and text[j] not in " \t\n,;})>]\"'\\=":
+            j += 1
+        if j < n and text[j] == "=" and j > i:
+            j = _consume_scheme_kv_value(text, j + 1)
+        elif j < n and text[j] == "]":
+            while j < n and text[j] == "]":
+                j += 1
+        i = j
+    return i
+
+
+def _redact_standalone_redacted_schemes(text: str) -> str:
+    if _REDACTED not in text:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for m in _SCHEME_RED_PREFIX_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        scheme = m.group(1).lower()
+        end = _consume_standalone_redacted_tail(
+            text,
+            m.end(),
+            allow_kv_commas=scheme in ("digest", "aws4-hmac-sha256"),
+        )
+        if end != -1:
+            parts.append(text[cursor : m.end()])
+            parts.append(_REDACTED)
+            cursor = end
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _normalize_redacted_value(raw: str) -> str:
@@ -691,10 +990,20 @@ def _redact_headers_and_kv(text: str) -> str:
                 content_end, after_close = _find_close_quote(text, content_start, qch, bs)
                 close_tok = text[content_end:after_close]
                 raw_val = text[content_start:content_end]
-                parts.append(open_q)
-                parts.append(_normalize_redacted_value(raw_val))
-                parts.append(close_tok)
-                cursor = after_close
+                smug_end = _consume_smuggled_header_tail(text, after_close, bs=bs)
+                if smug_end != -1:
+                    if bs > 0:
+                        parts.append(open_q)
+                        parts.append(_REDACTED)
+                        parts.append(close_tok)
+                    else:
+                        parts.append(_REDACTED)
+                    cursor = smug_end
+                else:
+                    parts.append(open_q)
+                    parts.append(_normalize_redacted_value(raw_val))
+                    parts.append(close_tok)
+                    cursor = after_close
             else:
                 val_end = _consume_unquoted_value(text, val_start, single_token=single_token)
                 raw_val = text[val_start:val_end]
@@ -710,22 +1019,28 @@ def _redact_headers_and_kv(text: str) -> str:
         text = "".join(parts)
         low = text.lower()
 
-    # Pass B: generic secret key=value / JSON "key": "val" (incl. =// and bare token=//).
-    if not any(hint in low for hint in ("pass", "pwd", "secret", "token", "key", "sig", "cred", "session")):
+    # Pass B: generic secret key=value / encoded query/fragment / matrix params / JSON "key": "val".
+    if not any(hint in low for hint in ("pass", "pwd", "secret", "token", "key", "sig", "cred", "sess")):
         return text
     parts = []
     cursor = 0
     for m in _KV_KEY_RE.finditer(text):
         if m.start() < cursor:
             continue
-        key_low = m.group(1).lower()
+        key_low = _normalize_kv_key(m.group(1))
         if key_low in _AUTH_HEADER_NAMES:
             continue
         if key_low not in _SECRET_KEY_EXACT and not key_low.endswith(_SECRET_KEY_SUFFIXES):
             continue
         val_start = m.end()
         parts.append(text[cursor:val_start])
-        open_q, qch, bs = _match_open_quote(text, val_start)
+        sep_low = m.group(3).lower()
+        enc_sep = sep_low.startswith("%")
+        enc_boundary = _has_encoded_boundary_before(low, m.start())
+        is_matrix_sess = key_low in ("jsessionid", "phpsessid", "aspsessionid") or (
+            m.start() > 0 and text[m.start() - 1] == ";"
+        )
+        open_q, qch, bs = ("", "", -1) if enc_sep else _match_open_quote(text, val_start)
         if open_q:
             content_start = val_start + len(open_q)
             content_end, after_close = _find_close_quote(text, content_start, qch, bs)
@@ -736,7 +1051,14 @@ def _redact_headers_and_kv(text: str) -> str:
             parts.append(close_tok)
             cursor = after_close
         else:
-            val_end = _consume_unquoted_value(text, val_start, single_token=True)
+            val_end = _consume_kv_unquoted_value(
+                text,
+                low,
+                val_start,
+                stop_encoded=enc_sep or enc_boundary,
+                stop_url_delims=enc_sep or enc_boundary or is_matrix_sess,
+                stop_slash=is_matrix_sess,
+            )
             raw_val = text[val_start:val_end]
             parts.append(_normalize_redacted_value(raw_val))
             cursor = val_end
@@ -752,9 +1074,13 @@ def _sanitize_diag(value: object, *, max_len: int | None = None) -> str:
         text = _redact_pem_blocks(text)
     if "@" in text or "%" in text:
         text = _redact_uri_creds(text)
-    if ":" in text or "=" in text:
-        text = _redact_headers_and_kv(text)
     low = text.lower()
+    if ":" in text or "=" in text or "%3d" in low or "%253d" in low:
+        text = _redact_headers_and_kv(text)
+        low = text.lower()
+    if any(tok in low for tok in ("bearer", "basic", "digest", "aws4-hmac-sha256")):
+        text = _redact_standalone_redacted_schemes(text)
+        low = text.lower()
     if "bearer" in low:
         text = _BEARER_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     if "basic" in low:
@@ -765,8 +1091,6 @@ def _sanitize_diag(value: object, *, max_len: int | None = None) -> str:
         text = _SIGV4_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     if "credential=" in low:
         text = _SIGV4_CRED_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}/aws4_request", text)
-    if "%3d" in low:
-        text = _PCT_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
     text = _API_KEY_RE.sub(_REDACTED, text)
     if "[REDACTED]]" in text:
         text = _REDACTED_DOUBLE_BRACKET_RE.sub(_REDACTED, text)
@@ -957,6 +1281,232 @@ def _reject_non_finite_json(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    if len(pairs) > MAX_JSON_KEYS_PER_OBJECT:
+        raise ValueError("JSON object exceeds maximum key count")
+    obj: dict[str, object] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate JSON object key")
+        obj[k] = v
+    return obj
+
+
+def _scan_json_string(text: str, start: int) -> int:
+    """Validate an RFC 8259 JSON string starting at start; reject surrogates and raw controls."""
+    n = len(text)
+    i = start + 1
+    while i < n:
+        m = _JSON_STR_SCAN_RE.search(text, i)
+        if m is None:
+            return -1
+        pos = m.start()
+        ch = m.group(0)
+        if ch == '"':
+            return pos + 1
+        if ch == "\\":
+            esc_pos = pos + 1
+            if esc_pos >= n:
+                return -1
+            esc = text[esc_pos]
+            if esc in '"\\/bfnrt':
+                i = esc_pos + 1
+                continue
+            if esc == "u":
+                hex_end = esc_pos + 5
+                if hex_end > n:
+                    return -1
+                hx = text[esc_pos + 1 : hex_end]
+                if not all(c in "0123456789abcdefABCDEF" for c in hx):
+                    return -1
+                code = int(hx, 16)
+                if 0xD800 <= code <= 0xDFFF:
+                    return -1
+                i = hex_end
+                continue
+            return -1
+        return -1
+    return -1
+
+
+def _scan_json_number(text: str, start: int) -> int:
+    """Validate an RFC 8259 JSON number with bounded integer digits and finite float range."""
+    n = len(text)
+    i = start
+    if i < n and text[i] == "-":
+        i += 1
+    if i >= n:
+        return -1
+    if text[i] == "0":
+        i += 1
+        if i < n and "0" <= text[i] <= "9":
+            return -1
+    elif "1" <= text[i] <= "9":
+        int_start = i
+        while i < n and "0" <= text[i] <= "9":
+            i += 1
+        if i - int_start > MAX_JSON_INT_DIGITS:
+            return -1
+    else:
+        return -1
+
+    is_float = False
+    if i < n and text[i] == ".":
+        is_float = True
+        i += 1
+        frac_start = i
+        while i < n and "0" <= text[i] <= "9":
+            i += 1
+        if i == frac_start:
+            return -1
+
+    if i < n and text[i] in ("e", "E"):
+        is_float = True
+        i += 1
+        if i < n and text[i] in ("+", "-"):
+            i += 1
+        exp_start = i
+        while i < n and "0" <= text[i] <= "9":
+            i += 1
+        if i == exp_start:
+            return -1
+
+    if is_float:
+        if i - start > MAX_JSON_INT_DIGITS + 256:
+            return -1
+        try:
+            fval = float(text[start:i])
+        except (ValueError, OverflowError):
+            return -1
+        if not math.isfinite(fval):
+            return -1
+    return i
+
+
+def _precheck_json_object(text: str) -> bool:
+    """Iterative pre-parse gate enforcing object root, depth, nodes, keys, digits, finite floats, no surrogates/tail."""
+    n = len(text)
+    i = 0
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i >= n or text[i] != "{":
+        return False
+
+    stack: list[int] = [0]
+    counts: list[int] = [0]
+    nodes = 1
+    i += 1
+
+    while stack:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            return False
+        st = stack[-1]
+        ch = text[i]
+        if st == 0:
+            if ch == "}":
+                stack.pop()
+                counts.pop()
+                i += 1
+                continue
+            if ch != '"':
+                return False
+            end = _scan_json_string(text, i)
+            if end < 0:
+                return False
+            counts[-1] += 1
+            if counts[-1] > MAX_JSON_KEYS_PER_OBJECT:
+                return False
+            i = end
+            stack[-1] = 2
+            continue
+        if st == 1:
+            if ch != '"':
+                return False
+            end = _scan_json_string(text, i)
+            if end < 0:
+                return False
+            counts[-1] += 1
+            if counts[-1] > MAX_JSON_KEYS_PER_OBJECT:
+                return False
+            i = end
+            stack[-1] = 2
+            continue
+        if st == 2:
+            if ch != ":":
+                return False
+            i += 1
+            stack[-1] = 3
+            continue
+        if st == 4:
+            if ch == ",":
+                i += 1
+                stack[-1] = 1
+                continue
+            if ch == "}":
+                stack.pop()
+                counts.pop()
+                i += 1
+                continue
+            return False
+        if st == 7:
+            if ch == ",":
+                i += 1
+                stack[-1] = 6
+                continue
+            if ch == "]":
+                stack.pop()
+                counts.pop()
+                i += 1
+                continue
+            return False
+        if st == 5 and ch == "]":
+            stack.pop()
+            counts.pop()
+            i += 1
+            continue
+
+        stack[-1] = 4 if st == 3 else 7
+        nodes += 1
+        if nodes > MAX_JSON_NODES:
+            return False
+        if ch == "{":
+            if len(stack) >= MAX_JSON_DEPTH:
+                return False
+            stack.append(0)
+            counts.append(0)
+            i += 1
+        elif ch == "[":
+            if len(stack) >= MAX_JSON_DEPTH:
+                return False
+            stack.append(5)
+            counts.append(0)
+            i += 1
+        elif ch == '"':
+            end = _scan_json_string(text, i)
+            if end < 0:
+                return False
+            i = end
+        elif ch == "-" or ("0" <= ch <= "9"):
+            end = _scan_json_number(text, i)
+            if end < 0:
+                return False
+            i = end
+        elif text.startswith("true", i):
+            i += 4
+        elif text.startswith("false", i):
+            i += 5
+        elif text.startswith("null", i):
+            i += 4
+        else:
+            return False
+
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    return i == n
+
+
 def _is_valid_json_event(obj: object) -> bool:
     if type(obj) is not dict:
         return False
@@ -994,11 +1544,17 @@ def _is_valid_json_event(obj: object) -> bool:
 
 
 def _parse_jsonl_line(raw_line: bytes) -> dict[str, object] | None:
-    stripped = raw_line.decode("utf-8", errors="replace").strip()
+    stripped = raw_line.decode("utf-8", errors="replace").strip(" \t\r\n")
     if not stripped:
         return None
+    if not _precheck_json_object(stripped):
+        return None
     try:
-        ev = json.loads(stripped, parse_constant=_reject_non_finite_json)
+        ev = json.loads(
+            stripped,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_finite_json,
+        )
     except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     if not _is_valid_json_event(ev):
