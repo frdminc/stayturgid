@@ -629,7 +629,7 @@ def _scan_bare_at_segment_bounds(text: str, at_pos: int, floor: int, *, check_pc
 
 
 def _redact_bare_at_credentials(text: str) -> str:
-    """Redact bare ``user:pw/@host`` and ``=<smuggled>@host`` authorities without touching emails/SSH/IPv6 handles."""
+    """Redact bare ``user:pw/@host``, ``user:pw@/path``, and ``=<smuggled>@host`` authorities without touching emails/SSH/IPv6 handles."""
     has_pct = "%" in text
     if not has_pct:
         if "@" not in text:
@@ -685,7 +685,7 @@ def _redact_bare_at_credentials(text: str) -> str:
                 should_redact = True
             elif colon_idx >= 0:
                 if "/" not in before_at:
-                    should_redact = preceded_by_eq
+                    should_redact = preceded_by_eq or (0 < colon_idx < len(before_at) - 1 and after_at.startswith("/"))
                 else:
                     should_redact = _should_redact_slash_userinfo(before_at, after_at, ":", "/")
             if not should_redact:
@@ -744,7 +744,10 @@ def _redact_bare_at_credentials(text: str) -> str:
             should_redact = True
         elif colon_idx >= 0:
             if first_slash < 0:
-                should_redact = preceded_by_eq
+                should_redact = preceded_by_eq or (
+                    0 < colon_idx < len(before_at) - len(colon_tok)
+                    and after_at[:5].lower().startswith(("/", "%2f", "%252f"))
+                )
             else:
                 should_redact = _should_redact_slash_userinfo(before_at, after_at, colon_tok, slash_tok)
         if not should_redact:
