@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import importlib.util
 import os
 import stat
@@ -814,6 +815,228 @@ def test_run_repair_step_and_main_guard(bridges: ModuleType, tmp_path: Path, mon
         proc.wait(timeout=5)
         if proc.stdout is not None:
             proc.stdout.close()
+
+
+def _build_wave2_leak_and_smuggling_probes() -> list[tuple[str, str, str]]:
+    """Return (case_id, raw_input, must_not_appear) tuples covering all Batch 72 Wave 2 vectors."""
+    tok = _join("w2", "Synth", "Sec", "98765")
+    hdr_a = _join("Author", "ization")
+    hdr_pa = _join("Proxy-", "Author", "ization")
+    red = "[REDACTED]"
+    return [
+        ("at_slash_bare_plain", _join("u_rev", ":", tok, "@/repo"), tok),
+        ("at_slash_bare_pct40_raw", _join("u_rev", ":", tok, "%40/repo"), tok),
+        ("at_slash_bare_pct40_pct2f", _join("u_rev", ":", tok, "%40%2Frepo"), tok),
+        ("at_slash_bare_pct2540_pct252f", _join("u_rev", ":", tok, "%2540%252Frepo"), tok),
+        ("at_slash_bare_scheme", _join("ht", "tps://", "u_rev", ":", tok, "@/repo"), tok),
+        ("at_slash_bare_empty_user", _join(":", tok, "@/repo"), tok),
+        ("slash_only_pw_mid", _join("ht", "tps://", "user", ":p/w", tok, "@host.example/p"), tok),
+        ("slash_only_pw_lead", _join("ht", "tps://", "user", ":/", tok, "@host.example/p"), tok),
+        ("slash_only_pw_multi", _join("ht", "tps://", "user", ":a/b/", tok, "@host.example/p"), tok),
+        ("slash_only_pw_digits", _join("ht", "tps://", "user", ":1234/", tok, "@host.example/p"), tok),
+        ("slash_only_pw_trail", _join("ht", "tps://", "user", ":", tok, "/@host.example/p"), tok),
+        ("slash_only_pw_at_slash", _join("ht", "tps://", "user", ":/", tok, "@/repo"), tok),
+        ("slash_only_pw_encoded", _join("https%3A%2F%2F", "user", "%3Ap%2F", tok, "%40host.example%2Fp"), tok),
+        ("empty_user_slash_pw_lead", _join("ht", "tps://", ":/", tok, "@host.example/p"), tok),
+        ("empty_user_slash_pw_mid", _join("ht", "tps://", ":p/", tok, "@host.example/p"), tok),
+        ("empty_user_slash_pw_trail", _join("ht", "tps://", ":", tok, "/@host.example/p"), tok),
+        ("q_pct255f_raw_eq", _join("https://example.com/?api%255f", "key=", tok), tok),
+        ("q_pct255f_pct3d", _join("https://example.com/?api%255f", "key%3d", tok), tok),
+        ("q_pct255f_pct253d", _join("https://example.com/?api%255f", "key%253d", tok), tok),
+        ("q_pct255f_access_tok", _join("https://example.com/?access%255f", "token=", tok), tok),
+        ("bare_pct2523_id_raw_eq", _join("https://example.com%2523id_", "token=", tok), tok),
+        ("bare_pct2523_id_pct3d", _join("https://example.com%2523id_", "token%3d", tok), tok),
+        ("bare_pct2523_id_pct253d", _join("https://example.com%2523id_", "token%253d", tok), tok),
+        ("bare_pct253f_tok_pct253d", _join("https://example.com%253f", "token%253d", tok), tok),
+        ("bare_pct253b_jsess", _join("https://example.com%253b", "jsessionid%253d", tok), tok),
+        ("auth_hawk", _join(hdr_a, ': Hawk id="u1", ts="1", nonce="n1", ', 'mac="', tok, '"'), tok),
+        ("auth_hawk_unquoted", _join(hdr_a, ": Hawk id=u1, ts=1, nonce=n1, ", "mac=", tok), tok),
+        ("auth_hawk_smuggled", _join(hdr_a, ": Hawk ", red, ', mac="', tok, '"'), tok),
+        (
+            "auth_hawk_json_escaped",
+            _join('{\\"', hdr_a, '\\": \\"Hawk id=\\\\\\"u1\\\\\\", ', 'mac=\\\\\\"', tok, '\\\\\\"\\"}'),
+            tok,
+        ),
+        ("pauth_hawk", _join(hdr_pa, ': Hawk id="u1", ts="1", nonce="n1", ', 'mac="', tok, '"'), tok),
+        ("st_hawk_quoted", _join('Hawk id="u1", ts="1", nonce="n1", ', 'mac="', tok, '"'), tok),
+        ("st_hawk_unquoted", _join("Hawk id=u1, ts=1, nonce=n1, ", "mac=", tok), tok),
+        ("auth_digest_bare", _join(hdr_a, ": Digest ", tok), tok),
+        ("auth_digest_smuggled", _join(hdr_a, ": Digest ", red, " ", tok), tok),
+        ("q_key_query", _join("https://example.com/api?", "key=", tok), tok),
+        ("q_key_amp", _join("https://example.com/api?a=1&", "key=", tok, "&b=2"), tok),
+        ("q_key_pct3f_pct3d", _join("https://example.com/api%3f", "key%3d", tok), tok),
+        ("q_key_pct253f_pct253d", _join("https://example.com/api%253f", "key%253d", tok), tok),
+        ("q_key_bare", _join("key", "=", tok), tok),
+        ("q_key_upper", _join("https://example.com/api?", "KEY=", tok), tok),
+        ("q_key_frag", _join("https://example.com/api#", "key=", tok), tok),
+        ("red_smug_bare_auth_bearer", _join("Bearer ", red, " ", tok), tok),
+        ("red_smug_bare_auth_basic", _join("Basic ", red, " ", tok), tok),
+        ("red_smug_bare_auth_hdr", _join(hdr_a, ": ", red, " ", tok), tok),
+        ("red_smug_bare_auth_hdr_bearer", _join(hdr_a, ": Bearer ", red, " ", tok), tok),
+        ("red_smug_bare_auth_hdr_basic", _join(hdr_a, ": Basic ", red, " ", tok), tok),
+        ("red_smug_bare_auth_glued_bearer", _join("Bearer ", red, tok), tok),
+        ("red_smug_bare_auth_glued_basic", _join("Basic ", red, tok), tok),
+        ("red_smug_auth_quote_dbl", _join(hdr_a, ': "', red, '" ', tok), tok),
+        ("red_smug_auth_quote_sgl", _join(hdr_a, ": '", red, "' ", tok), tok),
+        ("red_smug_auth_quote_bearer", _join(hdr_a, ': Bearer "', red, '" ', tok), tok),
+        ("red_smug_auth_quote_glued", _join(hdr_a, ': "', red, '"', tok), tok),
+        ("red_smug_pauth_quote", _join(hdr_pa, ': "', red, '" ', tok), tok),
+        ("red_smug_dbl_slash_url", _join("https://api.example/?", "token=//", red, tok), tok),
+        ("red_smug_dbl_slash_tail", _join("https://api.example/?", "token=", red, "//", tok), tok),
+        ("red_smug_dbl_slash_bare", _join("token=//", red, tok), tok),
+        ("red_smug_dbl_slash_bare_tail", _join("token=", red, "//", tok, "&a=1"), tok),
+        ("red_smug_next_at_glued", _join("https://good.example/?next=", red, "u:", tok, "@evil.example/p"), tok),
+        ("red_smug_next_at_proto_rel", _join("https://good.example/?next=//", red, ":", tok, "@evil.example/p"), tok),
+        ("red_smug_next_at_bare_param", _join("https://good.example/?next=u:", tok, "@evil.example/p"), tok),
+        ("red_smug_next_at_nested_scheme", _join("https://good.example/?next=ht", "tps://", red, "@u:", tok, "@evil.example/p"), tok),
+        ("red_smug_next_at_double_at", _join("https://good.example/?next=", red, "@", tok, "@evil.example/p"), tok),
+        ("red_smug_next_at_enc", _join("https://good.example/?next=u%3A", tok, "%40evil.example"), tok),
+        ("red_smug_next_at_enc25", _join("https://good.example/?next=u%253A", tok, "%2540evil.example"), tok),
+        ("red_smug_json_auth_plain", _join('{"', hdr_a, '": "', red, " ", tok, '"}'), tok),
+        ("red_smug_json_auth_escaped", _join('{\\"', hdr_a, '\\": \\"', red, " ", tok, '\\"}'), tok),
+        ("red_smug_json_auth_esc_bearer", _join('{\\"', hdr_a, '\\": \\"Bearer ', tok, '\\"}'), tok),
+        ("red_smug_json_auth_esc_red_bearer", _join('{\\"', hdr_a, '\\": \\"Bearer ', red, " ", tok, '\\"}'), tok),
+        ("red_smug_dbl_brack_hdr_close", _join(hdr_a, ": ", red, "] ", tok), tok),
+        ("red_smug_dbl_brack_hdr_wrap", _join(hdr_a, ": [", red, "] ", tok), tok),
+        ("red_smug_dbl_brack_kv_wrap", _join("token=[", red, "]", tok), tok),
+        ("red_smug_dbl_brack_kv_wrap_sp", _join("token=[", red, "] ", tok), tok),
+        ("red_smug_dbl_brack_kv_close", _join("token=", red, "]", tok), tok),
+        ("red_smug_dbl_brack_bearer", _join(hdr_a, ": Bearer [", red, "]", tok), tok),
+        ("red_smug_dbl_brack_basic", _join("Basic [", red, "]", tok), tok),
+        ("red_smug_at_slash_bare", _join(red, ":", tok, "@/repo"), tok),
+        ("red_smug_at_slash_scheme", _join("ht", "tps://", red, ":", tok, "@/repo"), tok),
+        ("red_smug_at_slash_bracketed", _join("msg=[", red, ":", tok, "@/repo]"), tok),
+        ("red_smug_at_slash_double_wrap", _join("[", red, "]:", tok, "@/repo"), tok),
+        ("red_smug_at_slash_next_at", _join("ht", "tps://", red, "@u:", tok, "@/repo"), tok),
+        ("red_smug_kv_json_esc", _join('{\\"pass', 'word\\": \\"', tok, '\\"}'), tok),
+        ("red_smug_multiline_hdr", _join(hdr_a, ": Bearer\n  ", tok), tok),
+        ("red_smug_crlf_hdr", _join(hdr_a, ": Bearer\r\n  ", tok), tok),
+        ("red_smug_multiline_red", _join(hdr_a, ": ", red, "\n  ", tok), tok),
+    ]
+
+
+@pytest.mark.parametrize(("case_id", "raw", "leaked"), _build_wave2_leak_and_smuggling_probes())
+def test_wave2_leak_and_smuggling_regressions(bridges: ModuleType, case_id: str, raw: str, leaked: str) -> None:
+    once = _assert_sanitized_idempotent(bridges, raw, leaked)
+    assert out_has_no_extra_dbr(raw, once), case_id
+    assert once != raw, case_id
+
+
+def out_has_no_extra_dbr(raw: str, once: str) -> bool:
+    return "]]" not in once or "]]" in raw
+
+
+def test_wave2_preservation_regressions(bridges: ModuleType) -> None:
+    samples = [
+        "https://example.com:8443/@alice/posts?page=2",
+        "http://localhost:8080/users/alice@example.com",
+        "public_key=ssh-ed25519 sort_key=name key_path=/etc/ssl/cert.pem",
+        "mailto:alice@example.com",
+        "https://example.com/?email=mailto:alice@example.com",
+        "owner:alice@example.com",
+        "Basic authentication required",
+        "Hawk bird flying",
+        "msg=[Authorization: Bearer [REDACTED]]",
+        '{"Authorization": "[REDACTED]"}',
+        '{\\"Authorization\\": \\"[REDACTED]\\"}',
+        "Authorization: Bearer [REDACTED] status=401",
+        "Authorization: Bearer [REDACTED] X-Next: 1",
+    ]
+    for sample in samples:
+        assert bridges.sanitize_diagnostic(sample) == sample
+
+
+def test_wave2_redos_50k_and_100k_linear_scaling(bridges: ModuleType) -> None:
+    cases_50k = [
+        ("https_bare_at_50k", "https://@" * 5555),
+        ("https_a_at_50k", "https://a@" * 5000),
+        ("https_ats_up_4k", _join("ht", "tps://", "u:p@") * 4000),
+        ("kv_tok_5000", "token=" * 5000),
+        ("kv_tok_val_5000", "token=a&" * 5000),
+        ("50k_pem_hdr", _join("-----BEGIN ", "PRIVATE ", "KEY-----") * 2000),
+        ("50k_query", "https://example.com/?" + "a=1&" * 12500),
+        ("50k_auth_nl", _join("Author", "ization: Bearer ", "t0k\n") * 2000),
+        ("auth_red_50k", "Authorization: Bearer [REDACTED] " * 1515),
+        ("50k_basic", "Basic " * 8000),
+        ("50k_at_slash", "@/" * 25000),
+        ("50k_red_span", "[REDACTED]" * 5000),
+        ("50k_dbl_brack", "token=[[REDACTED]]" * 2800),
+        ("50k_slash_pw", _join("ht", "tps://", "user:p/w") * 3200),
+        ("50k_hawk", "Hawk " * 10000),
+        ("50k_pct_kv", "token=" + "%2526" * 10000),
+        ("50k_json_esc", r'{\"token\": \"' + "a" * 50000),
+        ("50k_cookie", "Cookie: " + "a=b; " * 10000),
+    ]
+    for label, payload in cases_50k:
+        start = time.monotonic()
+        bridges.sanitize_diagnostic(payload)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.1, f"{label} took {elapsed:.4f}s (len={len(payload)})"
+
+    for base_label, p_half, p_full in (
+        ("https_bare_at", "https://@" * 5555, "https://@" * 11111),
+        ("auth_red_2700", "Authorization: Bearer [REDACTED] " * 1350, "Authorization: Bearer [REDACTED] " * 2700),
+    ):
+        t1 = time.monotonic()
+        bridges.sanitize_diagnostic(p_half)
+        d1 = max(time.monotonic() - t1, 1e-6)
+        t2 = time.monotonic()
+        bridges.sanitize_diagnostic(p_full)
+        d2 = time.monotonic() - t2
+        assert d2 < 0.25 and d2 < d1 * 3.5, f"{base_label} non-linear: half={d1:.4f}s full={d2:.4f}s"
+
+
+@pytest.mark.parametrize(
+    "err",
+    [errno.EIO, errno.ENOSPC, errno.EACCES],
+)
+def test_write_pidfile_fsync_reraises_unexpected_oserror(
+    bridges: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int
+) -> None:
+    stg = tmp_path / "stg"
+    run_dir = stg / "run"
+    run_dir.mkdir(parents=True)
+    pf = run_dir / "bridge.pid"
+    pf.write_text("42", encoding="ascii")
+
+    def _fail_fsync(_fd: int) -> None:
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(os, "fsync", _fail_fsync)
+    with pytest.raises(OSError) as exc_info:
+        bridges._write_pidfile(str(stg), "bridge.pid")
+    assert exc_info.value.errno == err
+    assert pf.read_text(encoding="ascii") == "42"
+    assert list(run_dir.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        err
+        for err in (
+            errno.EINVAL,
+            errno.EROFS,
+            errno.EBADF,
+            getattr(errno, "ENOTSUP", None),
+            getattr(errno, "EOPNOTSUPP", None),
+        )
+        if err is not None
+    ],
+)
+def test_write_pidfile_fsync_ignores_unsupported_errnos(
+    bridges: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int
+) -> None:
+    stg = tmp_path / "stg"
+
+    def _unsupported_fsync(_fd: int) -> None:
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(os, "fsync", _unsupported_fsync)
+    bridges._write_pidfile(str(stg), "bridge.pid")
+    pf = stg / "run" / "bridge.pid"
+    assert pf.read_text(encoding="ascii") == str(os.getpid())
+    assert stat.S_IMODE(pf.stat().st_mode) == 0o600
 
 
 def test_no_asserts_in_production_module() -> None:
