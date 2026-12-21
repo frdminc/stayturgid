@@ -25,6 +25,14 @@ class _SubStr(str):
     pass
 
 
+class _SubInt(int):
+    pass
+
+
+class _SubFloat(float):
+    pass
+
+
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
@@ -162,10 +170,18 @@ def test_validate_component_accepts_neo() -> None:
     assert comp == "com.machiav3lli.fdroid/.NeoActivity"
 
 
-@pytest.mark.parametrize("bad_timeout", [True, False, 0, -1, float("nan"), float("inf"), 9999.0, "10"])
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [True, False, _SubInt(5), _SubFloat(5.0), 0, -1, float("nan"), float("inf"), 9999.0, "10"],
+)
 def test_validate_timeout_rejects_bad_inputs(bad_timeout: object) -> None:
     with pytest.raises(ValueError):
         mod._validate_timeout(bad_timeout)
+
+
+def test_validate_timeout_accepts_exact_int_and_float() -> None:
+    assert mod._validate_timeout(5) == 5.0
+    assert mod._validate_timeout(5.5) == 5.5
 
 
 def test_adb_rejects_option_injection() -> None:
@@ -354,7 +370,7 @@ def test_terminate_process_group_guards_pid_le_1(monkeypatch: pytest.MonkeyPatch
 
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "killpg", lambda pid, sig: calls.append((pid, sig)))
-    for bad_pid in (-1, 0, 1, os.getpgrp()):
+    for bad_pid in (-1, 0, 1, os.getpgrp(), True, False, _SubInt(os.getpgrp() + 99999), None, "99999"):
         fake: Any = SimpleNamespace(pid=bad_pid, poll=lambda: 0, wait=lambda timeout=None: 0)
         mod._terminate_process_group(fake)
     assert calls == []
@@ -727,19 +743,138 @@ def test_sanitize_preserves_benign_text() -> None:
     assert _assert_idempotent("basic auth failed") == "basic auth failed"
     assert _assert_idempotent("https://example.com/?page=2&sort=asc") == "https://example.com/?page=2&sort=asc"
     assert _assert_idempotent("adb connection reset") == "adb connection reset"
+    assert _assert_idempotent("mailto:alice@example.com") == "mailto:alice@example.com"
+    assert _assert_idempotent("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
+    digest_ref = _join("ghcr.io/org/app:v1@", "sha256:", "0123456789abcdef")
+    assert _assert_idempotent(digest_ref) == digest_ref
+    assert _assert_idempotent("exit code=0") == "exit code=0"
+    assert _assert_idempotent("sudo -u root id") == "sudo -u root id"
+    assert _assert_idempotent("systemctl --user status") == "systemctl --user status"
+    assert _assert_idempotent("https://example.com/?redirect=%2F%2Fexample.com") == (
+        "https://example.com/?redirect=%2F%2Fexample.com"
+    )
+    assert _assert_idempotent("https%3A%2F%2Fexample.com%2F%40alice") == "https%3A%2F%2Fexample.com%2F%40alice"
+    assert _assert_idempotent("https://[REDACTED] ok") == "https://[REDACTED] ok"
+    assert _assert_idempotent("hf_cache_dir npm_config_prefix xai-api") == "hf_cache_dir npm_config_prefix xai-api"
+
+
+def test_sanitize_wave2_core_and_extra_leaks() -> None:
+    u_val = _join("usr", "_wave2")
+    p_val = _join("pw_", "wave2_", "8844")
+    sec = _join("sec_", "wave2_", "7733")
+    api_val = _join("ak_", "wave2_", "6622")
+    code_val = _join("cd_", "wave2_", "5511")
+
+    xai_tok = _join("x", "ai-", "SYNTHETIC", "1234567890")
+    glpat_tok = _join("gl", "pat-", "SYNTHETIC", "1234567890")
+    ya29_tok = _join("ya", "29.", "a0SYNTHETIC", "_1234.5678")
+    hf_tok = _join("h", "f_", "SYNTHETIC", "1234567890ab")
+    npm_tok = _join("np", "m_", "SYNTHETIC", "1234567890ab")
+    stripe_tok = _join("s", "k_", "live_", "SYNTHETIC", "1234567890")
+    discord_tok = _join(
+        "M",
+        "TAwSYNTH",
+        "000111222",
+        "333444",
+        ".",
+        "AbC",
+        "dEf",
+        ".",
+        "Synthetic",
+        "HmacValue",
+        "0123456789",
+    )
+
+    cases = [
+        # bare_u_p_host
+        (_join(u_val, ":", p_val, "@db.example.com:5432/app"), p_val),
+        (_join(u_val, ":", p_val, "@[", "::1", "]:8080"), p_val),
+        (_join(u_val, ":", p_val, "@mid@api.example.com"), p_val),
+        # enc_uri_pct1 / enc_uri_pct2
+        (_join("https%3A%2F%2F", u_val, "%3A", p_val, "%40example.com%2Fp"), p_val),
+        (_join("https%253A%252F%252F", u_val, "%253A", p_val, "%2540example.com%252Fp"), p_val),
+        (_join("next=%2F%2F", u_val, "%3A", p_val, "%40example.com"), p_val),
+        (_join("next=%252F%252F", u_val, "%253A", p_val, "%2540example.com"), p_val),
+        (_join("https://", u_val, "%3A", p_val, "%40example.com/p"), p_val),
+        # q_code
+        (_join("https://example.com/cb?code=", code_val, "&state=ok"), code_val),
+        (_join("https://example.com/cb?a=1&code=", code_val), code_val),
+        (_join("https://example.com/cb%3Fcode%3D", code_val), code_val),
+        # yaml_secret / json_apikey / private_token_hdr
+        (_join("secret: ", sec), sec),
+        (_join("  secret: ", '"', sec, '"'), sec),
+        (_join("api_secret: ", sec), sec),
+        (_join("db-password: ", p_val), p_val),
+        (_join('{"api_secret": "', sec, '", "ok": 1}'), sec),
+        (_join('{"api_key": "', api_val, '", "ok": 1}'), api_val),
+        (_join('{\\"api_key\\": \\"', api_val, '\\", \\"ok\\": 1}'), api_val),
+        (_join("Private-Token: ", sec), sec),
+        (_join("X-Private-Token: ", sec), sec),
+        # Token prefixes
+        (_join("err ", xai_tok, " end"), xai_tok),
+        (_join("err ", glpat_tok, ". end"), glpat_tok),
+        (_join("err ", ya29_tok, ". end"), ya29_tok),
+        (_join("err ", hf_tok, " end"), hf_tok),
+        (_join("err ", npm_tok, " end"), npm_tok),
+        (_join("err ", stripe_tok, " end"), stripe_tok),
+        (_join("err ", discord_tok, " end"), discord_tok),
+        # dbl_slash_red_sp
+        (_join("https://[REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("https://[REDACTED]// ", sec, "@example.com/p"), sec),
+        (_join("next=//[REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("next=//[REDACTED]// ", sec, "@example.com/p"), sec),
+        (_join("https://[REDACTED]// ", sec), sec),
+        # cli_token_flag / cli_api_key_flag / cli_password_flag / cli_u_pw
+        (_join("cli ", "--tok", "en ", sec, " --ok"), sec),
+        (_join("cli ", "--access-", "token ", '"', sec, '"'), sec),
+        (_join("cli ", "--api-", "key ", api_val, " --ok"), api_val),
+        (_join("cli ", "--api_", "key ", api_val), api_val),
+        (_join("cli ", "--pass", "word ", p_val, " --ok"), p_val),
+        (_join("cli ", "--client-", "secret ", sec), sec),
+        (_join(_join("cu", "rl"), " ", _join("-", "u"), " ", u_val, ":", p_val, " https://example.com"), p_val),
+        (_join(_join("cu", "rl"), " ", _join("--", "us", "er"), " ", u_val, ":", p_val, " https://example.com"), p_val),
+        (_join(_join("cu", "rl"), " ", _join("--", "us", "er="), u_val, ":", p_val, " https://example.com"), p_val),
+        (_join(_join("cu", "rl"), " ", _join("-", "u="), u_val, ":", p_val, " https://example.com"), p_val),
+        (_join(_join("cu", "rl"), " ", _join("-", "u"), ' "', u_val, ":", p_val, '" https://example.com'), p_val),
+        (_join(_join("cu", "rl"), " ", _join("-", "U"), " ", u_val, ":", p_val, " https://example.com"), p_val),
+    ]
+    for raw, needle in cases:
+        out = _assert_idempotent(raw)
+        assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
+        assert "[REDACTED]" in out
+
+    # Preserve sentence period after ya29./glpat-
+    assert _assert_idempotent(_join("tok ", ya29_tok, ".")) == "tok [REDACTED]."
+    assert _assert_idempotent(_join("tok ", glpat_tok, ".")) == "tok [REDACTED]."
+    # Preserve quoted values cleanly on CLI flags
+    assert _assert_idempotent(_join('cli --token "', sec, '"')) == 'cli --token "[REDACTED]"'
+    # Preserve uppercase [REDACTED] on pre-redacted URIs
+    assert _assert_idempotent("https://[REDACTED]@example.com/p") == "https://[REDACTED]@example.com/p"
 
 
 @pytest.mark.parametrize(
     ("name", "payload"),
     [
         ("https_bare_at_50k", _join("https://", "a" * 50000, "@")),
+        ("https_bare_at_100k", _join("https://", "a" * 100000, "@")),
+        ("enc_https_bare_at_50k", _join("https%3A%2F%2F", "a" * 50000, "%40")),
+        ("enc_https_bare_at_100k", _join("https%3A%2F%2F", "a" * 100000, "%40")),
+        ("enc2_https_bare_at_50k", _join("https%253A%252F%252F", "a" * 50000, "%2540")),
+        ("enc2_https_bare_at_100k", _join("https%253A%252F%252F", "a" * 100000, "%2540")),
         ("https_ats_up_8k", _join("https://", "u:p@" * 2000)),
         ("auth_red_2700", _join("Authorization: ", "[REDACTED] " * 2700, "tail")),
         ("token_eq_x5000", "token=" * 5000),
         ("50k_pem_hdr", _join("-----", "BEG", "IN ", "A" * 50000)),
         ("50k_query", _join("https://example.com/?", "a=b&" * 12500)),
+        ("100k_query", _join("https://example.com/?", "a=b&" * 25000)),
+        ("50k_eq", "a=b&" * 12500),
+        ("100k_eq", "a=b&" * 25000),
         ("50k_auth_nl", "Authorization: a\n" * 3000),
         ("50k_cookie", _join("Cookie: ", "a=b; " * 10000)),
+        ("50k_bare_ats", "a@" * 25000),
+        ("50k_dash_u", "-u " * 16667),
+        ("50k_discord_miss", _join("M" * 50000, ".abc.def")),
+        ("50k_cli_dashes", "--" * 25000),
         ("100k_brackets_and_schemes", _join("https://example.com/?", "[" * 50000, "]" * 50000)),
     ],
 )

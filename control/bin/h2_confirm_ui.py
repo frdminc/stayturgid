@@ -105,7 +105,56 @@ _KEY_STOP_CHARS = frozenset("?&#;/\\ \t\n\r\"'`,)[](){}<>:=|")
 _VAL_STOP_CHARS = frozenset(" \t\n\r&#;,)}>\"'`")
 _SCHEME_VAL_STOP_CHARS = frozenset(" \t\n\r&#;,)}>\"'`]")
 _AUTH_STOP_CHARS = frozenset(" \t\n\r\"'`<>)}&,;")
+_AUTH_STOP_RE = re.compile(r"[ \t\n\r\"'`<>)}&,;]")
+_AUTH_STOP_SP_ALLOWED_RE = re.compile(r"[\n\r\"'`<>)}&,;]")
+_BARE_STOP_CHARS = frozenset(" \t\n\r\"'`<>()[]{},;/?#&|=\\")
+_BARE_FWD_STOP_CHARS = frozenset(" \t\n\r\"'`<>()[]{},;/?#&|=\\")
+_CLI_PREV_ALLOWED = frozenset(" \t\n\r\"'([{,;=")
+_DIGEST_AFTER_AT_RE = re.compile(r"(?:sha(?:256|384|512)|sha1|md5):[0-9a-fA-F]+")
+_NON_CRED_URI_SCHEMES = frozenset({"mailto", "sip", "sips", "xmpp", "tel", "urn", "news", "acct", "cid", "mid"})
+_TOKEN_DOT_CHARS = _TOKEN_DASH_CHARS | frozenset(".")
+_DISCORD_TOK_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])[MNO][A-Za-z0-9_-]{17,32}\.[A-Za-z0-9_-]{5,10}\.[A-Za-z0-9_-]{16,64}(?![A-Za-z0-9_-])"
+)
 _URI_PREV_ALLOWED_FOR_DBL_SLASH = frozenset("= \t\n\r([{\"'`,;")
+_URI_PCT_PREV_ALLOWED = ("%3d", "%253d", "%20", "%2520", "%22", "%27", "%3b", "%2c", "%28", "%5b", "%7b")
+_URI_PLAIN_STOPS = ("://", "?", "#", "\\n", "\\r")
+_URI_PCT_STOPS = (
+    "%3a%2f%2f",
+    "%253a%252f%252f",
+    "%3f",
+    "%253f",
+    "%23",
+    "%2523",
+    "%26",
+    "%2526",
+    "%20",
+    "%2520",
+    "%09",
+    "%2509",
+    "%0a",
+    "%250a",
+    "%0d",
+    "%250d",
+    "%22",
+    "%2522",
+    "%27",
+    "%2527",
+    "%3b",
+    "%253b",
+    "%3c",
+    "%3e",
+    "%29",
+    "%7d",
+    "%2c",
+)
+_URI_AT_TOKENS = ("@", "%40", "%2540")
+_URI_SLASH_TOKENS = ("/", "%2f", "%252f")
+_URI_SLASH_AT_TOKENS = ("/@", "%2f@", "/%40", "%2f%40", "%252f%2540", "%252f@", "/%2540")
+_ENC_SCHEME_PCT1 = "%3a%2f%2f"
+_ENC_SCHEME_PCT2 = "%253a%252f%252f"
+_ENC_DBL_SLASH_PCT1 = "%2f%2f"
+_ENC_DBL_SLASH_PCT2 = "%252f%252f"
 _PCT_KEY_DELIMS = ("%2523", "%2526", "%253f", "%253b", "%23", "%26", "%3f", "%3b")
 _SLACK_SUBPATHS = ("services/", "workflows/", "triggers/")
 
@@ -129,6 +178,17 @@ _GH_PREFIXES = (
 )
 _GH_PAT_PREFIX = _join("git", "hub_pat_")
 _SK_PREFIX = _join("s", "k-")
+_STRIPE_PREFIXES = (
+    _join("s", "k_", "live_"),
+    _join("s", "k_", "test_"),
+    _join("r", "k_", "live_"),
+    _join("r", "k_", "test_"),
+)
+_XAI_PREFIX = _join("x", "ai-")
+_GLPAT_PREFIX = _join("gl", "pat-")
+_YA29_PREFIX = _join("ya", "29.")
+_HF_PREFIX = _join("h", "f_")
+_NPM_PREFIX = _join("np", "m_")
 _XOX_PREFIX = _join("x", "ox")
 _AIZA_PREFIX = _join("AI", "za")
 _AK_PREFIX = _join("AK", "IA")
@@ -140,7 +200,10 @@ _HEADER_NAMES = (
     "x-amz-security-token",
     "x-session-token",
     "x-access-token",
+    "x-private-token",
     "authorization",
+    "private-token",
+    "private_token",
     "x-auth-token",
     "x-csrf-token",
     "x-xsrf-token",
@@ -160,12 +223,61 @@ _HEADER_NAMES = (
     "id-token",
     "password",
     "api-key",
+    "api_key",
     "apikey",
     "cookie",
     "passwd",
+    "secret",
     "token",
 )
 _HEADER_NAME_SET = frozenset(_HEADER_NAMES)
+
+_CLI_SECRET_FLAGS = frozenset(
+    {
+        "token",
+        "api-key",
+        "api_key",
+        "apikey",
+        "x-api-key",
+        "password",
+        "passwd",
+        "pass",
+        "passphrase",
+        "secret",
+        "client-secret",
+        "client_secret",
+        "private-key",
+        "private_key",
+        "private-token",
+        "private_token",
+        "access-key",
+        "access_key",
+        "secret-key",
+        "secret_key",
+        "signing-key",
+        "signing_key",
+        "auth-key",
+        "auth_key",
+        "master-key",
+        "master_key",
+    }
+)
+_CLI_SECRET_FLAG_SUFFIXES = (
+    "-token",
+    "_token",
+    "-secret",
+    "_secret",
+    "-password",
+    "_password",
+    "-passwd",
+    "_passwd",
+    "-passphrase",
+    "_passphrase",
+    "-api-key",
+    "_api_key",
+    "-apikey",
+)
+_CLI_USER_PASS_FLAGS = frozenset({"user", "proxy-user", "proxy_user", "user-pass", "user_pass"})
 
 _KV_AUTH_SCHEMES = frozenset({"hawk", "digest", _SIGV4_SCHEME})
 _SINGLE_AUTH_SCHEMES = frozenset({"bearer", "basic", "oauth", "negotiate", "ntlm"})
@@ -223,6 +335,7 @@ _SENSITIVE_KEYS = frozenset(
         "jwt",
         "pat",
         "webhook",
+        "code",
         "auth_code",
         "oauth_code",
     }
@@ -249,7 +362,13 @@ _SENSITIVE_KEY_SUFFIXES = (
 _TOKEN_PREFIX_NEEDLES = (
     _GH_PAT_PREFIX,
     *_GH_PREFIXES,
+    *_STRIPE_PREFIXES,
     _SK_PREFIX,
+    _XAI_PREFIX,
+    _GLPAT_PREFIX,
+    _YA29_PREFIX,
+    _HF_PREFIX,
+    _NPM_PREFIX,
     _XOX_PREFIX,
     _AIZA_PREFIX.lower(),
     _AK_PREFIX.lower(),
@@ -263,7 +382,13 @@ _ALL_NEEDLES = tuple(
             _PEM_BEGIN,
             _SLACK_HOST,
             "://",
+            _ENC_SCHEME_PCT2,
+            _ENC_SCHEME_PCT1,
             "//",
+            _ENC_DBL_SLASH_PCT2,
+            _ENC_DBL_SLASH_PCT1,
+            "--",
+            "-u",
             "%253d",
             "%3d",
             "=",
@@ -586,22 +711,48 @@ def _is_valid_scheme_prefix(text: str, colon_idx: int) -> bool:
 
 
 def _should_redact_slash_userinfo(prefix: str, *, saw_slash_at: bool, dbl_slash_after: bool) -> bool:
-    if not prefix or dbl_slash_after or _REDACTED in prefix or "@" in prefix:
+    dec = _unquote_bounded(prefix) if "%" in prefix else prefix
+    if not dec or dbl_slash_after or _REDACTED in dec.upper() or "@" in dec:
         return True
-    if ":" in prefix:
-        m = _HOST_PORT_RE.fullmatch(prefix)
+    if ":" in dec:
+        m = _HOST_PORT_RE.fullmatch(dec)
         if m is None:
             return True
         port = int(m.group(1))
         if port < 1 or port > 65535:
             return True
-    if saw_slash_at and "." not in prefix:
+    if saw_slash_at and "." not in dec:
         return True
     return False
 
 
+def _match_redacted_dbl_slash_no_at(
+    text: str, lower: str, idx: int, auth_start: int, after_red: int, out: list[str]
+) -> int | None:
+    n = len(text)
+    p = _skip_hspaces(text, after_red)
+    if text.startswith("//", p):
+        p += 2
+    elif lower.startswith(_ENC_DBL_SLASH_PCT2, p):
+        p += len(_ENC_DBL_SLASH_PCT2)
+    elif lower.startswith(_ENC_DBL_SLASH_PCT1, p):
+        p += len(_ENC_DBL_SLASH_PCT1)
+    else:
+        return None
+    p = _skip_hspaces(text, p)
+    if p >= n:
+        return None
+    end = _scan_bracketed_value_end(text, p, stop_chars=_VAL_STOP_CHARS)
+    if end == p:
+        return None
+    out.append(text[idx:auth_start])
+    out.append(_REDACTED)
+    return end
+
+
 def _scan_uri_userinfo(
     text: str,
+    lower: str,
     idx: int,
     prefix_len: int,
     finder: _NeedleFinder,
@@ -611,40 +762,84 @@ def _scan_uri_userinfo(
     auth_start = idx + prefix_len
     if auth_start >= n:
         return None
-    next_at = finder.next_at_or_after("@", auth_start)
-    if next_at == -1:
-        return None
-    auth_limit = n
-    for stop_needle in ("://", "?", "#"):
+    allow_sp = False
+    after_red = -1
+    if lower.startswith("[[redacted]]", auth_start):
+        after_red = auth_start + 12
+    elif lower.startswith("[redacted]", auth_start):
+        after_red = auth_start + 10
+    if after_red != -1 and after_red < n:
+        if text[after_red] in (" ", "\t") or lower.startswith(("%20", "%2520"), after_red):
+            allow_sp = True
+        elif text.startswith("//", after_red) or lower.startswith(
+            (_ENC_DBL_SLASH_PCT1, _ENC_DBL_SLASH_PCT2), after_red
+        ):
+            allow_sp = True
+        elif text[after_red] == "/":
+            p_after = _skip_hspaces(text, after_red + 1)
+            if p_after < n and text[p_after] == "/":
+                allow_sp = True
+    stop_re = _AUTH_STOP_SP_ALLOWED_RE if allow_sp else _AUTH_STOP_RE
+    m_stop = stop_re.search(text, auth_start, n)
+    auth_limit = m_stop.start() if m_stop is not None else n
+    for stop_needle in _URI_PLAIN_STOPS:
         stop_pos = finder.next_at_or_after(stop_needle, auth_start)
         if stop_pos != -1 and stop_pos < auth_limit:
             auth_limit = stop_pos
-    if next_at >= auth_limit:
-        return None
-    i = auth_start
+    pct_pos = finder.next_at_or_after("%", auth_start)
+    has_pct_in_auth = pct_pos != -1 and pct_pos < auth_limit
+    if has_pct_in_auth:
+        for stop_needle in _URI_PCT_STOPS:
+            if allow_sp and stop_needle in ("%20", "%2520"):
+                continue
+            stop_pos = finder.next_at_or_after(stop_needle, auth_start)
+            if stop_pos != -1 and stop_pos < auth_limit:
+                auth_limit = stop_pos
+    at_toks = _URI_AT_TOKENS if has_pct_in_auth else ("@",)
     last_at = -1
-    first_slash = -1
-    saw_slash_at = False
-    prev = ""
-    while i < auth_limit:
-        ch = text[i]
-        if ch in _AUTH_STOP_CHARS:
-            break
-        if ch == "\\" and i + 1 < n and text[i + 1] in ("n", "r"):
-            break
-        if ch == "/" and first_slash == -1:
-            first_slash = i
-        if ch == "@":
-            last_at = i
-            if prev == "/":
-                saw_slash_at = True
-        prev = ch
-        i += 1
+    last_at_len = 0
+    for at_tok in at_toks:
+        first_pos = finder.next_at_or_after(at_tok, auth_start)
+        if first_pos == -1 or first_pos >= auth_limit:
+            continue
+        rpos = lower.rfind(at_tok, auth_start, auth_limit)
+        if rpos > last_at:
+            last_at = rpos
+            last_at_len = len(at_tok)
     if last_at == -1:
+        if after_red != -1 and allow_sp:
+            return _match_redacted_dbl_slash_no_at(text, lower, idx, auth_start, after_red, out)
         return None
-    if first_slash != -1 and first_slash < last_at:
+    if last_at == auth_start:
+        return None
+    slash_toks = _URI_SLASH_TOKENS if has_pct_in_auth else ("/",)
+    first_slash = -1
+    for sl in slash_toks:
+        spos = finder.next_at_or_after(sl, auth_start)
+        if spos != -1 and spos < last_at and (first_slash == -1 or spos < first_slash):
+            first_slash = spos
+    if first_slash != -1:
         prefix = text[auth_start:first_slash]
-        dbl_slash_after = first_slash + 1 < auth_limit and text[first_slash + 1] == "/"
+        dbl_slash_after = text.startswith("//", first_slash) or (
+            has_pct_in_auth and lower.startswith((_ENC_DBL_SLASH_PCT1, _ENC_DBL_SLASH_PCT2), first_slash)
+        )
+        saw_slash_at = False
+        if last_at > auth_start:
+            if text[last_at - 1] == "/" or (
+                has_pct_in_auth
+                and (
+                    (last_at >= 3 and lower[last_at - 3 : last_at] == "%2f")
+                    or (last_at >= 5 and lower[last_at - 5 : last_at] == "%252f")
+                )
+            ):
+                saw_slash_at = True
+        if not saw_slash_at:
+            scan_end = last_at + last_at_len
+            slash_at_toks = _URI_SLASH_AT_TOKENS if has_pct_in_auth else ("/@",)
+            for sat in slash_at_toks:
+                if lower.find(sat, first_slash, scan_end) != -1:
+                    saw_slash_at = True
+                    break
         if not _should_redact_slash_userinfo(prefix, saw_slash_at=saw_slash_at, dbl_slash_after=dbl_slash_after):
             return None
     out.append(text[idx:auth_start])
@@ -652,32 +847,52 @@ def _scan_uri_userinfo(
     return last_at
 
 
-def _handle_scheme_uri(text: str, idx: int, finder: _NeedleFinder, out: list[str]) -> int | None:
+def _handle_scheme_uri(
+    text: str, lower: str, idx: int, prefix_len: int, finder: _NeedleFinder, out: list[str]
+) -> int | None:
     if not _is_valid_scheme_prefix(text, idx):
         return None
-    return _scan_uri_userinfo(text, idx, 3, finder, out)
+    return _scan_uri_userinfo(text, lower, idx, prefix_len, finder, out)
 
 
-def _handle_dbl_slash_uri(text: str, idx: int, finder: _NeedleFinder, out: list[str]) -> int | None:
+def _handle_dbl_slash_uri(
+    text: str, lower: str, idx: int, prefix_len: int, finder: _NeedleFinder, out: list[str]
+) -> int | None:
     if idx > 0:
         prev = text[idx - 1]
         if prev == ":":
             return None
-        if prev in ('"', "'") and idx >= 2 and text[idx - 2] == "=":
-            return _scan_uri_userinfo(text, idx, 2, finder, out)
-        if prev not in _URI_PREV_ALLOWED_FOR_DBL_SLASH:
+        if prefix_len > 2 and lower.endswith(("%3a", "%253a"), max(0, idx - 5), idx):
             return None
-    return _scan_uri_userinfo(text, idx, 2, finder, out)
+        if prev in ('"', "'") and idx >= 2 and text[idx - 2] == "=":
+            return _scan_uri_userinfo(text, lower, idx, prefix_len, finder, out)
+        if prev in _URI_PREV_ALLOWED_FOR_DBL_SLASH:
+            return _scan_uri_userinfo(text, lower, idx, prefix_len, finder, out)
+        if prefix_len > 2 and lower.endswith(_URI_PCT_PREV_ALLOWED, max(0, idx - 5), idx):
+            return _scan_uri_userinfo(text, lower, idx, prefix_len, finder, out)
+        return None
+    return _scan_uri_userinfo(text, lower, idx, prefix_len, finder, out)
+
+
+_SUFFIX_HEADER_NAMES = frozenset({"secret", "password", "passwd", "token", "api_key", "api-key"})
 
 
 def _handle_header(text: str, name_start: int, name_len: int, out: list[str]) -> int | None:
     n = len(text)
     name_end = name_start + name_len
+    key_start = name_start
     if name_start > 0 and text[name_start - 1] in _IDENT_CHARS:
-        return None
-    json_esc_key = name_start >= 2 and text[name_start - 2 : name_start] == '\\"'
+        name_lower = text[name_start:name_end].lower()
+        if text[name_start - 1] not in ("_", "-") or name_lower not in _SUFFIX_HEADER_NAMES:
+            return None
+        low_bound = max(0, name_start - MAX_KEY_LEN)
+        k = name_start - 1
+        while k >= low_bound and text[k] in _IDENT_CHARS:
+            k -= 1
+        key_start = k + 1
+    json_esc_key = key_start >= 2 and text[key_start - 2 : key_start] == '\\"'
     plain_quote = (
-        text[name_start - 1] if name_start >= 1 and text[name_start - 1] in ('"', "'") and not json_esc_key else ""
+        text[key_start - 1] if key_start >= 1 and text[key_start - 1] in ('"', "'") and not json_esc_key else ""
     )
     p = name_end
     key_closed_quote = ""
@@ -850,34 +1065,14 @@ def _is_sensitive_key(norm_key: str) -> bool:
     return norm_key in _SENSITIVE_KEYS or norm_key.endswith(_SENSITIVE_KEY_SUFFIXES)
 
 
-def _handle_kv_sep(text: str, lower: str, eq_idx: int, sep: str, out: list[str]) -> int | None:
-    n = len(text)
-    val_start = eq_idx + len(sep)
-    if val_start >= n:
-        return None
-    low_bound = max(0, eq_idx - MAX_KEY_LEN)
-    k = eq_idx - 1
-    while k >= low_bound and text[k] not in _KEY_STOP_CHARS:
-        k -= 1
-    key_start = k + 1
-    raw_key = lower[key_start:eq_idx]
-    if not raw_key:
-        return None
-    is_matrix = key_start > 0 and text[key_start - 1] == ";"
-    if "%" in raw_key:
-        last_delim_end = -1
-        for d in _PCT_KEY_DELIMS:
-            pos = raw_key.rfind(d)
-            if pos != -1 and pos + len(d) > last_delim_end:
-                last_delim_end = pos + len(d)
-                if d.endswith("3b"):
-                    is_matrix = True
-        if last_delim_end != -1:
-            raw_key = raw_key[last_delim_end:]
-        raw_key = _unquote_bounded(raw_key).lower()
-    norm_key = raw_key.replace("-", "_") if "-" in raw_key else raw_key
-    if not _is_sensitive_key(norm_key):
-        return None
+def _is_code_benign(text: str, lower: str, key_start: int, *, has_pct_delim: bool) -> bool:
+    if has_pct_delim or (key_start > 0 and text[key_start - 1] in ("?", "&", ";")):
+        return False
+    prefix = lower[max(0, key_start - 8) : key_start].rstrip(" ")
+    return prefix.endswith(("exit", "return", "status", "error", "http"))
+
+
+def _redact_kv_value(text: str, val_start: int, sep: str, *, is_matrix: bool, out: list[str]) -> int | None:
     if text[val_start : val_start + 2] == '\\"':
         _inner, after_close = _scan_json_escaped_quote_end(text, val_start + 2)
         out.append(sep)
@@ -901,12 +1096,144 @@ def _handle_kv_sep(text: str, lower: str, eq_idx: int, sep: str, out: list[str])
     return val_end
 
 
+def _handle_kv_sep(text: str, lower: str, eq_idx: int, sep: str, out: list[str]) -> int | None:
+    n = len(text)
+    val_start = eq_idx + len(sep)
+    if val_start >= n:
+        return None
+    low_bound = max(0, eq_idx - MAX_KEY_LEN)
+    k = eq_idx - 1
+    while k >= low_bound and text[k] not in _KEY_STOP_CHARS:
+        k -= 1
+    key_start = k + 1
+    raw_key = lower[key_start:eq_idx]
+    if not raw_key:
+        return None
+    is_matrix = key_start > 0 and text[key_start - 1] == ";"
+    has_pct_delim = False
+    if "%" in raw_key:
+        last_delim_end = -1
+        for d in _PCT_KEY_DELIMS:
+            pos = raw_key.rfind(d)
+            if pos != -1 and pos + len(d) > last_delim_end:
+                last_delim_end = pos + len(d)
+                has_pct_delim = True
+                if d.endswith("3b"):
+                    is_matrix = True
+        if last_delim_end != -1:
+            raw_key = raw_key[last_delim_end:]
+        raw_key = _unquote_bounded(raw_key).lower()
+    norm_key = raw_key.replace("-", "_") if "-" in raw_key else raw_key
+    if not _is_sensitive_key(norm_key):
+        return None
+    if norm_key == "code" and _is_code_benign(text, lower, key_start, has_pct_delim=has_pct_delim):
+        return None
+    return _redact_kv_value(text, val_start, sep, is_matrix=is_matrix, out=out)
+
+
+def _scan_cli_value(text: str, val_start: int) -> tuple[str, int, str]:
+    n = len(text)
+    if text[val_start : val_start + 2] == '\\"':
+        inner_end, after_close = _scan_json_escaped_quote_end(text, val_start + 2)
+        return text[val_start + 2 : inner_end], after_close, '\\"'
+    if text[val_start] in ('"', "'"):
+        q = text[val_start]
+        inner_end, after_close = _scan_quote_end(text, val_start + 1, q)
+        return text[val_start + 1 : inner_end], after_close, q
+    val_end = _scan_bracketed_value_end(text, val_start, stop_chars=_VAL_STOP_CHARS)
+    if val_end > val_start and val_end < n and text[val_end - 1] == "\\" and text[val_end] in ('"', "'"):
+        val_end -= 1
+    return text[val_start:val_end], val_end, ""
+
+
+def _handle_cli_flag(text: str, lower: str, idx: int, needle: str, out: list[str]) -> int | None:
+    n = len(text)
+    if idx > 0 and text[idx - 1] not in _CLI_PREV_ALLOWED and not (idx >= 2 and text[idx - 2 : idx] == '\\"'):
+        return None
+    if needle == "-u":
+        p = idx + 2
+        if p >= n:
+            return None
+        if text[p] == "=":
+            val_start = p + 1
+        elif text[p] in (" ", "\t"):
+            val_start = _skip_hspaces(text, p)
+        elif text[p] in ('"', "'") or text[p : p + 2] == '\\"':
+            val_start = p
+        else:
+            return None
+        if val_start >= n or text[val_start] in ("\n", "\r"):
+            return None
+        if text[val_start] == "\\" and val_start + 1 < n and text[val_start + 1] in ("n", "r"):
+            return None
+        val_text, end_pos, q = _scan_cli_value(text, val_start)
+        if not val_text or ":" not in val_text:
+            return None
+        if val_text.lower().startswith(("http://", "https://", "ftp://", "ssh://")):
+            return None
+        out.append(text[idx:val_start])
+        if q:
+            out.append(q)
+            out.append(_REDACTED)
+            out.append(q)
+        else:
+            out.append(_REDACTED)
+        return end_pos
+    name_start = idx + 2
+    limit = min(n, name_start + MAX_KEY_LEN)
+    p = name_start
+    while p < limit and text[p] in _IDENT_CHARS:
+        p += 1
+    if p == name_start or p >= n:
+        return None
+    flag_lower = lower[name_start:p]
+    is_user_pass = flag_lower in _CLI_USER_PASS_FLAGS
+    is_secret = flag_lower in _CLI_SECRET_FLAGS or flag_lower.endswith(_CLI_SECRET_FLAG_SUFFIXES)
+    if not is_user_pass and not is_secret:
+        return None
+    if text[p] == "=":
+        val_start = p + 1
+    elif text[p] in (" ", "\t"):
+        val_start = _skip_hspaces(text, p)
+    else:
+        return None
+    if val_start >= n or text[val_start] in ("\n", "\r"):
+        return None
+    if text[val_start] == "\\" and val_start + 1 < n and text[val_start + 1] in ("n", "r"):
+        return None
+    val_text, end_pos, q = _scan_cli_value(text, val_start)
+    if not val_text:
+        return None
+    if not q and val_text.startswith("--") and len(val_text) > 2:
+        return None
+    if is_user_pass:
+        if ":" not in val_text or val_text.lower().startswith(("http://", "https://", "ftp://", "ssh://")):
+            return None
+    out.append(text[idx:val_start])
+    if q:
+        out.append(q)
+        out.append(_REDACTED)
+        out.append(q)
+    else:
+        out.append(_REDACTED)
+    return end_pos
+
+
 def _scan_chars(text: str, start: int, charset: frozenset[str]) -> int:
     n = len(text)
     i = start
     while i < n and text[i] in charset:
         i += 1
     return i
+
+
+def _looks_like_mixed_token(body: str, *, plain_min: int, mixed_min: int) -> bool:
+    blen = len(body)
+    if blen >= mixed_min and any(ch.isdigit() or ch.isupper() for ch in body):
+        return True
+    if blen >= plain_min and "_" not in body:
+        return True
+    return False
 
 
 def _handle_token_prefix(text: str, idx: int, needle: str, out: list[str]) -> int | None:
@@ -921,11 +1248,48 @@ def _handle_token_prefix(text: str, idx: int, needle: str, out: list[str]) -> in
             return None
         out.append(_REDACTED)
         return end
+    if needle in _STRIPE_PREFIXES:
+        if not text.startswith(needle, idx):
+            return None
+        end = _scan_chars(text, idx + len(needle), _TOKEN_DASH_CHARS)
+        if end - (idx + len(needle)) < 8:
+            return None
+        out.append(_REDACTED)
+        return end
     if needle == _SK_PREFIX:
         if not text.startswith(_SK_PREFIX, idx):
             return None
         end = _scan_chars(text, idx + len(_SK_PREFIX), _TOKEN_DASH_CHARS)
         if end - (idx + len(_SK_PREFIX)) < 12:
+            return None
+        out.append(_REDACTED)
+        return end
+    if needle == _XAI_PREFIX:
+        if not text.startswith(_XAI_PREFIX, idx):
+            return None
+        end = _scan_chars(text, idx + len(_XAI_PREFIX), _TOKEN_DASH_CHARS)
+        if end - (idx + len(_XAI_PREFIX)) < 8:
+            return None
+        out.append(_REDACTED)
+        return end
+    if needle in (_GLPAT_PREFIX, _YA29_PREFIX):
+        if not text.startswith(needle, idx):
+            return None
+        body_start = idx + len(needle)
+        end = _scan_chars(text, body_start, _TOKEN_DOT_CHARS)
+        while end > body_start and text[end - 1] == ".":
+            end -= 1
+        if end - body_start < 8:
+            return None
+        out.append(_REDACTED)
+        return end
+    if needle in (_HF_PREFIX, _NPM_PREFIX):
+        if not text.startswith(needle, idx):
+            return None
+        body_start = idx + len(needle)
+        end = _scan_chars(text, body_start, _WORD_CHARS)
+        plain_min = 16 if needle == _HF_PREFIX else 12
+        if not _looks_like_mixed_token(text[body_start:end], plain_min=plain_min, mixed_min=8):
             return None
         out.append(_REDACTED)
         return end
@@ -981,6 +1345,139 @@ def _handle_token_prefix(text: str, idx: int, needle: str, out: list[str]) -> in
     return None
 
 
+def _redact_bare_userinfo(text: str) -> str:
+    if "@" not in text or ":" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    emit_pos = 0
+    floor = 0
+    pos = 0
+    changed = False
+    stop_back = _BARE_STOP_CHARS
+    stop_fwd = _BARE_FWD_STOP_CHARS
+    find = text.find
+    while pos < n:
+        at_idx = find("@", pos)
+        if at_idx == -1:
+            break
+        k = at_idx - 1
+        while k >= floor and text[k] not in stop_back:
+            k -= 1
+        seg_start = k + 1
+        if seg_start >= at_idx:
+            floor = at_idx + 1
+            pos = at_idx + 1
+            continue
+        seg = text[seg_start:at_idx]
+        colon_idx = seg.find(":")
+        if colon_idx == -1:
+            floor = at_idx + 1
+            pos = at_idx + 1
+            continue
+        if colon_idx > 0 and seg[:colon_idx].lower() in _NON_CRED_URI_SCHEMES:
+            floor = at_idx + 1
+            pos = at_idx + 1
+            continue
+        if colon_idx == len(seg) - 1:
+            floor = at_idx + 1
+            pos = at_idx + 1
+            continue
+        last_at = at_idx
+        j = at_idx + 1
+        while j < n and text[j] not in stop_fwd:
+            if text[j] == "@":
+                last_at = j
+            j += 1
+        if last_at + 1 >= n:
+            floor = last_at + 1
+            pos = last_at + 1
+            continue
+        host_ch = text[last_at + 1]
+        if not (host_ch.isalnum() or host_ch in ("[", "_")):
+            floor = last_at + 1
+            pos = last_at + 1
+            continue
+        if _DIGEST_AFTER_AT_RE.match(text, last_at + 1) is not None:
+            floor = last_at + 1
+            pos = last_at + 1
+            continue
+        out.append(text[emit_pos:seg_start])
+        out.append(_REDACTED)
+        emit_pos = last_at
+        floor = last_at + 1
+        pos = last_at + 1
+        changed = True
+    if not changed:
+        return text
+    if emit_pos < n:
+        out.append(text[emit_pos:])
+    return "".join(out)
+
+
+def _scan_only_equals(text: str, lower: str, pos: int, first_idx: int, out: list[str]) -> int:
+    """Fast linear scan when '=' is the only remaining needle."""
+    n = len(text)
+    emit_start = pos
+    idx = first_idx
+    stop_chars = _KEY_STOP_CHARS
+    sens_keys = _SENSITIVE_KEYS
+    sens_sfx = _SENSITIVE_KEY_SUFFIXES
+    find = lower.find
+    while idx != -1:
+        if idx < pos:
+            idx = find("=", pos)
+            continue
+        val_start = idx + 1
+        if val_start >= n:
+            break
+        low_bound = idx - MAX_KEY_LEN if idx > MAX_KEY_LEN else 0
+        k = idx - 1
+        while k >= low_bound and text[k] not in stop_chars:
+            k -= 1
+        key_start = k + 1
+        raw_key = lower[key_start:idx]
+        if not raw_key:
+            pos = val_start
+            idx = find("=", pos)
+            continue
+        if "%" not in raw_key:
+            norm_key = raw_key.replace("-", "_") if "-" in raw_key else raw_key
+            if norm_key not in sens_keys and not norm_key.endswith(sens_sfx):
+                pos = val_start
+                idx = find("=", pos)
+                continue
+            if norm_key == "code" and _is_code_benign(text, lower, key_start, has_pct_delim=False):
+                pos = val_start
+                idx = find("=", pos)
+                continue
+            if idx > emit_start:
+                out.append(text[emit_start:idx])
+            is_matrix = key_start > 0 and text[key_start - 1] == ";"
+            new_pos = _redact_kv_value(text, val_start, "=", is_matrix=is_matrix, out=out)
+            if new_pos is None:
+                out.append("=")
+                pos = val_start
+            else:
+                pos = new_pos
+            emit_start = pos
+            idx = find("=", pos)
+            continue
+        if idx > emit_start:
+            out.append(text[emit_start:idx])
+        new_pos = _handle_kv_sep(text, lower, idx, "=", out)
+        if new_pos is None:
+            out.append("=")
+            pos = val_start
+        else:
+            pos = new_pos
+        emit_start = pos
+        idx = find("=", pos)
+    if emit_start < n:
+        out.append(text[emit_start:])
+    return n
+
+
 def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
     """Redact credentials, control chars, and ANSI escapes in strict O(N) time."""
     if type(value) is bytes:
@@ -994,8 +1491,11 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
         return ""
     lower = text.lower()
     finder = _NeedleFinder(lower)
+    has_colon = ":" in lower
     heap: list[tuple[int, int, str]] = []
     for priority, needle in enumerate(_ALL_NEEDLES):
+        if needle == "-u" and not has_colon:
+            continue
         idx = finder.next_at_or_after(needle, 0)
         if idx != -1:
             heapq.heappush(heap, (idx, priority, needle))
@@ -1005,20 +1505,7 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
         if len(heap) == 1 and heap[0][2] == "=":
             idx = heap[0][0]
             heap.clear()
-            while idx != -1:
-                if idx < pos:
-                    idx = lower.find("=", pos)
-                    continue
-                if idx > pos:
-                    out.append(text[pos:idx])
-                    pos = idx
-                new_pos = _handle_kv_sep(text, lower, idx, "=", out)
-                if new_pos is None:
-                    out.append("=")
-                    pos = idx + 1
-                else:
-                    pos = new_pos
-                idx = lower.find("=", pos)
+            pos = _scan_only_equals(text, lower, pos, idx, out)
             break
         idx, priority, needle = heapq.heappop(heap)
         if idx < pos:
@@ -1032,10 +1519,12 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
         new_pos_opt: int | None
         if needle == "=":
             new_pos_opt = _handle_kv_sep(text, lower, idx, "=", out)
-        elif needle == "://":
-            new_pos_opt = _handle_scheme_uri(text, idx, finder, out)
-        elif needle == "//":
-            new_pos_opt = _handle_dbl_slash_uri(text, idx, finder, out)
+        elif needle in ("://", _ENC_SCHEME_PCT1, _ENC_SCHEME_PCT2):
+            new_pos_opt = _handle_scheme_uri(text, lower, idx, len(needle), finder, out)
+        elif needle in ("//", _ENC_DBL_SLASH_PCT1, _ENC_DBL_SLASH_PCT2):
+            new_pos_opt = _handle_dbl_slash_uri(text, lower, idx, len(needle), finder, out)
+        elif needle in ("--", "-u"):
+            new_pos_opt = _handle_cli_flag(text, lower, idx, needle, out)
         elif needle == _PEM_BEGIN:
             new_pos_opt = _handle_pem(text, lower, idx, finder, out)
         elif needle == _SLACK_HOST:
@@ -1058,7 +1547,11 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
             heapq.heappush(heap, (nxt, priority, needle))
     if pos < len(text):
         out.append(text[pos:])
-    result = "".join(out).replace("\t", " ").replace("\n", "\\n")
+    result = "".join(out)
+    result = _redact_bare_userinfo(result)
+    if "." in result and ("M" in result or "N" in result or "O" in result):
+        result = _DISCORD_TOK_RE.sub(_REDACTED, result)
+    result = result.replace("\t", " ").replace("\n", "\\n")
     if max_len is not None and max_len >= 0 and len(result) > max_len:
         suffix = "...[truncated]"
         if max_len >= len(suffix):
@@ -1139,7 +1632,7 @@ def _validate_adb_bin(value: object) -> str:
 
 
 def _validate_timeout(timeout: object) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+    if type(timeout) is not int and type(timeout) is not float:
         raise ValueError("timeout must be a finite positive number")
     val = float(timeout)
     if not math.isfinite(val) or val <= 0.0 or val > MAX_TIMEOUT_SEC:
@@ -1297,7 +1790,7 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
 
 def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
     pid = proc.pid
-    if pid <= 1:
+    if type(pid) is not int or pid <= 1:
         return
     try:
         self_pgid = os.getpgrp()
