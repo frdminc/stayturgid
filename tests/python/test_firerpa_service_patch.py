@@ -965,6 +965,70 @@ def test_sanitizer_46_secret_probes_and_idempotency():
         assert "]]" not in once, f"bracket doubling in {once!r}"
 
 
+def test_sanitizer_protocol_relative_credential_urls_and_idempotency():
+    sec = _join("tok", "987", "zyx")
+    sec2 = _join("tok", "654", "wvu")
+    probes: list[tuple[str, tuple[str, ...]]] = [
+        (_join("https://a.example.test/r?x=//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("https://a.example.test/r?x=1&next=//", "u", ":", sec, "@evil.example.test/p&ok=1"), (sec,)),
+        (_join("?next=//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("x=//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("x=//", "u", ":", sec, "@evil.example.test"), (sec,)),
+        (_join("x=//", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("x=//", "alice", "@evil.example.test/p"), ("alice@",)),
+        (_join("https://a.example.test/r?//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("https://a.example.test/r?//", "u", ":", sec, "@evil.example.test/p?a=1"), (sec,)),
+        (_join("https://a.example.test/r?//", "u", "%3A", sec, "%40evil.example.test=1"), (sec,)),
+        (
+            _join(
+                "https://a.example.test/r?x=//",
+                "u",
+                ":",
+                sec,
+                "@evil.example.test/p?",
+                "tok",
+                "en=",
+                sec2,
+                "&z=https://b.example.test",
+            ),
+            (sec, sec2),
+        ),
+        (_join("https://a.example.test/r?x=//", "u", ":", sec, "@s.test/w@evil.example.test/p"), (sec,)),
+        (
+            _join("https://a.example.test/r?x=https://b.example.test/r2?y=//", "u", ":", sec, "@evil.example.test/p"),
+            (sec,),
+        ),
+        (_join("https://a.example.test/r#next=//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("https://a.example.test/app;x=//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("a=1;x=//", "u", ":", sec, "@evil.example.test/p"), (sec,)),
+        (_join("x=//", "u", "%3A", sec, "%40evil.example.test%2Fp"), (sec,)),
+    ]
+    for raw, needles in probes:
+        once = patcher._sanitize_text(raw)
+        twice = patcher._sanitize_text(once)
+        for needle in needles:
+            assert needle not in once, f"leaked {needle!r} in {once!r} from {raw!r}"
+        assert twice == once, f"not idempotent: {once!r} vs {twice!r}"
+        assert "]]" not in once, f"bracket doubling in {once!r}"
+
+    assert (
+        patcher._sanitize_text(_join("https://a.example.test/r?x=//", "u", ":", sec, "@evil.example.test/p"))
+        == "https://a.example.test/r?x=//[redacted]@evil.example.test/p"
+    )
+    assert (
+        patcher._sanitize_text(
+            _join("https://a.example.test/r?x=1&next=//", "u", ":", sec, "@evil.example.test/p&ok=1")
+        )
+        == "https://a.example.test/r?x=1&next=//[redacted]@evil.example.test/p&ok=1"
+    )
+    assert (
+        patcher._sanitize_text(_join("x=//", "u", ":", sec, "@evil.example.test/p"))
+        == "x=//[redacted]@evil.example.test/p"
+    )
+    preserved = "https://a.example.test/r?next=//[::1]:8080/@alice/repo"
+    assert patcher._sanitize_text(preserved) == preserved
+
+
 def test_sanitizer_22_ansi_and_control_probes():
     probes = [
         ("\x1b[31mred\x1b[0m", "red"),

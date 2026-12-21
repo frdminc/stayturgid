@@ -611,11 +611,24 @@ def _is_sensitive_param_key(norm_key: str) -> bool:
     return norm_key in _SENSITIVE_PARAM_KEYS or norm_key.startswith("aspsessionid")
 
 
+def _scrub_scheme_relative(value: str, *, depth: int) -> str:
+    """Scrub a protocol-relative ``//...`` URL value as authority, path, query, and fragment."""
+    pre, has_q, query, has_h, frag = _split_pre_query_frag(value[2:])
+    result = f"//{_scrub_url_pre(pre, depth=depth)}"
+    if has_q:
+        result = f"{result}?{_scrub_query_like(query, depth=depth)}"
+    if has_h:
+        result = f"{result}#{_scrub_query_like(frag, depth=depth)}"
+    return result
+
+
 def _scrub_param_pair(part: str, *, depth: int) -> str:
     if not part:
         return part
     eq_idx = part.find("=")
     if eq_idx == -1:
+        if part.startswith("//") and "@" in part and depth < _MAX_SCRUB_DEPTH:
+            return _scrub_scheme_relative(part, depth=depth + 1)
         if "://" in part and depth < _MAX_SCRUB_DEPTH:
             return _scrub_urls_and_tokens(part, _depth=depth + 1)
         if "%" in part and depth < _MAX_SCRUB_DEPTH:
@@ -637,6 +650,9 @@ def _scrub_param_pair(part: str, *, depth: int) -> str:
     ):
         scrubbed_src = part if "://" in raw_key else _unquote_bounded(part)
         return _scrub_urls_and_tokens(scrubbed_src, _depth=depth + 1)
+    if depth < _MAX_SCRUB_DEPTH and decoded_key.startswith("//") and "@" in decoded_key:
+        scrubbed_src = part if (raw_key.startswith("//") and "@" in raw_key) else _unquote_bounded(part)
+        return _scrub_scheme_relative(scrubbed_src, depth=depth + 1)
 
     norm_key = decoded_key.lstrip("?").strip().lower().replace("-", "_")
     if _is_sensitive_param_key(norm_key) and raw_val:
@@ -645,6 +661,9 @@ def _scrub_param_pair(part: str, *, depth: int) -> str:
         return f"{raw_key}={_REDACTED}"
     if not raw_val:
         return part
+    if raw_val.startswith("//") and "@" in raw_val and depth < _MAX_SCRUB_DEPTH:
+        scrubbed_val = _scrub_scheme_relative(raw_val, depth=depth + 1)
+        return f"{raw_key}={scrubbed_val}" if scrubbed_val != raw_val else part
     if "://" in raw_val and depth < _MAX_SCRUB_DEPTH:
         scrubbed_val = _scrub_urls_and_tokens(raw_val, _depth=depth + 1)
         return f"{raw_key}={scrubbed_val}" if scrubbed_val != raw_val else part
@@ -664,7 +683,8 @@ def _scrub_query_like(segment: str, *, depth: int) -> str:
     has_sep = "://" in segment
     has_hash = "#" in segment
     has_semi = ";" in segment
-    if not has_pct and not has_sep and not has_hash and not has_semi:
+    has_rel_at = "//" in segment and "@" in segment
+    if not has_pct and not has_sep and not has_hash and not has_semi and not has_rel_at:
         parts = segment.split("&")
         changed = False
         for idx, part in enumerate(parts):
