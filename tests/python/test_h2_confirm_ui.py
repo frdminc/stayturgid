@@ -800,6 +800,15 @@ def test_sanitize_wave2_core_and_extra_leaks() -> None:
         (_join("https://example.com/cb?code=", code_val, "&state=ok"), code_val),
         (_join("https://example.com/cb?a=1&code=", code_val), code_val),
         (_join("https://example.com/cb%3Fcode%3D", code_val), code_val),
+        # uri_q_otp / uri_q_hmac
+        (_join("https://example.com/verify?otp=", code_val, "&ok=1"), code_val),
+        (_join("https://example.com/verify?OTP=", code_val), code_val),
+        (_join("https://example.com/verify%3Fotp%3D", code_val), code_val),
+        (_join("https://example.com/verify;otp=", code_val, "/next"), code_val),
+        (_join("https://example.com/hook?hmac=", sec, "&ok=1"), sec),
+        (_join("https://example.com/hook?HMAC=", sec), sec),
+        (_join("https://example.com/hook%3Fhmac%3D", sec), sec),
+        (_join("https://example.com/hook;hmac=", sec, "/next"), sec),
         # yaml_secret / json_apikey / private_token_hdr
         (_join("secret: ", sec), sec),
         (_join("  secret: ", '"', sec, '"'), sec),
@@ -861,7 +870,13 @@ def test_sanitize_wave2_core_and_extra_leaks() -> None:
         ("enc_https_bare_at_100k", _join("https%3A%2F%2F", "a" * 100000, "%40")),
         ("enc2_https_bare_at_50k", _join("https%253A%252F%252F", "a" * 50000, "%2540")),
         ("enc2_https_bare_at_100k", _join("https%253A%252F%252F", "a" * 100000, "%2540")),
-        ("https_ats_up_8k", _join("https://", "u:p@" * 2000)),
+        ("https_ats_up_2k_tail", _join("https://", "u:p@" * 2000)),
+        ("https_ats_up_4k", _join("http", "s://", "u", ":", "p", "@") * 4000),
+        ("https_ats_up_8k", _join("http", "s://", "u", ":", "p", "@") * 8000),
+        ("http_ats_up_4k", _join("http", "://", "u", ":", "p", "@") * 4000),
+        ("http_ats_up_8k", _join("http", "://", "u", ":", "p", "@") * 8000),
+        ("https_ats_sp_4k", _join("http", "s://", "[REDACTED] ", "u", ":", "p", "@") * 2000),
+        ("paren_dbl_slash_4k", _join("(", "//", "a/b", "@") * 4000),
         ("auth_red_2700", _join("Authorization: ", "[REDACTED] " * 2700, "tail")),
         ("token_eq_x5000", "token=" * 5000),
         ("50k_pem_hdr", _join("-----", "BEG", "IN ", "A" * 50000)),
@@ -890,3 +905,23 @@ def test_sanitize_linear_time_budget(name: str, payload: str) -> None:
     elapsed2 = time.monotonic() - start2
     assert elapsed2 < 0.08, f"{name} pass 2 took {elapsed2:.4f}s (limit 0.08s)"
     assert out2 == out
+
+
+def test_sanitize_https_ats_up_scales_linearly() -> None:
+    unit = _join("http", "s://", "u", ":", "p", "@")
+    p4k = unit * 4000
+    p8k = unit * 8000
+    t4_samples: list[float] = []
+    t8_samples: list[float] = []
+    for _ in range(3):
+        s4 = time.monotonic()
+        mod.sanitize_diagnostic(p4k)
+        t4_samples.append(time.monotonic() - s4)
+        s8 = time.monotonic()
+        mod.sanitize_diagnostic(p8k)
+        t8_samples.append(time.monotonic() - s8)
+    t4 = min(t4_samples)
+    t8 = min(t8_samples)
+    assert t4 < 0.06, f"https_ats_up_4k took {t4:.4f}s"
+    assert t8 < 0.08, f"https_ats_up_8k took {t8:.4f}s"
+    assert t8 < t4 * 2.8, f"non-linear scaling: 4k={t4:.4f}s 8k={t8:.4f}s ratio={t8 / max(t4, 1e-6):.2f}x"

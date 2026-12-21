@@ -338,6 +338,8 @@ _SENSITIVE_KEYS = frozenset(
         "code",
         "auth_code",
         "oauth_code",
+        "otp",
+        "hmac",
     }
 )
 _SENSITIVE_KEY_SUFFIXES = (
@@ -401,13 +403,30 @@ _ALL_NEEDLES = tuple(
 
 
 class _NeedleFinder:
-    """Caches per-needle str.find offsets with a -1 sentinel for O(N) scanning."""
+    """Caches per-needle str.find, rfind, and regex stop offsets with a -1 sentinel for O(N) scanning."""
 
-    __slots__ = ("_text", "_cache")
+    __slots__ = (
+        "_text",
+        "_raw_text",
+        "_cache",
+        "_stop_pos",
+        "_stop_pos_sp",
+        "_rfind_cache",
+        "_plain_stops",
+        "_pct_stops",
+        "_has_pct",
+    )
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, raw_text: str | None = None) -> None:
         self._text = text
+        self._raw_text = text if raw_text is None else raw_text
         self._cache: dict[str, int] = {}
+        self._stop_pos: int | None = None
+        self._stop_pos_sp: int | None = None
+        self._rfind_cache: dict[str, tuple[int, int]] = {}
+        self._plain_stops: tuple[str, ...] | None = None
+        self._pct_stops: tuple[str, ...] | None = None
+        self._has_pct: bool | None = None
 
     def next_at_or_after(self, needle: str, pos: int) -> int:
         cached = self._cache.get(needle)
@@ -418,6 +437,69 @@ class _NeedleFinder:
         idx = self._text.find(needle, pos)
         self._cache[needle] = idx
         return idx
+
+    def rfind_in_range(self, needle: str, start: int, end: int) -> int:
+        cached = self._rfind_cache.get(needle)
+        if cached is not None and cached[0] == end:
+            pos = cached[1]
+            return pos if pos >= start else -1
+        pos = self._text.rfind(needle, start, end)
+        self._rfind_cache[needle] = (end, pos)
+        return pos
+
+    def next_auth_limit(self, *, allow_sp: bool, pos: int, limit: int) -> tuple[int, bool]:
+        if allow_sp:
+            stop_pos = self._stop_pos_sp
+            if stop_pos is None or (stop_pos != -1 and stop_pos < pos):
+                match = _AUTH_STOP_SP_ALLOWED_RE.search(self._raw_text, pos)
+                stop_pos = match.start() if match is not None else -1
+                self._stop_pos_sp = stop_pos
+        else:
+            stop_pos = self._stop_pos
+            if stop_pos is None or (stop_pos != -1 and stop_pos < pos):
+                match = _AUTH_STOP_RE.search(self._raw_text, pos)
+                stop_pos = match.start() if match is not None else -1
+                self._stop_pos = stop_pos
+        auth_limit = stop_pos if stop_pos != -1 else limit
+        plain_stops = self._plain_stops
+        if plain_stops is None:
+            plain_stops = tuple(s for s in _URI_PLAIN_STOPS if s in self._text)
+            self._plain_stops = plain_stops
+            self._has_pct = "%" in self._text
+        cache = self._cache
+        text = self._text
+        for stop_needle in plain_stops:
+            cached = cache.get(stop_needle)
+            if cached == -1:
+                continue
+            if cached is None or cached < pos:
+                cached = text.find(stop_needle, pos)
+                cache[stop_needle] = cached
+            if cached != -1 and cached < auth_limit:
+                auth_limit = cached
+        if self._has_pct:
+            pct_pos = cache.get("%")
+            if pct_pos != -1 and (pct_pos is None or pct_pos < pos):
+                pct_pos = text.find("%", pos)
+                cache["%"] = pct_pos
+            if pct_pos is not None and pct_pos != -1 and pct_pos < auth_limit:
+                pct_stops = self._pct_stops
+                if pct_stops is None:
+                    pct_stops = tuple(s for s in _URI_PCT_STOPS if s in text)
+                    self._pct_stops = pct_stops
+                for stop_needle in pct_stops:
+                    if allow_sp and stop_needle in ("%20", "%2520"):
+                        continue
+                    cached = cache.get(stop_needle)
+                    if cached == -1:
+                        continue
+                    if cached is None or cached < pos:
+                        cached = text.find(stop_needle, pos)
+                        cache[stop_needle] = cached
+                    if cached != -1 and cached < auth_limit:
+                        auth_limit = cached
+                return auth_limit, True
+        return auth_limit, False
 
 
 def _strip_ansi_and_controls(text: str) -> str:
@@ -700,6 +782,18 @@ def _handle_slack_webhook(text: str, lower: str, idx: int, out: list[str]) -> in
 def _is_valid_scheme_prefix(text: str, colon_idx: int) -> bool:
     if colon_idx <= 0:
         return False
+    if (
+        colon_idx >= 5
+        and text[colon_idx - 5 : colon_idx] == "https"
+        and (colon_idx == 5 or text[colon_idx - 6] not in _SCHEME_CHAR_SET)
+    ):
+        return True
+    if (
+        colon_idx >= 4
+        and text[colon_idx - 4 : colon_idx] == "http"
+        and (colon_idx == 4 or text[colon_idx - 5] not in _SCHEME_CHAR_SET)
+    ):
+        return True
     start = max(0, colon_idx - 24)
     i = colon_idx - 1
     while i >= start and text[i] in _SCHEME_CHAR_SET:
@@ -764,60 +858,56 @@ def _scan_uri_userinfo(
         return None
     allow_sp = False
     after_red = -1
-    if lower.startswith("[[redacted]]", auth_start):
-        after_red = auth_start + 12
-    elif lower.startswith("[redacted]", auth_start):
-        after_red = auth_start + 10
-    if after_red != -1 and after_red < n:
-        if text[after_red] in (" ", "\t") or lower.startswith(("%20", "%2520"), after_red):
-            allow_sp = True
-        elif text.startswith("//", after_red) or lower.startswith(
-            (_ENC_DBL_SLASH_PCT1, _ENC_DBL_SLASH_PCT2), after_red
-        ):
-            allow_sp = True
-        elif text[after_red] == "/":
-            p_after = _skip_hspaces(text, after_red + 1)
-            if p_after < n and text[p_after] == "/":
+    if text[auth_start] == "[":
+        if lower.startswith("[[redacted]]", auth_start):
+            after_red = auth_start + 12
+        elif lower.startswith("[redacted]", auth_start):
+            after_red = auth_start + 10
+        if after_red != -1 and after_red < n:
+            if text[after_red] in (" ", "\t") or lower.startswith(("%20", "%2520"), after_red):
                 allow_sp = True
-    stop_re = _AUTH_STOP_SP_ALLOWED_RE if allow_sp else _AUTH_STOP_RE
-    m_stop = stop_re.search(text, auth_start, n)
-    auth_limit = m_stop.start() if m_stop is not None else n
-    for stop_needle in _URI_PLAIN_STOPS:
-        stop_pos = finder.next_at_or_after(stop_needle, auth_start)
-        if stop_pos != -1 and stop_pos < auth_limit:
-            auth_limit = stop_pos
-    pct_pos = finder.next_at_or_after("%", auth_start)
-    has_pct_in_auth = pct_pos != -1 and pct_pos < auth_limit
-    if has_pct_in_auth:
-        for stop_needle in _URI_PCT_STOPS:
-            if allow_sp and stop_needle in ("%20", "%2520"):
-                continue
-            stop_pos = finder.next_at_or_after(stop_needle, auth_start)
-            if stop_pos != -1 and stop_pos < auth_limit:
-                auth_limit = stop_pos
-    at_toks = _URI_AT_TOKENS if has_pct_in_auth else ("@",)
+            elif text.startswith("//", after_red) or lower.startswith(
+                (_ENC_DBL_SLASH_PCT1, _ENC_DBL_SLASH_PCT2), after_red
+            ):
+                allow_sp = True
+            elif text[after_red] == "/":
+                p_after = _skip_hspaces(text, after_red + 1)
+                if p_after < n and text[p_after] == "/":
+                    allow_sp = True
+    auth_limit, has_pct_in_auth = finder.next_auth_limit(allow_sp=allow_sp, pos=auth_start, limit=n)
     last_at = -1
     last_at_len = 0
-    for at_tok in at_toks:
-        first_pos = finder.next_at_or_after(at_tok, auth_start)
-        if first_pos == -1 or first_pos >= auth_limit:
-            continue
-        rpos = lower.rfind(at_tok, auth_start, auth_limit)
-        if rpos > last_at:
+    if has_pct_in_auth:
+        for at_tok in _URI_AT_TOKENS:
+            first_pos = finder.next_at_or_after(at_tok, auth_start)
+            if first_pos == -1 or first_pos >= auth_limit:
+                continue
+            rpos = finder.rfind_in_range(at_tok, auth_start, auth_limit)
+            if rpos > last_at:
+                last_at = rpos
+                last_at_len = len(at_tok)
+    else:
+        rpos = finder.rfind_in_range("@", auth_start, auth_limit)
+        if rpos != -1:
             last_at = rpos
-            last_at_len = len(at_tok)
+            last_at_len = 1
     if last_at == -1:
         if after_red != -1 and allow_sp:
             return _match_redacted_dbl_slash_no_at(text, lower, idx, auth_start, after_red, out)
         return None
     if last_at == auth_start:
         return None
-    slash_toks = _URI_SLASH_TOKENS if has_pct_in_auth else ("/",)
-    first_slash = -1
-    for sl in slash_toks:
-        spos = finder.next_at_or_after(sl, auth_start)
-        if spos != -1 and spos < last_at and (first_slash == -1 or spos < first_slash):
-            first_slash = spos
+    if has_pct_in_auth:
+        first_slash = -1
+        for sl in _URI_SLASH_TOKENS:
+            spos = finder.next_at_or_after(sl, auth_start)
+            if spos != -1 and spos < last_at and (first_slash == -1 or spos < first_slash):
+                first_slash = spos
+    elif last_at - auth_start <= 256:
+        first_slash = lower.find("/", auth_start, last_at)
+    else:
+        spos = finder.next_at_or_after("/", auth_start)
+        first_slash = spos if spos != -1 and spos < last_at else -1
     if first_slash != -1:
         prefix = text[auth_start:first_slash]
         dbl_slash_after = text.startswith("//", first_slash) or (
@@ -837,7 +927,8 @@ def _scan_uri_userinfo(
             scan_end = last_at + last_at_len
             slash_at_toks = _URI_SLASH_AT_TOKENS if has_pct_in_auth else ("/@",)
             for sat in slash_at_toks:
-                if lower.find(sat, first_slash, scan_end) != -1:
+                sat_pos = finder.next_at_or_after(sat, first_slash)
+                if sat_pos != -1 and sat_pos + len(sat) <= scan_end:
                     saw_slash_at = True
                     break
         if not _should_redact_slash_userinfo(prefix, saw_slash_at=saw_slash_at, dbl_slash_after=dbl_slash_after):
@@ -1490,7 +1581,7 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
     if not text:
         return ""
     lower = text.lower()
-    finder = _NeedleFinder(lower)
+    finder = _NeedleFinder(lower, text)
     has_colon = ":" in lower
     heap: list[tuple[int, int, str]] = []
     for priority, needle in enumerate(_ALL_NEEDLES):
