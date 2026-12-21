@@ -446,11 +446,20 @@ def test_main_rejects_bad_device_before_calling_run_command(mocker):
         "git@github.com:org/repo.git",
         "https://example.com/api/v1/items?page=2&sort=asc",
         "https://example.com/@alice",
+        "https://example.com/@alice/post",
+        "https://example.com:8080/@alice/post",
+        "https://[::1]:8080/@alice/post",
         "mailto:alice@example.com",
         "exit code=0 status=ok",
         "python -u script.py",
         "adb --user 0",
+        "adb --user 0 shell id",
         "status: [REDACTED]",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "file:///var/tmp/doc.txt",
+        "https://example.com/users/alice@example.com",
+        "[foo, [REDACTED]]",
     ],
 )
 def test_sanitizer_preserves_benign_strings(benign):
@@ -464,11 +473,17 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
     tok_ai = _join("AI", "za", "0" * 28)
     tok_gl = _join("gl", "pat-", "B" * 22)
     tok_aws = _join("AK", "IA", "0123456789ABCDEF")
-    tok_discord = _join("M", "T" * 23, ".Ab12_3.", "Z" * 27)
+    tok_discord_24 = _join("M", "T" * 23, ".Ab12_3.", "Z" * 27)
+    tok_discord_26_m = _join("M", "A" * 25, ".Cd34_5.", "Y" * 27)
+    tok_discord_26_o = _join("O", "B" * 25, ".Ef56_7.", "X" * 27)
+    tok_discord_19 = _join("M", "a" * 18, ".Gh78_9.", "W" * 32)
     tok_mfa = _join("mf", "a.", "Q" * 24)
     tok_jwt = _join("eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0NTYifQ", ".sig", "12345678")
+    tok_basic_b64 = _join("dXN", "lcjp", "wYXNz")
     pw = _join("s3cr", "3tP", "ass99")
     user = _join("ali", "ceU", "ser")
+    wh_tok = _join(pw, "AbCdEfGh", "IjKlMnOp")
+    ppk_mac = _join("01234567", "89abcdef", "01234567", "89abcdef", "01234567")
 
     cases = [
         (_join("\x1b[31m\x85Au", "thorization:   Bea", "rer   ", pw, "\x1b[0m"), [pw, "\x1b", "\x85"]),
@@ -481,12 +496,43 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("x-amz-signature: ", pw), [pw]),
         (_join("Private-Token: ", tok_gl), [tok_gl]),
         (_join("api-key: ", pw), [pw]),
+        (_join("API ", "Key: ", pw), [pw]),
         (_join("Cookie: sid=", pw, "\r\n\tmore=", user, "\r\nAccept: */*"), [pw, user]),
         (
             _join(
                 "-----BEGIN ", "RSA PRIVATE ", "KEY-----\n", "MII", "E" * 40, "\n-----END ", "RSA PRIVATE ", "KEY-----"
             ),
             ["MII", "EEEE"],
+        ),
+        (
+            _join("-----BEGIN ", "PRIVATE ", "KEY-----\n", "MII", "F" * 40, "\n-----END ", "PRIVATE ", "KEY-----"),
+            ["MII", "FFFF"],
+        ),
+        (
+            _join(
+                "PuTTY-User-",
+                "Key-File-2: ssh-rsa\nEncryption: none\nComment: test\n",
+                "Public-Lines: 1\nAAAAB3Nza\nPrivate-Lines: 1\nAAAA",
+                pw,
+                "\nPrivate-MAC: ",
+                ppk_mac,
+            ),
+            [pw, ppk_mac, "AAAAB3Nza"],
+        ),
+        (
+            _join(
+                "PuTTY-User-",
+                "Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAA",
+                pw,
+                "\nPrivate-MAC: ",
+                ppk_mac,
+                "\nafter: ok",
+            ),
+            [pw, ppk_mac],
+        ),
+        (
+            _join("PuTTY-User-", "Key-File-2: ssh-rsa\nPrivate-Lines: 1\nAAAA", pw),
+            [pw],
         ),
         (_join("MII", "C" * 48), ["MII", "CCCC"]),
         (_join("30820122", "0201", "ab" * 16), ["30820122"]),
@@ -500,14 +546,53 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("https://ex.com/login?next=//evil.example/", pw, "&ok=1"), [pw, "evil.example"]),
         (_join("foo=//", user, ":", pw, "@evil.example/path"), [user, pw]),
         (_join("token=// [REDACTED]", pw), [pw]),
+        (_join("token=// [REDACTED] ", pw), [pw]),
         (_join("token=[[REDACTED]]", pw), [pw]),
         (_join("token=[REDACTED]", pw), [pw]),
+        (_join("token=[REDACTED] ", pw), [pw]),
+        (_join("token= [REDACTED]", pw), [pw]),
+        (_join("token = [REDACTED] ", pw), [pw]),
+        (_join("token=[ REDACTED ]", pw), [pw]),
+        (_join("https://example.com/a?token=[REDACTED]%20", pw), [pw]),
+        (_join("Bea", "rer [REDACTED] ", pw), [pw]),
+        (_join("app --tok", "en [REDACTED] ", pw), [pw]),
+        (_join("got Bas", "ic ", tok_basic_b64, " failure"), [tok_basic_b64]),
         (_join("https://", user, ":", pw, "@host.example/p"), [user, pw]),
         (_join("https%3A%2F%2F", user, "%3A", pw, "%40host.example%2Fp"), [user, pw]),
         (_join("https%253A%252F%252F", user, "%253A", pw, "%2540host.example%252Fp"), [user, pw]),
         (_join("https:\\/\\/", user, ":", pw, "@host.example\\/p"), [user, pw]),
         (_join("x=\\/\\/", user, ":", pw, "@host.example\\/p"), [user, pw]),
         (_join("https://// [REDACTED]:", pw, "@host.example/p"), [pw]),
+        (_join("https://[REDACTED] ", pw, "@example.com/a"), [pw]),
+        (_join("https://", pw, " [REDACTED]@example.com/a"), [pw]),
+        (_join("https://[REDACTED]@/", pw, "@example.com/a"), [pw]),
+        (_join("https://[REDACTED]%40%2F", pw, "%40example.com/a"), [pw]),
+        (_join("// [REDACTED]:", pw, "@example.com/a"), [pw]),
+        (_join("// [REDACTED]", pw, "@example.com/a"), [pw]),
+        (_join("// [REDACTED] ", pw, "@example.com/a"), [pw]),
+        (_join("// [REDACTED] ", pw), [pw]),
+        (_join("url=// [REDACTED]:", pw, "@example.com/a"), [pw]),
+        (_join("url=// [REDACTED]", pw, "@example.com/a"), [pw]),
+        (_join("url=// [REDACTED] ", pw, "@example.com/a"), [pw]),
+        (_join("https:///:", pw, "@example.com/a"), [pw]),
+        (_join("///:", pw, "@example.com/a"), [pw]),
+        (_join("/:", pw, "@example.com/a"), [pw]),
+        (_join(":", pw, "@example.com/a"), [pw]),
+        (_join("https://", user, ":/", pw, "@example.com/a"), [user, pw]),
+        (_join("https:///", pw, "@example.com/a"), [pw]),
+        (_join("https:////", pw, "@example.com/a"), [pw]),
+        (_join("https://", user, ":", pw, "/sub@example.com/a"), [user, pw]),
+        (_join("https://", user, ":", pw, "/@example.com/a"), [user, pw]),
+        (_join("https://:/", pw, "@example.com/a"), [pw]),
+        (_join(user, ":/", pw, "@example.com"), [user, pw]),
+        (_join("https://example.com//", pw, "@evil.com/a"), [pw]),
+        (_join("@/", pw, "@example.com/a"), [pw]),
+        (_join("https://@/", pw, "@example.com/a"), [pw]),
+        (_join("[REDACTED]@/", pw, "@example.com/a"), [pw]),
+        (_join(user, "@/", pw, "@example.com/a"), [user, pw]),
+        (_join(pw, "@/example.com"), [pw]),
+        (_join(user, ":", pw, "@/example.com"), [user, pw]),
+        (_join(user, ":pass@/", pw, "@example.com"), [user, pw]),
         (_join("db=", user, ":", pw, "@db.internal:5432"), [user, pw]),
         (_join(user, "%3A", pw, "%40db.internal"), [user, pw]),
         (_join("app --tok", "en ", pw), [pw]),
@@ -515,15 +600,23 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("app --pass", "word ", pw), [pw]),
         (_join("app --us", "er ", user, ":", pw), [user, pw]),
         (_join("app --proxy-us", "er ", user, ":", pw), [user, pw]),
+        (_join("cu", "rl --oauth2-", "bearer ", pw, " https://ex.com"), [pw]),
+        (_join("cu", "rl --oauth2-", "bearer=", pw, " https://ex.com"), [pw]),
         (_join("cu", "rl -", "u ", user, ":", pw, " https://ex.com"), [user, pw]),
         (_join("cu", "rl -sS -", "u ", user, " https://ex.com"), [user]),
         (_join("cu", "rl -", "U ", user, ":", pw, " https://ex.com"), [user, pw]),
         (tok_gh, [tok_gh]),
         (tok_aws, [tok_aws]),
-        (tok_discord, [tok_discord]),
+        (tok_discord_24, [tok_discord_24]),
+        (tok_discord_26_m, [tok_discord_26_m]),
+        (tok_discord_26_o, [tok_discord_26_o]),
+        (tok_discord_19, [tok_discord_19]),
         (tok_mfa, [tok_mfa]),
         (tok_jwt, [tok_jwt]),
         (_join("https://hooks.sl", "ack.com/ser", "vices/T01/B02/", pw), [pw]),
+        (_join("https://dis", "cord.com/api/web", "hooks/123456789012345678/", wh_tok), [wh_tok]),
+        (_join("https://dis", "cordapp.com/api/web", "hooks/123456789012345678/", wh_tok), [wh_tok]),
+        (_join("https://canary.dis", "cord.com/api/v10/web", "hooks/123456789012345678/", wh_tok), [wh_tok]),
     ]
 
     for sample, forbidden in cases:
@@ -535,7 +628,21 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
             assert needle not in once, f"leaked {needle!r} in {once!r}"
 
 
+def test_sanitizer_cli_separator_tracking_across_commands():
+    user = _join("ali", "ceU", "ser")
+    pw = _join("s3cr", "3tP", "ass99")
+    sample = _join("python -", "u script.py; cu", "rl -", "u ", user, " && python -", "u tool.py --tok", "en ", pw)
+    once = mod._sanitize_diagnostic(sample)
+    twice = mod._sanitize_diagnostic(once)
+    assert once == twice
+    assert "python -u script.py" in once
+    assert "python -u tool.py" in once
+    assert user not in once
+    assert pw not in once
+
+
 def test_sanitizer_linear_time_probes():
+    cli_u_unit = _join("-", "u ")
     probes = {
         "a_50k": "a" * 50000,
         "a_100k": "a" * 100000,
@@ -552,13 +659,21 @@ def test_sanitizer_linear_time_probes():
         "redacted_50k": "[REDACTED]" * 5000,
         "colon_at_50k": "a:b@" * 12500,
         "begin_50k": "-----BEGIN " * 5000,
+        "ppk_50k": _join("PuTTY-User-", "Key-File-2: x\n\n") * 2000,
         "ansi_50k": "\x1b[31m" * 10000,
         "tok_eq_50k": "token=" + "a" * 50000,
         "yaml_blk_50k": "password: |\n" + "  secret\n" * 5000,
         "dbl_red_50k": "https://// [REDACTED]" * 2500,
+        "50k_cli_u": cli_u_unit * 16667,
+        "100k_cli_u": cli_u_unit * 33334,
+        "bare_at_50k": "a@" * 25000,
+        "red_brackets_50k": "[" * 25000 + "REDACTED" + "]" * 25000,
     }
+    timings = {}
     for name, payload in probes.items():
         t0 = time.perf_counter()
         mod._sanitize_diagnostic(payload)
         elapsed = time.perf_counter() - t0
+        timings[name] = elapsed
         assert elapsed < 0.06, f"{name} took {elapsed:.4f}s (>= 0.06s)"
+    assert timings["100k_cli_u"] / max(timings["50k_cli_u"], 1e-6) < 3.0
