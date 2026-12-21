@@ -100,6 +100,7 @@ _ANSI_ESC_RE = re.compile(
     r"\][^\x07\x1b]*(?:\x07|\x1b\\|$)"
     r"|\[[0-?]*[ -/]*[@-~]"
     r"|[PX^_][^\x1b]*(?:\x1b\\|$)"
+    r"|\$?[()*+][0-~]"
     r"|[@-Z\\-_]"
     r")"
     r"|\x9b[0-?]*[ -/]*[@-~]"
@@ -140,7 +141,10 @@ _PPK_SENSITIVE_FIELD_RE = re.compile(
 _PPK_HEADER_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*:")
 _PPK_END_MARKERS = (_join("Priv", "ate-MAC:"), _join("Priv", "ate-Hash:"))
 
-_AGE_SECRET_RE = re.compile(_join(r"(?<![A-Za-z0-9_-])", "AGE-", "SEC", "RET-KEY-1", r"[0-9A-Za-z]{20,}"))
+_AGE_SECRET_RE = re.compile(
+    _join(r"(?<![A-Za-z0-9_-])", "AGE-", "SEC", "RET-KEY-1", r"[0-9A-Za-z]{20,}"),
+    re.IGNORECASE,
+)
 
 _SECRET_EXACT_KEYS = frozenset(
     {
@@ -172,6 +176,7 @@ _SECRET_EXACT_KEYS = frozenset(
         _join("signing_", "key"),
         _join("encryption_", "key"),
         _join("master_", "key"),
+        _join("consumer", "key"),
         _join("consumer_", "key"),
         _join("application_", "key"),
         _join("coo", "kie"),
@@ -207,6 +212,7 @@ _SECRET_SUFFIXES = (
     _join("_signing_", "key"),
     _join("_encryption_", "key"),
     _join("_master_", "key"),
+    _join("consumer", "key"),
     _join("_consumer_", "key"),
     _join("_application_", "key"),
     _join("_client_", "sec", "ret"),
@@ -463,6 +469,9 @@ _EXPORT_QUOTED_KV_RE = re.compile(
 _ENV_YAML_KV_RE = re.compile(
     r"""(?<![A-Za-z0-9_\\])(?P<prefix>(?:export[ \t]+)?(?P<k>[A-Za-z][A-Za-z0-9_.-]{0,64})[ \t]*(?P<sep>=|:(?!//))[ \t]*)"""
     r"""(?P<v>"[^"\\\r\n]*(?:\\(?![rn]).[^"\\\r\n]*)*"?|'[^'\\\r\n]*(?:\\(?![rn]).[^'\\\r\n]*)*'?|[^\s'",;)}&<>]+)"""
+)
+_KV_RED_SMUG_RE = re.compile(
+    r"""(?<![A-Za-z0-9_\\])(?P<k>[A-Za-z][A-Za-z0-9_.-]{0,64})[ \t]*(?:=|:(?!//))[ \t]*(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])"""
 )
 _HDR_NOCOLON_RE = re.compile(
     _join(
@@ -1153,12 +1162,74 @@ def _redact_scheme_userinfo(text: str) -> str:
     return "".join(out)
 
 
+def _find_smuggled_redacted_before_slash(
+    text: str,
+    pos: int,
+    floor: int,
+    *,
+    has_pct: bool,
+    lower: str,
+) -> int:
+    """Scan slash-delimited URI segments back from pos to find an earlier [REDACTED]."""
+    p = pos
+    found = -1
+    while p > floor:
+        delim_len = 0
+        if text[p - 1] == "/":
+            delim_len = 1
+        elif has_pct and p >= floor + 3 and lower[p - 3 : p] == "%2f":
+            delim_len = 3
+        elif has_pct and p >= floor + 5 and lower[p - 5 : p] == "%252f":
+            delim_len = 5
+        if delim_len == 0:
+            break
+        if (
+            (p >= 3 and text[p - 3 : p] in ("://", "=//"))
+            or (has_pct and p >= 9 and lower[p - 9 : p] == "%3a%2f%2f")
+            or (has_pct and p >= 15 and lower[p - 15 : p] == "%253a%252f%252f")
+        ):
+            break
+        p -= delim_len
+        while p > floor:
+            if (
+                (p >= 3 and text[p - 3 : p] in ("://", "=//"))
+                or (has_pct and p >= 9 and lower[p - 9 : p] == "%3a%2f%2f")
+                or (has_pct and p >= 15 and lower[p - 15 : p] == "%253a%252f%252f")
+            ):
+                return found
+            if text[p - 1] == "/":
+                p -= 1
+                continue
+            if has_pct and p >= floor + 3 and lower[p - 3 : p] == "%2f":
+                p -= 3
+                continue
+            if has_pct and p >= floor + 5 and lower[p - 5 : p] == "%252f":
+                p -= 5
+                continue
+            break
+        seg_end = p
+        while p > floor and text[p - 1] not in _UI_STOP_SLASH_CHARS and text[p - 1] != "\\":
+            if has_pct and p >= floor + 3 and lower[p - 3 : p] == "%2f":
+                break
+            if has_pct and p >= floor + 5 and lower[p - 5 : p] == "%252f":
+                break
+            p -= 1
+        seg_start = p
+        if seg_end - seg_start >= _RED_LEN:
+            if text[seg_end - _RED_LEN : seg_end] == _RED:
+                found = seg_end - _RED_LEN
+            elif text.startswith(_RED, seg_start):
+                found = seg_start
+    return found
+
+
 def _redact_bare_at_slash(text: str) -> str:
     """Linear O(N) redactor for bare @, %40, %2540, and smuggled [REDACTED] prefixes."""
     if "@" not in text and "%40" not in text.lower() and "%2540" not in text.lower():
         return text
     n = len(text)
     has_pct = "%" in text
+    has_red = _RED in text
     lower = text.lower() if has_pct else text
     limit_re = _BARE_LIMIT_PCT_RE if has_pct else _BARE_LIMIT_RE
     limit_hay = lower if has_pct else text
@@ -1346,6 +1417,11 @@ def _redact_bare_at_slash(text: str) -> str:
                         )
                     tok_start = slash_end
                     tok = text[tok_start:last_marker_pos]
+
+        if has_red and has_leading_slash and smug_redacted_start == -1:
+            smug_redacted_start = _find_smuggled_redacted_before_slash(
+                text, tok_start, floor, has_pct=has_pct, lower=lower
+            )
 
         host_part = text[after_last : (slash_pos if slash_pos != -1 else full_end)]
         tok_is_enc_slash = (
@@ -1647,6 +1723,69 @@ def _redact_json_esc_kv(text: str) -> str:
     return "".join(out)
 
 
+def _redact_kv_red_smug(text: str) -> str:
+    n = len(text)
+    out: list[str] = []
+    last = 0
+    pos = 0
+    changed = False
+    while pos < n:
+        m = _KV_RED_SMUG_RE.search(text, pos)
+        if m is None:
+            break
+        if not _is_secret_key(m.group("k")):
+            pos = m.end()
+            continue
+        scan = m.end()
+        saw_secret = False
+        while scan < n and text[scan] in (" ", "\t"):
+            sp_end = scan
+            while sp_end < n and text[sp_end] in (" ", "\t"):
+                sp_end += 1
+            if sp_end >= n:
+                break
+            tok_end = sp_end
+            while tok_end < n and text[tok_end] not in " \t\r\n,;\"'<>()}":
+                tok_end += 1
+            if tok_end <= sp_end:
+                break
+            raw_nxt = text[sp_end:tok_end]
+            if _is_already_redacted(raw_nxt):
+                scan = tok_end
+                continue
+            if raw_nxt.endswith(":"):
+                break
+            core, _trail = _split_trailing_punct(raw_nxt)
+            low_core = core.lower()
+            if (
+                not core
+                or "=" in core.rstrip("=")
+                or ":" in core
+                or low_core in _PROSE_STOPWORDS
+                or low_core.startswith(("http://", "https://", "http/"))
+            ):
+                break
+            if _looks_token_like(core) or (len(core) >= 12 and not core.islower()):
+                saw_secret = True
+                scan = tok_end
+                continue
+            break
+        if not saw_secret:
+            pos = scan if scan > m.end() else m.end()
+            continue
+        last_core, last_trail = _split_trailing_punct(text[m.end() : scan])
+        if last_core:
+            changed = True
+            out.append(text[last : m.end()])
+            out.append(last_trail)
+            last = scan
+        pos = scan
+    if not changed:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _redact_kv(text: str) -> str:
     has_colon = ":" in text
     has_eq = "=" in text
@@ -1746,6 +1885,8 @@ def _redact_kv(text: str) -> str:
         if has_eq and "export" in low and ('"' in text or "'" in text):
             text = _EXPORT_QUOTED_KV_RE.sub(_repl_env_yaml, text)
         text = _ENV_YAML_KV_RE.sub(_repl_env_yaml, text)
+        if _RED in text and (has_eq or has_colon):
+            text = _redact_kv_red_smug(text)
     if " " in text and "-" in text and any(h in low for h in ("x-", "private-", "auth", "dd-", "cf-")):
         text = _HDR_NOCOLON_RE.sub(_repl_nocolon, text)
     return text
@@ -1847,7 +1988,7 @@ def sanitize_diagnostic(text: object) -> str:
     if _PPK_HEADER in s:
         s = _redact_ppk_blocks(s)
     s = _redact_ppk_fields(s)
-    if _join("AGE-", "SEC", "RET-KEY-") in s:
+    if _join("age-", "sec", "ret-key-") in s.lower():
         s = _AGE_SECRET_RE.sub(_RED, s)
     s = _redact_digest_params(s)
     if ":" in s:

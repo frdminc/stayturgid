@@ -38,6 +38,7 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
     slk = _join("xo", "xb-", "1234567890-", "1234567890-", "AbCdEfGhIjKlMnOpQrSt")
     xapp = _join("xa", "pp-", "1-", "A1234567890-", "9876543210-", "abcdefghijkl")
     age_s = _join("AGE-", "SEC", "RET-KEY-1", "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ")
+    age_s_lower = _join("age-", "sec", "ret-key-1", "q" * 25)
     slack_short = _join("services/", "T12AB/", "B34CD/", "aBcD1234")
     slack_gov = _join("https://", "hooks.", "slack-gov.com/", "services/", "T12345/", "B67890/", "GovSecret99")
     disc_wh = _join("https://", "discord.", "com/", "api/v10/web", "hooks/", "12345678901234567/", "DiscWhSec_99ab")
@@ -76,6 +77,12 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
             f"\x1b]0;title\x07\x1b[31m{gh[:5]}\x1b[0m{gh[5:]}\u202e\x00\ud800",
             [gh, "\x1b", "\u202e", "\x00", "\ud800"],
             [],
+        ),
+        (
+            "ansi_iso2022",
+            f"a\x1b(Bb c\x1b$(Cd e \x1b)0{gh[:4]}\x1b(B{gh[4:]} f\x1b*Ag h\x1b+Bi",
+            [gh, "\x1b", "(B", "$(C", ")0", "*A", "+B"],
+            ["ab cd e [REDACTED] fg hi"],
         ),
         (
             "ppk_cr",
@@ -136,6 +143,7 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
         ("der_b64_pkcs8_80_bare", der, [der], ["[REDACTED]"]),
         ("key_b64_blob_80", _join("key=", "MIIE", "B" * 76), ["B" * 40], ["key=[REDACTED]"]),
         ("age_secret", _join("k=", age_s), [age_s], ["k=[REDACTED]"]),
+        ("age_secret_41_lower", _join("k=", age_s_lower), [age_s_lower], ["k=[REDACTED]"]),
         ("slack_wh_short", slack_short, ["aBcD1234", "T12AB"], ["[REDACTED]"]),
         ("slack_gov", slack_gov, ["GovSecret99", "T12345"], ["[REDACTED]"]),
         ("slack_xoxb", f"x={slk}", [slk], ["x=[REDACTED]"]),
@@ -222,6 +230,9 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
         ("ovh_app_colon", _join(hdr_ovh_app, ": ", tok), [tok], ["[REDACTED]"]),
         ("ovh_con_nocolon", _join(hdr_ovh_con, " ", tok), [tok], ["[REDACTED]"]),
         ("ovh_sig_nocolon", _join(hdr_ovh_sig, " ", "$1$", tok), [tok], ["[REDACTED]"]),
+        ("ovh_cons_key_q", _join('{"consumer', 'Key": "', tok, '"}'), [tok], ['"[REDACTED]"']),
+        ("ovh_cons_key_prefixed", _join('{"ovhConsumer', 'Key": "', tok, '"}'), [tok], ['"[REDACTED]"']),
+        ("ovh_cons_key_esc", _join(r"{\"consumer", r"Key\":\"", tok, r"\"}"), [tok], [r"\"[REDACTED]\""]),
         ("hdr_x_auth_token_nocolon", _join(hdr_xauth, " ", tok), [tok], ["[REDACTED]"]),
         ("trail_q_dot_space", _join("https", "://example.com/?", k_tok, "=", tok, "?. next"), [tok], ["?. next"]),
         ("dbl_slash_eq_red_sp", _join("https", "://=", tok, " next"), [tok], ["next"]),
@@ -249,6 +260,36 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
         ("red_smug_at_slash", _join("[REDACTED]@", tok, "/path"), [tok], ["[REDACTED]@[REDACTED]/path"]),
         ("red_smug_slash_at", _join("[REDACTED]/", tok, "@example.invalid"), [tok], ["[REDACTED]@example.invalid"]),
         (
+            "red_smug_slash_x",
+            _join("https://[REDACTED]/", tok, "/x@example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "red_smug_slash_red",
+            _join("https://[REDACTED]/", tok, "/[REDACTED]@example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "red_smug_slash_empty",
+            _join("https://[REDACTED]/", tok, "/@example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "red_smug_slash_pct",
+            _join("https://[REDACTED]%2f", tok, "%2fx%40example.com/p"),
+            [tok],
+            ["https://[REDACTED]%40example.com/p"],
+        ),
+        (
+            "red_smug_pct_slash",
+            _join("https://[REDACTED]/", tok, "%40example.com/p"),
+            [tok],
+            ["https://[REDACTED]%40example.com/p"],
+        ),
+        (
             "red_smug_tok_sp",
             _join("[REDACTED] ", tok, " @example.invalid/path"),
             [tok],
@@ -265,6 +306,30 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
             _join("https://", "[REDACTED] ", tok, "/path"),
             [tok],
             ["https://[REDACTED] [REDACTED]/path"],
+        ),
+        (
+            "red_smug_tok_sp_kv",
+            _join("tok", "en=[REDACTED] ", tok),
+            [tok],
+            [_join("tok", "en=[REDACTED]")],
+        ),
+        (
+            "red_smug_tok_sp_kv_trail",
+            _join("tok", "en=[REDACTED] ", tok, ". next"),
+            [tok],
+            [_join("tok", "en=[REDACTED]. next")],
+        ),
+        (
+            "red_smug_tok_sp_kv_dbl",
+            _join("tok", "en=[REDACTED] [REDACTED] ", tok),
+            [tok],
+            [_join("tok", "en=[REDACTED]")],
+        ),
+        (
+            "red_smug_tok_sp_kv_unred",
+            _join("tok", "en=oldval ", tok),
+            ["oldval", tok],
+            [_join("tok", "en=[REDACTED]")],
         ),
         ("https_sp_at_lead", _join("https", ":// ", u, ":", pw, "@example.com/p"), [pw, u], ["@example.com/p"]),
         ("https_sp_at_trail", _join("https", "://", u, ":", pw, " @example.com/p"), [pw, u], ["@example.com/p"]),
@@ -516,6 +581,10 @@ def test_sanitizer_redacts_all_classes_and_is_idempotent() -> None:
         "git -C repo push -f -u origin main",
         "git push -u origin, main",
         _join("Auth", "orization: [REDACTED] X-Next: ok"),
+        _join("tok", "en=[REDACTED] expired"),
+        _join("tok", "en=[REDACTED] status=401"),
+        _join("tok", "en=[REDACTED] X-Next: ok"),
+        "https://[REDACTED]/api/v1",
     ]
     for sample in benign_samples:
         assert landing.sanitize_diagnostic(sample) == sample, f"over-redacted: {sample!r}"
@@ -584,6 +653,10 @@ def test_sanitizer_50k_timings_under_budget() -> None:
         "https_userinfo_rep": _join("https://", "a", ":", "b", "@") * (n // 12),
         "kv_rep": "k=v " * (n // 4),
         "plain_mixed": "rc=0 path=/opt/app ok:true " * 1600,
+        "iso2022_50k": "a\x1b(B" * 12500,
+        "red_smug_slash_50k": "https://[REDACTED]/" + "a/" * 25000 + "x@example.com",
+        "red_smug_kv_50k": _join("tok", "en=[REDACTED] ") * 2500,
+        "red_smug_kv_red_50k": _join("tok", "en=[REDACTED]") + " [REDACTED]" * 4500,
     }
     slow: list[str] = []
     for name, payload in vectors.items():
