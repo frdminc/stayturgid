@@ -235,11 +235,16 @@ _SENSITIVE_HEADERS = frozenset(
         "proxy-authorization",
         "cookie",
         "set-cookie",
+        "api-key",
         "x-api-key",
+        "x-goog-api-key",
+        "x-goog-signature",
+        "x-goog-credential",
         "x-auth-token",
         "x-access-token",
         "x-amz-security-token",
         "x-amz-credential",
+        "x-amz-signature",
         "x-csrf-token",
         "x-xsrf-token",
         "x-session-token",
@@ -247,21 +252,56 @@ _SENSITIVE_HEADERS = frozenset(
     }
 )
 _HDR_NAME_RE = re.compile(
-    r"(?:^|(?<=[\s,;{\"'(\[]))"
+    r"(?:^|(?<=[\s,;{\"'(\[])|(?<=\\[nrt]))"
     r"(?P<quote>\\\"|\"|')?"
     r"(?P<name>"
-    r"proxy-authorization|authorization|set-cookie|cookie"
-    r"|x-amz-security-token|x-amz-credential|x-api-key|x-auth-token"
-    r"|x-access-token|x-csrf-token|x-xsrf-token|x-session-token|private-token"
+    r"proxy(?:[-_]|[ \t]++)authorization|authorization|set(?:[-_]|[ \t]++)cookie|cookie"
+    r"|x(?:[-_]|[ \t]++)amz(?:[-_]|[ \t]++)security(?:[-_]|[ \t]++)token"
+    r"|x(?:[-_]|[ \t]++)amz(?:[-_]|[ \t]++)credential|x(?:[-_]|[ \t]++)amz(?:[-_]|[ \t]++)signature"
+    r"|x(?:[-_]|[ \t]++)goog(?:[-_]|[ \t]++)api(?:[-_]|[ \t]++)key"
+    r"|x(?:[-_]|[ \t]++)goog(?:[-_]|[ \t]++)signature|x(?:[-_]|[ \t]++)goog(?:[-_]|[ \t]++)credential"
+    r"|x(?:[-_]|[ \t]++)api(?:[-_]|[ \t]++)key|api(?:[-_]|[ \t]++)key|x(?:[-_]|[ \t]++)auth(?:[-_]|[ \t]++)token"
+    r"|x(?:[-_]|[ \t]++)access(?:[-_]|[ \t]++)token|x(?:[-_]|[ \t]++)csrf(?:[-_]|[ \t]++)token"
+    r"|x(?:[-_]|[ \t]++)xsrf(?:[-_]|[ \t]++)token|x(?:[-_]|[ \t]++)session(?:[-_]|[ \t]++)token"
+    r"|private(?:[-_]|[ \t]++)token"
     r")",
     re.IGNORECASE,
 )
+_HDR_SEP_RE = re.compile(r"[-_ \t]++")
 
-_SCHEME_AUTH_RE = re.compile(r"(?:^|(?<=[^A-Za-z0-9_]))(?P<scheme>bearer|basic|digest|hawk)(?=[ \t\n])", re.IGNORECASE)
+_SCHEME_AUTH_RE = re.compile(
+    r"(?:^|(?<=[^A-Za-z0-9_])|(?<=\\[nrt]))(?P<scheme>bearer|basic|digest|hawk)(?=[ \t\n]|\\[nt])",
+    re.IGNORECASE,
+)
 
 _URI_START_RE = re.compile(
-    r"://|%3a%2f%2f|%253a%252f%252f|//|%2f%2f|%252f%252f",
+    r":\\/\\/|:/\\/|:\\//|:\\\\|://|%3a%2f%2f|%253a%252f%252f|\\/\\/|//|%2f%2f|%252f%252f",
     re.IGNORECASE,
+)
+_BS_URI_SCHEMES = frozenset(
+    {
+        "http",
+        "https",
+        "ftp",
+        "ftps",
+        "ws",
+        "wss",
+        "ssh",
+        "git+ssh",
+        "postgres",
+        "postgresql",
+        "mysql",
+        "redis",
+        "rediss",
+        "mongodb",
+        "amqp",
+        "amqps",
+        "socks5",
+        "socks5h",
+        "rtsp",
+        "ldap",
+        "ldaps",
+    }
 )
 
 _SECRET_KEYS = frozenset(
@@ -279,26 +319,110 @@ _SECRET_KEYS = frozenset(
         "oauth-token",
         "aas_token",
         "aas-token",
+        "api_token",
+        "api-token",
+        "apitoken",
+        "bot_token",
+        "bot-token",
+        "user_token",
+        "user-token",
         "session_token",
         "session-token",
+        "csrf_token",
+        "csrf-token",
+        "xsrf_token",
+        "xsrf-token",
+        "private_token",
+        "private-token",
         "api_key",
         "api-key",
         "apikey",
         "x-api-key",
         "x_api_key",
+        "x-goog-api-key",
+        "x_goog_api_key",
+        "x-goog-signature",
+        "x_goog_signature",
+        "x-goog-credential",
+        "x_goog_credential",
         "x-auth-token",
         "x_auth_token",
         "key",
         "code",
+        "auth_code",
+        "auth-code",
+        "authcode",
+        "authorization_code",
+        "authorization-code",
+        "verification_code",
+        "verification-code",
+        "verify_code",
+        "verify-code",
+        "access_code",
+        "access-code",
+        "reset_code",
+        "reset-code",
+        "recovery_code",
+        "recovery-code",
+        "otp",
+        "totp",
+        "hotp",
+        "otp_code",
+        "otp-code",
+        "mfa_code",
+        "mfa-code",
+        "one_time_password",
+        "one-time-password",
+        "hmac",
+        "hmac_sig",
+        "hmac-sig",
+        "hmac_signature",
+        "hmac-signature",
+        "x-hub-signature",
+        "x-hub-signature-256",
+        "x-signature",
+        "x_signature",
         "secret",
         "client_secret",
         "client-secret",
+        "api_secret",
+        "api-secret",
+        "apisecret",
+        "app_secret",
+        "app-secret",
+        "webhook_secret",
+        "webhook-secret",
+        "signing_secret",
+        "signing-secret",
+        "session_secret",
+        "session-secret",
+        "jwt_secret",
+        "jwt-secret",
+        "secret_key",
+        "secret-key",
+        "secretkey",
+        "encryption_key",
+        "encryption-key",
+        "master_key",
+        "master-key",
+        "signing_key",
+        "signing-key",
         "private_key",
         "private-key",
         "password",
         "passwd",
         "pwd",
         "pass",
+        "db_password",
+        "db-password",
+        "db_pass",
+        "db-pass",
+        "user_password",
+        "user-password",
+        "admin_password",
+        "admin-password",
+        "root_password",
+        "root-password",
         "sig",
         "signature",
         "x-amz-signature",
@@ -321,6 +445,11 @@ _SECRET_KEYS = frozenset(
         "sas",
     }
 )
+_COLON_SECRET_KEYS = _SECRET_KEYS - frozenset({"code", "key"})
+_NON_SECRET_CODE_PREFIXES = frozenset(
+    {"exit", "status", "return", "error", "err", "http", "response", "resp", "result"}
+)
+_QUERY_DELIM_CHARS = frozenset("?&;#")
 _SECRET_KEY_SUFFIXES = (
     "_token",
     "-token",
@@ -328,25 +457,72 @@ _SECRET_KEY_SUFFIXES = (
     "-secret",
     "_password",
     "-password",
+    "_passwd",
+    "-passwd",
+    "_pwd",
+    "-pwd",
+    "_pass",
+    "-pass",
     "_api_key",
     "-api-key",
     "_apikey",
     "-apikey",
     "_private_key",
     "-private-key",
+    "_secret_key",
+    "-secret-key",
+    "_signing_key",
+    "-signing-key",
+    "_master_key",
+    "-master-key",
+    "_encryption_key",
+    "-encryption-key",
+    "_goog_api_key",
+    "-goog-api-key",
+    "_goog_signature",
+    "-goog-signature",
+    "_access_key",
+    "-access-key",
+    "_auth_code",
+    "-auth-code",
+    "_otp",
+    "-otp",
+    "_hmac",
+    "-hmac",
+    "_sig",
+    "-sig",
+    "_signature",
+    "-signature",
     "_sessionid",
 )
 _MAX_SECRET_KEY_LEN = 40
+_COLON_KEY_RE = re.compile(
+    r"(?:^|(?<=[\s,{(\[;\"'])|(?<=\\[nrt]))"
+    r"(?P<quote>\\\"|\"|')?"
+    r"(?P<key>[A-Za-z][A-Za-z0-9_-]{0,39}+)"
+    r"(?=(?:\\\"|\"|')?[ \t]*+:)"
+)
+_COLON_UNQUOTED_STOP_CHARS = frozenset(" \t\r\n,}]\"'<>")
+_COLON_NON_SECRET_LITERALS = frozenset({"null", "none", "true", "false"})
+_AUTH_SCHEME_NAMES = frozenset({"bearer", "basic", "digest", "hawk"})
 
 _CLI_FLAG_RE = re.compile(
-    r"(?:^|(?<=\s))"
+    r"(?:^|(?<=[\s\"'(\[])|(?<=\\[nrt]))"
     r"(?P<flag>"
-    r"--(?:auth-token|oauth-token|aas-token|access-token|refresh-token|client-secret"
-    r"|private-key|api-key|apikey|password|secret|token)"
+    r"--(?:auth[-_]token|oauth[-_]token|aas[-_]token|access[-_]token|refresh[-_]token"
+    r"|id[-_]token|session[-_]token|api[-_]token|client[-_]secret|api[-_]secret"
+    r"|private[-_]key|x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]key|apikey"
+    r"|http[-_]password|proxy[-_]password|ftp[-_]password|password|passwd|pwd|pass"
+    r"|secret|token)"
     r")(?P<sep>=|[ \t]++)",
     re.IGNORECASE,
 )
+_CLI_USER_FLAG_RE = re.compile(
+    r"(?:^|(?<=[\s\"'(\[])|(?<=\\[nrt]))"
+    r"(?P<flag>--(?:proxy-user|user)(?:=|[ \t]++)|-[uU][ \t]*+)"
+)
 _APKEEP_T_RE = re.compile(r"(?:^|(?<=\s))(-t)([ \t]++)")
+_URL_SCHEME_PREFIXES = ("http://", "https://", "ftp://", "ftps://", "file://", "ssh://")
 
 _TOKEN_PREFIX_RE = re.compile(
     r"(?:^|(?<=[^A-Za-z0-9_]))(?:"
@@ -358,7 +534,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|hf_[A-Za-z0-9]{8,}+"
     r"|npm_[A-Za-z0-9]{8,}+"
     r"|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}+"
-    r"|sk-(?:ant-)?[A-Za-z0-9_-]{20,}+"
+    r"|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}+"
     r"|github_pat_[A-Za-z0-9_]{20,}+"
     r"|gh[pousr]_[A-Za-z0-9]{20,}+"
     r"|AKIA[0-9A-Z]{16}"
@@ -366,7 +542,8 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|AIza[A-Za-z0-9_-]{20,}+"
     r"|sq0[a-z]{3}-[A-Za-z0-9_-]{20,}+"
     r"|eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
-    r"|[MN][A-Za-z0-9_-]{23,28}+\.[A-Za-z0-9_-]{6}+\.[A-Za-z0-9_-]{27,40}+"
+    r"|[MNO][A-Za-z0-9_-]{22,30}+\.[A-Za-z0-9_-]{5,8}+\.[A-Za-z0-9_-]{25,}+"
+    r"|mfa\.[A-Za-z0-9_-]{20,}+"
     r")"
 )
 
@@ -375,6 +552,8 @@ _SSH_PRESERVE_SCHEMES = frozenset({"ssh", "git+ssh"})
 _WS_CHARS = frozenset(" \t\r\n")
 _URI_STOP_CHARS = frozenset(" \t\r\n\"'`<>(){},;")
 _VALUE_STOP_CHARS = frozenset(" \t\r\n&;?#\"'`<>(),}")
+_BARE_AT_STOP_CHARS = frozenset(" \t\n\"'`<>()[]{},;?&=/\\")
+_HDR_NORM_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ_ ", "abcdefghijklmnopqrstuvwxyz--")
 
 
 _CTRL_FAST_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\r\x1b]|[^\x00-\x7f]")
@@ -436,8 +615,20 @@ def _redact_pem_blocks(text: str) -> str:
 def _consume_folded_header_value(text: str, start: int) -> int:
     n = len(text)
     pos = start
+    has_esc_nl = "\\n" in text
+    has_esc_cr = "\\r" in text
     while pos < n:
         nl = text.find("\n", pos)
+        limit = nl if nl != -1 else n
+        if has_esc_nl or has_esc_cr:
+            esc_nl = text.find("\\n", pos, limit) if has_esc_nl else -1
+            esc_cr = text.find("\\r", pos, limit) if has_esc_cr else -1
+            if esc_nl != -1 and esc_cr != -1:
+                return min(esc_nl, esc_cr)
+            if esc_nl != -1:
+                return esc_nl
+            if esc_cr != -1:
+                return esc_cr
         if nl == -1:
             return n
         if nl + 1 < n and text[nl + 1] in (" ", "\t"):
@@ -484,7 +675,16 @@ def _consume_quoted_value(text: str, start: int, quote: str) -> int:
     return n
 
 
+def _norm_header_name(name: str) -> str:
+    low = name.translate(_HDR_NORM_TRANS)
+    if "--" in low or "\t" in low:
+        return _HDR_SEP_RE.sub("-", low)
+    return low
+
+
 def _redact_headers(text: str) -> str:
+    if ":" not in text:
+        return text
     n = len(text)
     parts: list[str] = []
     cursor = 0
@@ -493,7 +693,7 @@ def _redact_headers(text: str) -> str:
         if start < cursor:
             continue
         name = m.group("name")
-        if name.translate(_ASCII_LOWER_TRANS) not in _SENSITIVE_HEADERS:
+        if _norm_header_name(name) not in _SENSITIVE_HEADERS:
             continue
         quote = m.group("quote")
         pos = m.end()
@@ -568,6 +768,12 @@ def _consume_folded_ws(text: str, pos: int) -> int:
         if ch == "\n" and pos + 1 < n and text[pos + 1] in (" ", "\t"):
             pos += 2
             continue
+        if ch == "\\" and pos + 1 < n and text[pos + 1] == "t":
+            pos += 2
+            continue
+        if ch == "\\" and pos + 2 < n and text[pos + 1] == "n" and text[pos + 2] in (" ", "\t"):
+            pos += 3
+            continue
         break
     return pos
 
@@ -583,9 +789,10 @@ def _consume_auth_value(text: str, pos: int, scheme_low: str) -> int:
         if text.startswith('\\"', end):
             return end + 2
         return end
-    if text[pos] == '"':
-        end = _consume_quoted_value(text, pos + 1, '"')
-        if end < n and text[end] == '"':
+    if text[pos] in ('"', "'"):
+        q = text[pos]
+        end = _consume_quoted_value(text, pos + 1, q)
+        if end < n and text[end] == q:
             return end + 1
         return end
     if text.startswith("[[", pos):
@@ -597,6 +804,8 @@ def _consume_auth_value(text: str, pos: int, scheme_low: str) -> int:
         ch = text[pos]
         if ch in _WS_CHARS or ch in "\"',;)<>}":
             break
+        if ch == "\\" and pos + 1 < n and text[pos + 1] in ('"', "n", "r", "t"):
+            break
         if ch == "]" and not text.startswith(_REDACTED, max(0, pos - 9)):
             break
         pos += 1
@@ -604,6 +813,9 @@ def _consume_auth_value(text: str, pos: int, scheme_low: str) -> int:
 
 
 def _redact_auth_schemes(text: str) -> str:
+    low = text.translate(_ASCII_LOWER_TRANS)
+    if "bearer" not in low and "basic" not in low and "digest" not in low and "hawk" not in low:
+        return text
     n = len(text)
     parts: list[str] = []
     cursor = 0
@@ -613,7 +825,15 @@ def _redact_auth_schemes(text: str) -> str:
             continue
         scheme_end = m.end("scheme")
         scheme_low = m.group("scheme").translate(_ASCII_LOWER_TRANS)
+        crossed_bare_nl = False
         val_start = _consume_folded_ws(text, scheme_end)
+        if val_start == scheme_end and scheme_low == "bearer":
+            if val_start < n and text[val_start] == "\n":
+                val_start += 1
+                crossed_bare_nl = True
+            elif text.startswith("\\n", val_start):
+                val_start += 2
+                crossed_bare_nl = True
         if val_start == scheme_end or val_start >= n:
             continue
         val_end = _consume_auth_value(text, val_start, scheme_low)
@@ -621,6 +841,8 @@ def _redact_auth_schemes(text: str) -> str:
             continue
         val = text[val_start:val_end]
         if val == _REDACTED:
+            continue
+        if crossed_bare_nl and ":" in val:
             continue
         if scheme_low == "hawk" and "=" not in val:
             continue
@@ -643,18 +865,50 @@ def _find_scheme_start(low: str, sep_pos: int) -> int:
     return pos
 
 
-def _scan_uri_end(low: str, text: str, start: int) -> int:
+def _skip_redacted_sp(low: str, pos: int, level: int) -> int:
     n = len(low)
-    pos = start
+    sp_tok = "%20" if level == 1 else ("%2520" if level == 2 else "")
+    while pos < n:
+        if low[pos] in (" ", "\t"):
+            pos += 1
+            continue
+        if sp_tok and low.startswith(sp_tok, pos):
+            pos += len(sp_tok)
+            continue
+        break
+    return pos
+
+
+def _starts_with_opt_ws_redacted(low: str, pos: int, level: int) -> bool:
+    skip = _skip_redacted_sp(low, pos, level)
+    return low.startswith("[redacted]", skip)
+
+
+def _scan_uri_end(low: str, text: str, start: int, level: int = 0) -> int:
+    n = len(low)
+    pos = _skip_redacted_sp(low, start, level)
+    if not low.startswith("[redacted]", pos):
+        pos = start
+        allow_red_sp = False
+    else:
+        allow_red_sp = True
     while pos < n:
         ch = low[pos]
+        if allow_red_sp and ch in (" ", "\t"):
+            nxt = _skip_redacted_sp(low, pos, level)
+            if nxt < n and low[nxt] not in _URI_STOP_CHARS and low[nxt] not in "?#&]":
+                pos = nxt
+                allow_red_sp = False
+                continue
+            break
         if ch in _URI_STOP_CHARS:
             break
         if ch in "?#&":
             break
         if ch == "[":
-            if text.startswith(_REDACTED, pos):
+            if low.startswith("[redacted]", pos):
                 pos += len(_REDACTED)
+                allow_red_sp = True
                 continue
             if text.startswith("[[", pos):
                 close = text.find("]]", pos + 2)
@@ -668,24 +922,52 @@ def _scan_uri_end(low: str, text: str, start: int) -> int:
         if ch == "]":
             break
         if ch == "%":
+            if allow_red_sp:
+                sp_tok = "%2520" if level == 2 else "%20"
+                if low.startswith(sp_tok, pos):
+                    nxt = _skip_redacted_sp(low, pos, level if level in (1, 2) else 1)
+                    if nxt < n and low[nxt] not in _URI_STOP_CHARS and low[nxt] not in "?#&]":
+                        pos = nxt
+                        allow_red_sp = False
+                        continue
             if low.startswith(("%3f", "%23", "%26", "%3b", "%20", "%0a", "%0d", "%09", "%22", "%27"), pos):
                 break
             if low.startswith(("%253f", "%2523", "%2526", "%253b", "%2520", "%250a", "%250d", "%2509"), pos):
                 break
+        if allow_red_sp and ch == "@":
+            nxt = _skip_redacted_sp(low, pos + 1, level)
+            if nxt > pos + 1 and nxt < n and low[nxt] not in _URI_STOP_CHARS:
+                pos = nxt
+                allow_red_sp = False
+                continue
+            allow_red_sp = False
+            pos += 1
+            continue
+        if allow_red_sp:
+            allow_red_sp = False
         pos += 1
     return pos
 
 
-def _should_redact_uri_prefix(prefix_low: str, level: int, scheme_low: str) -> bool:
+def _should_redact_uri_prefix(prefix_low: str, level: int, scheme_low: str, *, allow_bs: bool = False) -> bool:
     if not prefix_low:
         return True
     if prefix_low == "[redacted]":
         return False
+    if prefix_low.startswith("[redacted]"):
+        return True
     slash_tok = "/" if level == 0 else ("%2f" if level == 1 else "%252f")
     colon_tok = ":" if level == 0 else ("%3a" if level == 1 else "%253a")
     at_tok = "@" if level == 0 else ("%40" if level == 1 else "%2540")
 
     first_slash = prefix_low.find(slash_tok)
+    if level == 0 and allow_bs:
+        bs_slash = prefix_low.find("\\/")
+        if bs_slash != -1 and (first_slash == -1 or bs_slash < first_slash):
+            first_slash = bs_slash
+        bs_only = prefix_low.find("\\")
+        if bs_only != -1 and (first_slash == -1 or bs_only < first_slash):
+            first_slash = bs_only
     if first_slash == -1:
         if scheme_low in _SSH_PRESERVE_SCHEMES and prefix_low == "git":
             return False
@@ -700,8 +982,105 @@ def _should_redact_uri_prefix(prefix_low: str, level: int, scheme_low: str) -> b
     return False
 
 
+def _bare_at_step_back(low: str, pos: int, floor: int, encoded: bool) -> int:
+    tok_start = pos
+    while tok_start > floor:
+        ch = low[tok_start - 1]
+        if ch == "]":
+            if tok_start >= floor + len(_REDACTED) and low.startswith("[redacted]", tok_start - len(_REDACTED)):
+                tok_start -= len(_REDACTED)
+                continue
+            break
+        if ch in _BARE_AT_STOP_CHARS:
+            break
+        if encoded and ch == "%" and tok_start + 2 <= len(low):
+            if low.startswith(("%2f", "%3f", "%26", "%3b", "%23", "%20", "%3d"), tok_start - 1):
+                tok_start += 2
+                break
+        tok_start -= 1
+    if encoded and tok_start > floor:
+        # Stop cleanly after an immediately preceding percent-encoded delimiter.
+        for delim in _PCT2_DELIMS:
+            dlen = len(delim) + 1
+            if (
+                tok_start >= floor + dlen
+                and low[tok_start - dlen] == "%"
+                and low.startswith(delim, tok_start - dlen + 1)
+            ):
+                break
+    return tok_start
+
+
+def _redact_bare_at_token(text: str, at_tok: str, colon_toks: tuple[str, ...], skip_prefixes: tuple[str, ...]) -> str:
+    low = text.translate(_ASCII_LOWER_TRANS)
+    if at_tok not in low:
+        return text
+    n = len(text)
+    encoded = at_tok != "@"
+    parts: list[str] = []
+    cursor = 0
+    floor = 0
+    at_len = len(at_tok)
+    pos = low.find(at_tok, 0)
+    while pos != -1:
+        tok_start = _bare_at_step_back(low, pos, floor, encoded)
+        sub = low[tok_start:pos]
+        if sub and "%" in sub:
+            # Trim any leading percent-encoded delimiter inside the captured prefix.
+            cut = -1
+            for d in (
+                "%252f",
+                "%253f",
+                "%2526",
+                "%253b",
+                "%2523",
+                "%2520",
+                "%253d",
+                "%2f",
+                "%3f",
+                "%26",
+                "%3b",
+                "%23",
+                "%20",
+                "%3d",
+            ):
+                idx = sub.rfind(d)
+                if idx != -1:
+                    end_d = idx + len(d)
+                    if end_d > cut:
+                        cut = end_d
+            if cut != -1:
+                tok_start += cut
+        prefix_low = low[tok_start:pos]
+        floor = pos + at_len
+        has_colon = any(ct in prefix_low for ct in colon_toks)
+        is_smug = prefix_low.startswith("[redacted]") and prefix_low != "[redacted]"
+        if (
+            (has_colon or is_smug)
+            and "://" not in prefix_low
+            and "/" not in prefix_low
+            and prefix_low != "[redacted]"
+            and not prefix_low.startswith(skip_prefixes)
+        ):
+            scheme_part = prefix_low.split(":", 1)[0]
+            if (is_smug or (scheme_part not in _NON_CRED_SCHEMES and not prefix_low.startswith("%"))) and (
+                tok_start >= cursor and (pos + at_len < n and low[pos + at_len] not in _WS_CHARS)
+            ):
+                if not (prefix_low.startswith("git:") and at_tok in low[pos + at_len :]):
+                    parts.append(text[cursor:tok_start])
+                    parts.append(_REDACTED)
+                    cursor = pos
+        pos = low.find(at_tok, floor)
+    if not parts:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def _redact_uris(text: str) -> str:
     low = text.translate(_ASCII_LOWER_TRANS)
+    if "@" not in text and "%40" not in low and "%2540" not in low:
+        return text
     n = len(text)
     parts: list[str] = []
     cursor = 0
@@ -713,8 +1092,10 @@ def _redact_uris(text: str) -> str:
             continue
         sep = m.group(0)
         sep_end = m.end()
-        if sep == "://":
+        allow_bs = False
+        if sep in ("://", ":\\/\\/", ":/\\/", ":\\//", ":\\\\"):
             level = 0
+            allow_bs = sep != "://"
             scheme_start = _find_scheme_start(low, sep_pos)
             scheme_low = low[scheme_start:sep_pos]
             if not scheme_low:
@@ -731,88 +1112,101 @@ def _redact_uris(text: str) -> str:
             scheme_low = low[scheme_start:sep_pos]
             if not scheme_low:
                 continue
-        elif sep == "//":
-            if sep_pos > 0 and low[sep_pos - 1] not in " \t\n'\"([<=,;":
-                continue
-            if sep_end < n and low[sep_end] == "/":
-                continue
+        elif sep in ("//", "\\/\\/"):
+            allow_bs = sep == "\\/\\/"
             level = 0
             scheme_low = ""
-        elif sep == "%2f%2f":
             if (
                 sep_pos > 0
-                and low[sep_pos - 1] not in " \t\n'\"([<=,;"
-                and not low.endswith(("%3d", "%253d"), 0, sep_pos)
+                and low[sep_pos - 1] not in " \t\n'\"([<=,;/:\\"
+                and not _starts_with_opt_ws_redacted(low, sep_end, level)
             ):
                 continue
+            if (
+                sep == "//"
+                and sep_end < n
+                and low[sep_end] == "/"
+                and not _starts_with_opt_ws_redacted(low, sep_end + 1, level)
+            ):
+                continue
+        elif sep == "%2f%2f":
             level = 1
             scheme_low = ""
-        else:
             if (
                 sep_pos > 0
                 and low[sep_pos - 1] not in " \t\n'\"([<=,;"
                 and not low.endswith(("%3d", "%253d"), 0, sep_pos)
+                and not _starts_with_opt_ws_redacted(low, sep_end, level)
             ):
                 continue
+        else:
             level = 2
             scheme_low = ""
+            if (
+                sep_pos > 0
+                and low[sep_pos - 1] not in " \t\n'\"([<=,;"
+                and not low.endswith(("%3d", "%253d"), 0, sep_pos)
+                and not _starts_with_opt_ws_redacted(low, sep_end, level)
+            ):
+                continue
 
-        auth_end = _scan_uri_end(low, text, sep_end)
+        auth_end = _scan_uri_end(low, text, sep_end, level)
         scan_floor = auth_end
         at_tok = "@" if level == 0 else ("%40" if level == 1 else "%2540")
         last_at = low.rfind(at_tok, sep_end, auth_end)
         if last_at == -1:
             continue
         prefix_low = low[sep_end:last_at]
-        if not _should_redact_uri_prefix(prefix_low, level, scheme_low):
+        if sep == ":\\\\" and scheme_low not in _BS_URI_SCHEMES and ":" not in prefix_low:
             continue
-        parts.append(text[cursor:sep_end])
+        if prefix_low.strip(" \t") == "[redacted]" and "%20" not in prefix_low:
+            continue
+        redact_start = sep_end
+        if not _should_redact_uri_prefix(prefix_low, level, scheme_low, allow_bs=allow_bs):
+            slash_tok = "/" if level == 0 else ("%2f" if level == 1 else "%252f")
+            dbl_tok = slash_tok + slash_tok
+            inner_pos = prefix_low.rfind(dbl_tok)
+            inner_len = len(dbl_tok)
+            if inner_pos == -1 and level == 0:
+                inner_pos = prefix_low.rfind("\\/\\/")
+                inner_len = 4
+            if inner_pos == -1:
+                continue
+            inner_prefix = prefix_low[inner_pos + inner_len :]
+            if not _should_redact_uri_prefix(inner_prefix, level, "", allow_bs=True):
+                continue
+            redact_start = sep_end + inner_pos + inner_len
+        parts.append(text[cursor:redact_start])
         parts.append(_REDACTED)
         cursor = last_at
 
     if parts:
         parts.append(text[cursor:])
         text = "".join(parts)
-        low = text.translate(_ASCII_LOWER_TRANS)
 
-    # Bare user:pass@host pass (single monotonic floor guarantees O(N))
-    n = len(text)
-    bare_parts: list[str] = []
-    cursor = 0
-    floor = 0
-    pos = low.find("@", 0)
-    while pos != -1:
-        tok_start = pos
-        while tok_start > floor and low[tok_start - 1] not in " \t\n\"'`<>()[]{},;?&=":
-            tok_start -= 1
-        prefix_low = low[tok_start:pos]
-        floor = pos + 1
-        if (
-            ":" in prefix_low
-            and "://" not in prefix_low
-            and "/" not in prefix_low
-            and prefix_low != "[redacted]"
-            and not prefix_low.startswith(("[redacted]", "http:", "https:"))
-        ):
-            scheme_part = prefix_low.split(":", 1)[0]
-            if scheme_part not in _NON_CRED_SCHEMES and not prefix_low.startswith("%"):
-                if tok_start >= cursor and (pos + 1 < n and low[pos + 1] not in _WS_CHARS):
-                    if not (prefix_low.startswith("git:") and "@" in text[pos + 1 :]):
-                        bare_parts.append(text[cursor:tok_start])
-                        bare_parts.append(_REDACTED)
-                        cursor = pos
-        pos = low.find("@", floor)
-
-    if not bare_parts:
-        return text
-    bare_parts.append(text[cursor:])
-    return "".join(bare_parts)
+    text = _redact_bare_at_token(text, "@", (":",), ("http:", "https:"))
+    text = _redact_bare_at_token(text, "%40", (":", "%3a"), ("http:", "https:", "http%3a", "https%3a"))
+    text = _redact_bare_at_token(
+        text,
+        "%2540",
+        (":", "%3a", "%253a"),
+        ("http:", "https:", "http%3a", "https%3a", "http%253a", "https%253a"),
+    )
+    return text
 
 
 def _is_secret_key(key_low: str) -> bool:
     if not key_low or len(key_low) > _MAX_SECRET_KEY_LEN:
         return False
     if key_low in _SECRET_KEYS:
+        return True
+    return key_low.endswith(_SECRET_KEY_SUFFIXES)
+
+
+def _is_colon_secret_key(key_low: str) -> bool:
+    if not key_low or len(key_low) > _MAX_SECRET_KEY_LEN:
+        return False
+    if key_low in _COLON_SECRET_KEYS:
         return True
     return key_low.endswith(_SECRET_KEY_SUFFIXES)
 
@@ -847,17 +1241,29 @@ def _scan_kv_value_end(low: str, text: str, start: int) -> int:
     return pos
 
 
-def _strip_encoded_delim_prefix(low: str, k_start: int, key_low: str) -> str:
+def _strip_encoded_delim_prefix(low: str, k_start: int, key_low: str) -> tuple[str, bool]:
     if k_start > 0 and low[k_start - 1] == "%":
         if len(key_low) > 4 and key_low[:4] in _PCT2_DELIMS:
-            return key_low[4:]
+            return key_low[4:], True
         if len(key_low) > 2 and key_low[:2] in _PCT1_DELIMS:
-            return key_low[2:]
-    return key_low
+            return key_low[2:], True
+    return key_low, False
+
+
+def _prev_word_lower(low: str, pos: int) -> str:
+    end = pos
+    while end > 0 and low[end - 1] in (" ", "\t"):
+        end -= 1
+    start = end
+    while start > 0 and low[start - 1].isalpha():
+        start -= 1
+    return low[start:end]
 
 
 def _redact_kv_secrets(text: str) -> str:
     low = text.translate(_ASCII_LOWER_TRANS)
+    if "=" not in text and "%3d" not in low and "%253d" not in low:
+        return text
     parts: list[str] = []
     cursor = 0
     for m in _EQ_KEY_RE.finditer(low):
@@ -872,9 +1278,13 @@ def _redact_kv_secrets(text: str) -> str:
             key_low = token[:-3]
         else:
             key_low = token[:-1]
-        key_low = _strip_encoded_delim_prefix(low, k_start, key_low)
+        key_low, had_enc_delim = _strip_encoded_delim_prefix(low, k_start, key_low)
         if not _is_secret_key(key_low):
             continue
+        if key_low == "code":
+            query_delimited = had_enc_delim or (k_start > 0 and low[k_start - 1] in _QUERY_DELIM_CHARS)
+            if not query_delimited and _prev_word_lower(low, k_start) in _NON_SECRET_CODE_PREFIXES:
+                continue
         val_start = eq_end
         val_end = _scan_kv_value_end(low, text, val_start)
         if val_end <= val_start:
@@ -891,7 +1301,125 @@ def _redact_kv_secrets(text: str) -> str:
     return "".join(parts)
 
 
+def _consume_colon_unquoted_value(text: str, start: int) -> int:
+    n = len(text)
+    pos = start
+    if text.startswith("[[", pos):
+        close = text.find("]]", pos + 2)
+        nl = text.find("\n", pos + 2)
+        if close != -1 and (nl == -1 or close < nl):
+            return close + 2
+    while pos < n:
+        ch = text[pos]
+        if ch in _COLON_UNQUOTED_STOP_CHARS:
+            break
+        if ch == "\\" and pos + 1 < n and text[pos + 1] in ('"', "n", "r", "t"):
+            break
+        if ch == "[":
+            if text.startswith(_REDACTED, pos):
+                pos += len(_REDACTED)
+                continue
+            pos += 1
+            continue
+        if ch == "]":
+            break
+        pos += 1
+    return pos
+
+
+def _redact_colon_kv(text: str) -> str:
+    if ":" not in text:
+        return text
+    n = len(text)
+    parts: list[str] = []
+    cursor = 0
+    for m in _COLON_KEY_RE.finditer(text):
+        start = m.start("quote") if m.group("quote") else m.start("key")
+        if start < cursor:
+            continue
+        key_low = m.group("key").translate(_ASCII_LOWER_TRANS)
+        if not _is_colon_secret_key(key_low):
+            continue
+        quote = m.group("quote")
+        pos = m.end()
+        if quote:
+            if not text.startswith(quote, pos):
+                continue
+            pos += len(quote)
+        while pos < n and text[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n or text[pos] != ":":
+            continue
+        pos += 1
+        while pos < n and text[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n or text[pos] in ("\n", "\r"):
+            continue
+        if text.startswith('\\"', pos):
+            val_start = pos + 2
+            val_end = _consume_json_escaped_value(text, val_start)
+            if val_end == val_start or text[val_start:val_end] == _REDACTED:
+                continue
+            parts.append(text[cursor:val_start])
+            parts.append(_REDACTED)
+            cursor = val_end
+            if text.startswith('\\"', cursor):
+                parts.append('\\"')
+                cursor += 2
+            continue
+        if text[pos] in ('"', "'"):
+            vq = text[pos]
+            val_start = pos + 1
+            val_end = _consume_quoted_value(text, val_start, vq)
+            if val_end == val_start or text[val_start:val_end] == _REDACTED:
+                continue
+            parts.append(text[cursor:val_start])
+            parts.append(_REDACTED)
+            cursor = val_end
+            if cursor < n and text[cursor] == vq:
+                parts.append(vq)
+                cursor += 1
+            continue
+        val_start = pos
+        val_end = _consume_colon_unquoted_value(text, val_start)
+        if val_end <= val_start:
+            continue
+        raw_val = text[val_start:val_end]
+        raw_low = raw_val.translate(_ASCII_LOWER_TRANS)
+        if raw_val == _REDACTED or raw_low in _COLON_NON_SECRET_LITERALS:
+            continue
+        if raw_low in _AUTH_SCHEME_NAMES and text[val_end:].lstrip(" \t").startswith(_REDACTED):
+            continue
+        parts.append(text[cursor:val_start])
+        parts.append(_REDACTED)
+        cursor = val_end
+    if not parts:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _should_redact_cli_user_val(val: str) -> bool:
+    if not val or val == _REDACTED:
+        return False
+    unquoted = val
+    if len(unquoted) >= 4 and unquoted.startswith('\\"') and unquoted.endswith('\\"'):
+        unquoted = unquoted[2:-2]
+    elif len(unquoted) >= 2 and unquoted[0] in ('"', "'") and unquoted[-1] == unquoted[0]:
+        unquoted = unquoted[1:-1]
+    if not unquoted or unquoted == _REDACTED:
+        return False
+    if unquoted.startswith(_REDACTED) and unquoted != _REDACTED:
+        return True
+    low = unquoted.translate(_ASCII_LOWER_TRANS)
+    if low.startswith(_URL_SCHEME_PREFIXES):
+        return False
+    return ":" in unquoted
+
+
 def _redact_cli_flags(text: str) -> str:
+    if "-" not in text:
+        return text
     n = len(text)
     parts: list[str] = []
     cursor = 0
@@ -906,6 +1434,28 @@ def _redact_cli_flags(text: str) -> str:
             continue
         val_end = _consume_auth_value(text, val_start, "bearer")
         if val_end <= val_start or text[val_start:val_end] == _REDACTED:
+            continue
+        parts.append(text[cursor:val_start])
+        parts.append(_REDACTED)
+        cursor = val_end
+    if parts:
+        parts.append(text[cursor:])
+        text = "".join(parts)
+
+    parts = []
+    cursor = 0
+    for m in _CLI_USER_FLAG_RE.finditer(text):
+        start = m.start("flag")
+        if start < cursor:
+            continue
+        val_start = m.end()
+        if val_start >= len(text) or text[val_start] == "-":
+            continue
+        val_end = _consume_auth_value(text, val_start, "bearer")
+        if val_end <= val_start:
+            continue
+        val = text[val_start:val_end]
+        if not _should_redact_cli_user_val(val):
             continue
         parts.append(text[cursor:val_start])
         parts.append(_REDACTED)
@@ -954,6 +1504,7 @@ def sanitize_diagnostic(text: Any) -> str:
     s = _redact_auth_schemes(s)
     s = _redact_uris(s)
     s = _redact_kv_secrets(s)
+    s = _redact_colon_kv(s)
     s = _redact_cli_flags(s)
     s = _TOKEN_PREFIX_RE.sub(_REDACTED, s)
     s = _collapse_nested_redacted(s)
@@ -1018,6 +1569,8 @@ def _validated_home() -> str:
         raise ValueError("HOME must be set to an absolute control-free exact str path")
     if len(home) > MAX_PATH_LEN or _has_unsafe_chars(home) or not os.path.isabs(home):
         raise ValueError("HOME must be an absolute control-free exact str path")
+    if ".." in home.split("/"):
+        raise ValueError("HOME must not contain '..' path traversal")
     return home
 
 
@@ -1279,7 +1832,7 @@ def _build_safe_env(allowlist: frozenset[str] = _BASE_ENV_ALLOWLIST) -> dict[str
             continue
         if _has_unsafe_chars(val):
             continue
-        if key == "HOME" and not os.path.isabs(val):
+        if key == "HOME" and (not os.path.isabs(val) or ".." in val.split("/")):
             continue
         safe[key] = val
     return safe

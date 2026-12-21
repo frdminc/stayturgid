@@ -99,6 +99,9 @@ def _sanitizer_cases() -> list[tuple[str, str, str]]:
     hf_tok = _join("hf", "_", "1234", "5678", "90ab", "cdef")
     npm_tok = _join("np", "m_", "1234", "5678", "90ab", "cdef")
     disc_tok = _join("M", "a" * 24, ".", "b" * 6, ".", "c" * 28)
+    disc_o_tok = _join("O", "a" * 24, ".", "b" * 6, ".", "c" * 28)
+    disc_long_tok = _join("M", "a" * 24, ".", "b" * 6, ".", "c" * 43)
+    disc_mfa_tok = _join("mf", "a.", "a" * 40)
     sk_live_tok = _join("sk", "_", "live", "_", "1234", "5678", "90ab", "cdef")
     slk_hook = _join("https://", "hooks.slack.com", "/services/", "T00AA11BB", "/", "B00CC22DD", "/", "xyz987654321")
     hawk_mac = _join("6R4r", "V5iE", "hawk", "Mac9")
@@ -121,10 +124,30 @@ def _sanitizer_cases() -> list[tuple[str, str, str]]:
         ("set_cookie", _join("Set-Cookie: ", "sid=", tok, "; HttpOnly"), tok),
         ("x_api_key", _join("X-API-Key: ", tok), tok),
         ("x_auth_token", _join("X-Auth-Token: ", tok), tok),
+        ("hdr_x_goog_key", _join("X-Goog-Api-", "Key: ", tok), tok),
+        ("hdr_api_key_sp", _join("API ", "Key: ", tok), tok),
+        ("hdr_api_key_multi_sp", _join("API  ", "Key: ", tok), tok),
+        ("yaml_secret", _join("sec", "ret: ", tok), tok),
+        ("yaml_pw", _join("pass", "word: ", pwd), pwd),
+        ("yaml_token", _join("to", "ken: ", tok), tok),
+        ("yaml_apikey", _join("api_", "key: ", tok), tok),
+        ("json_token", _join('{"to', 'ken": "', tok, '"}'), tok),
+        ("json_apikey", _join('{"api_', 'key": "', tok, '"}'), tok),
+        ("json_pw", _join('{"pass', 'word": "', pwd, '"}'), pwd),
+        ("json_secret", _join('{"sec', 'ret": "', tok, '"}'), tok),
+        ("json_secret_esc_nl", _join('{"a":"x\\nsec', "ret: ", tok, '"}'), tok),
+        ("standalone_bearer_json", _join('{"bear', 'er": "', tok, '"}'), tok),
+        ("standalone_bearer_esc_nl", _join('{"msg":"x\\nBear', "er ", tok, '"}'), tok),
+        ("standalone_bearer_nl", _join("Bear", "er\n", tok), tok),
         ("q_key", _join("https://example.com/api?k", "ey=", tok), tok),
         ("q_code", _join("https://example.com/cb?co", "de=", tok), tok),
+        ("q_code_amp", _join("https://example.com/cb?exit=1&co", "de=", tok), tok),
         ("q_next_pct1", _join("https://example.com/l?next=%2Fcb%3Fco", "de%3D", tok), tok),
         ("q_next_pct2", _join("https://example.com/l?next=%252Fcb%253Fto", "ken%253D", tok), tok),
+        ("uri_q_x_goog_sig", _join("https://storage.googleapis.com/b/o?X-Goog-Signa", "ture=", tok, "&x=1"), tok),
+        ("uri_q_otp", _join("https://example.com/verify?o", "tp=", tok, "&x=1"), tok),
+        ("uri_q_auth_code", _join("https://example.com/cb?auth_", "code=", tok, "&x=1"), tok),
+        ("uri_q_hmac", _join("https://example.com/hook?hm", "ac=", tok, "&x=1"), tok),
         ("bare_q_enc_1", _join("to", "ken%3D", tok), tok),
         ("slash_only_pw", _join("https://", usr, ":/", "@host.example/path"), usr),
         ("empty_user_slash_pw", _join("https://", ":", pwd, "/", "@host.example/path"), pwd),
@@ -132,6 +155,9 @@ def _sanitizer_cases() -> list[tuple[str, str, str]]:
         ("at_slash_bare", _join("https://", usr, "@", "/", "@host.example/path"), usr),
         ("bare_u_p_host", _join(usr, ":", pwd, "@db.internal:5432"), pwd),
         ("uri_proto_rel", _join("//", usr, ":", pwd, "@host.example/path"), pwd),
+        ("uri_bs_slash", _join("https:\\/\\/", usr, ":", pwd, "@host.example/path"), pwd),
+        ("uri_bs_slash_nested", _join("https://host.example\\/", usr, ":", pwd, "@other.example"), pwd),
+        ("uri_bs_dbl", _join("https:\\\\", usr, ":", pwd, "@host.example/path"), pwd),
         ("enc_uri_pct1", _join("url=https%3A%2F%2F", usr, "%3A", pwd, "%40host.example%2Fp"), pwd),
         ("enc_uri_pct2", _join("url=https%253A%252F%252F", usr, "%253A", pwd, "%2540host.example%252Fp"), pwd),
         ("matrix_jsess", _join("https://example.com/app;jsession", "id=", tok), tok),
@@ -146,15 +172,31 @@ def _sanitizer_cases() -> list[tuple[str, str, str]]:
         ("pfx_hf", _join("err ", hf_tok), hf_tok),
         ("pfx_npm", _join("err ", npm_tok), npm_tok),
         ("pfx_discord", _join("err ", disc_tok), disc_tok),
+        ("pfx_discord_o", _join("err ", disc_o_tok), disc_o_tok[:10]),
+        ("pfx_discord_long", _join("err ", disc_long_tok), "ccc"),
+        ("pfx_discord_mfa", _join("err ", disc_mfa_tok), "aaa"),
         ("st_sk_live", _join("err ", sk_live_tok), sk_live_tok),
         ("slk_hook_st", _join("hook=", slk_hook), "T00AA11BB"),
         ("cli_token_flag", _join("cmd --to", "ken ", tok), tok),
         ("cli_api_key_eq", _join("cmd --api-", "key=", tok), tok),
+        ("cli_u_pw", _join("cu", "rl ", "-", "u ", usr, ":", pwd, " https://example.com"), pwd),
+        ("cli_u_pw_attached", _join("cu", "rl ", "-", "u", usr, ":", pwd, " https://example.com"), pwd),
+        ("cli_user_pw", _join("cu", "rl ", "--us", "er ", usr, ":", pwd, " https://example.com"), pwd),
+        ("cli_user_pw_eq", _join("cu", "rl ", "--us", "er=", usr, ":", pwd, " https://example.com"), pwd),
+        ("cli_proxy_u_pw", _join("cu", "rl ", "-", "U ", usr, ":", pwd, " https://example.com"), pwd),
+        ("cli_proxy_user_pw", _join("cu", "rl ", "--proxy-", "user ", usr, ":", pwd, " https://example.com"), pwd),
         ("apkeep_t_flag", _join("apkeep -a com.foo.app -t ", tok), tok),
         ("bearer_dquote_tok", _join("Bear", 'er "', tok, '"'), tok),
         ("bearer_nl_folded", _join("Bear", "er\n  ", tok), tok),
         ("red_smug_hdr", _join("Authorization: ", "Bear", "er [REDACTED]", tok), tok),
         ("red_smug_uri", _join("https://[REDACTED]", tok, "@host.example"), tok),
+        ("red_smug_dbl_slash", _join("//[REDACTED]/", tok, "@host.example"), tok),
+        ("red_smug_dbl_slash_nested", _join("http://a.example//[REDACTED]", tok, "@b.example"), tok),
+        ("dbl_slash_red_sp", _join("// [REDACTED] ", tok, "@host.example"), tok),
+        ("dbl_slash_red_pct20", _join("https://[REDACTED]%20", tok, "@host.example"), tok),
+        ("red_smug_pct_at", _join("https://[REDACTED]", tok, "%40host.example"), tok),
+        ("red_smug_pct_mixed", _join("https%3A%2F%2F[REDACTED]", tok, "@host.example"), tok),
+        ("red_smug_pct_bare", _join("[REDACTED]", tok, "%40host.example"), tok),
         ("red_smug_kv", _join("to", "ken=[REDACTED]", tok), tok),
         ("red_smug_bearer", _join("Bear", "er [REDACTED]", tok), tok),
         ("red_smug_cli", _join("cmd --to", "ken [REDACTED]", tok), tok),
@@ -187,28 +229,44 @@ def test_sanitize_diagnostic_preserves_clean_strings() -> None:
         "com.google.android.apps.authenticator2",
         "adb connect 127.0.0.1:5555",
         "arch=arm64-v8a",
-        "rc=0 Success downloaded",
+        "exit code=0 status=ok",
         "https://example.com/@author/post",
     ]
     assert len(clean_samples) == 9
     for sample in clean_samples:
         assert mod.sanitize_diagnostic(sample) == sample
         assert mod.sanitize_diagnostic(mod.sanitize_diagnostic(sample)) == sample
+    for extra in (
+        "adb -s dev install -r --user 0 /tmp/a.apk",
+        "python -u script.py",
+        "python -u https://example.com/run",
+        "status code=200 ok",
+        "Bearer\nHost: example.com",
+    ):
+        assert mod.sanitize_diagnostic(extra) == extra
 
 
 def test_sanitize_diagnostic_linear_time_adversarial() -> None:
     pem_hdr = _join("-----BEG", "IN PRIV", "ATE KEY-----")
+    uri_up = _join("https://", "u", ":", "p", "@")
     cases = {
         "https_bare_at_50k": "https://" + ("a" * 50000) + "@host.example",
         "enc_https_bare_at_50k": "https%3A%2F%2F" + ("a" * 50000) + "%40host.example",
-        "https_ats_up_8k": "https://" + ("a:b@" * 2000) + "host.example",
+        "https_ats_up_8k": "https://" + (_join("a", ":", "b", "@") * 2000) + "host.example",
+        "https_multi_up_8k": (uri_up * 8000) + "host.example",
         "auth_red_2700": "Authorization: " + ("[REDACTED]" * 2700),
         "token_eq_5000": _join("to", "ken=") * 5000,
         "50k_pem_hdr": pem_hdr + ("A" * 50000),
         "50k_query": "?" + ("a=1&" * 12500),
+        "100k_query": "?" + ("a=1&" * 25000),
         "50k_auth_nl": "Authorization: " + ("\n " * 25000),
         "50k_cookie": "Cookie: " + ("a=b; " * 10000),
         "50k_eq": "=" * 50000,
+        "100k_eq": "=" * 100000,
+        "50k_colon": ":" * 50000,
+        "100k_colon": ":" * 100000,
+        "50k_pct40": "%40" * 16666,
+        "50k_json_esc": '\\"a\\":\\"b\\",' * 5000,
         "uri_100k": "https://" + ("x" * 100000) + "/path?page=1",
         "enc_uri_100k": "https%3A%2F%2F" + ("x" * 100000) + "%40host.example",
     }
@@ -262,10 +320,20 @@ def test_validation_rejects_subclasses_controls_and_injection(monkeypatch: pytes
     assert mod._validate_timeout(30) == 30.0
     assert mod._validate_timeout(1.5) == 1.5
 
-    for bad_home in ("relative/home", "/tmp/bad\x00home", "/tmp/bad\nhome", ""):
+    for bad_home in (
+        "relative/home",
+        "/tmp/bad\x00home",
+        "/tmp/bad\nhome",
+        "/tmp/bad\rhome",
+        "/tmp/bad\thome",
+        "/tmp/../etc",
+        "~/home",
+        "",
+    ):
         monkeypatch.setattr(mod.os, "environ", {"HOME": bad_home})
         with pytest.raises(ValueError):
             mod._validated_home()
+        assert "HOME" not in mod._build_safe_env()
     monkeypatch.setattr(mod.os, "environ", {"HOME": _StrSub("/tmp")})
     with pytest.raises(ValueError):
         mod._validated_home()
