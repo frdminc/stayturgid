@@ -1336,15 +1336,15 @@ def _redact_bare_at_slash(text):
         tok_start = at_pos
         while tok_start > floor and text[tok_start - 1] not in _BARE_STOP_BEFORE:
             tok_start -= 1
-        tok_prefix_redacted = False
+        prefix_redacted_start = -1
         has_leading_slash = False
         smug_redacted_start = -1
         if tok_start > floor:
             prev_ch = text[tok_start - 1]
             if prev_ch == "/":
                 has_leading_slash = True
-            elif prev_ch == "]" and tok_start >= r_len and text[tok_start - r_len : tok_start] == _REDACTED:
-                tok_prefix_redacted = True
+            elif prev_ch == "]" and tok_start >= floor + r_len and text[tok_start - r_len : tok_start] == _REDACTED:
+                prefix_redacted_start = tok_start - r_len
             elif prev_ch in (" ", "\t"):
                 scan_back = tok_start
                 if scan_back == at_pos:
@@ -1459,7 +1459,7 @@ def _redact_bare_at_slash(text):
             has_pct and (last_marker_pos - tok_start) in (3, 5) and lower[tok_start:last_marker_pos] in ("%2f", "%252f")
         )
         should_redact = False
-        if chained_at and (tok or tok_prefix_redacted or smug_redacted_start != -1):
+        if chained_at and (tok or prefix_redacted_start != -1 or smug_redacted_start != -1):
             should_redact = True
         elif smug_redacted_start != -1:
             should_redact = True
@@ -1483,8 +1483,8 @@ def _redact_bare_at_slash(text):
         if should_redact and (tok != _REDACTED or smug_redacted_start != -1):
             if smug_redacted_start != -1:
                 replace_start = smug_redacted_start
-            elif tok_prefix_redacted and tok_start >= r_len:
-                replace_start = tok_start - r_len
+            elif prefix_redacted_start != -1:
+                replace_start = prefix_redacted_start
             else:
                 replace_start = tok_start
             if replace_start < last:
