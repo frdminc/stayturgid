@@ -7,6 +7,7 @@ import os
 import stat
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -275,7 +276,7 @@ def test_validate_apk_path_rejects_unsafe(bad_apk):
         mod._validate_apk_path(bad_apk)
 
 
-def test_validate_fleet_profile_rejects_bad_types_and_bounds():
+def test_validate_fleet_profile_rejects_bad_types_and_bounds() -> None:
     assert mod._validate_fleet_profile(mod.DEFAULT_FLEET_PROFILE) == mod.DEFAULT_FLEET_PROFILE
 
     with pytest.raises(ValueError):
@@ -302,10 +303,10 @@ def test_validate_fleet_profile_rejects_bad_types_and_bounds():
         mod._validate_fleet_profile({"x": (1, 2)})
 
     # Deep nesting > MAX_JSON_DEPTH
-    deep: dict = {}
+    deep: dict[str, Any] = {}
     cur = deep
     for _ in range(mod.MAX_JSON_DEPTH + 3):
-        nxt: dict = {}
+        nxt: dict[str, Any] = {}
         cur["a"] = nxt
         cur = nxt
     with pytest.raises(ValueError):
@@ -925,6 +926,9 @@ def test_sanitizer_sanitizes_before_truncation():
         "https://example.com/v1/items?page=1&sort=asc",
         "https://example.com/@alice/post",
         "https://example.com:8443/@alice/post",
+        "https://localhost/@alice/post",
+        "https://[REDACTED]@example.com/@bob/post",
+        "file:///var/data/user/@work/file.txt",
         "mailto:alice@example.com",
         "exit code=0 status=ok",
         "python -u script.py",
@@ -933,12 +937,255 @@ def test_sanitizer_sanitizes_before_truncation():
         "am start --user 0 -a moe.shizuku.privileged.api.APPLY_FLEET_PROFILE",
         "error using Bearer [REDACTED] for call",
         "got Basic [REDACTED] failure",
+        "got Digest [REDACTED] failure",
+        "Api-Key [REDACTED] for call",
+        "token=[REDACTED] https://example.com",
+        "token=[REDACTED] token=[REDACTED]",
+        "curl -u [REDACTED] https://example.com",
+        "curl --oauth2-bearer=[REDACTED] https://example.com",
+        "GET /v1?token=[REDACTED] HTTP/1.1",
+        "Digest mismatch for file",
+        "Digest format=sha256",
+        "node_modules/@types/node",
+        "dir/alice@example.com",
         "uppercase [REDACTED]",
         "ab" * 32,
     ],
 )
 def test_sanitizer_preserves_benign_strings(benign):
     assert _assert_idem(benign) == benign
+
+
+def test_sanitizer_auth_digest_and_nocolon_api_key_headers() -> None:
+    sec = _join("s3cr3t", "Z9xQ7mK2p")
+
+    # Core HTTP Digest auth (comma-sep, full params, space-sep, lowercase, param, smuggled tail)
+    out_d1 = _assert_idem(_join("Digest ", 'username="bob", ', 'response="', sec, '"'))
+    assert sec not in out_d1 and "bob" not in out_d1
+    assert out_d1 == "Digest [REDACTED]"
+
+    out_d2 = _assert_idem(
+        _join(
+            "error: ",
+            "Digest ",
+            'username="bob", ',
+            'realm="api, v1", ',
+            'nonce="n123", ',
+            'uri="/v1", ',
+            'response="',
+            sec,
+            '", ',
+            'opaque="op9" failed',
+        )
+    )
+    assert sec not in out_d2 and "bob" not in out_d2
+    assert out_d2 == "error: Digest [REDACTED] failed"
+
+    out_d3 = _assert_idem(_join("Digest ", 'username="bob" ', 'response="', sec, '"'))
+    assert sec not in out_d3
+    assert out_d3 == "Digest [REDACTED]"
+
+    out_d4 = _assert_idem(_join("digest ", 'username="bob", ', 'response="', sec, '"'))
+    assert sec not in out_d4
+    assert out_d4 == "digest [REDACTED]"
+
+    out_d5 = _assert_idem(_join("authorization=", "Digest ", 'username="bob", ', 'response="', sec, '" ok=1'))
+    assert sec not in out_d5
+    assert out_d5 == "authorization=[REDACTED] ok=1"
+
+    assert _assert_idem(_join("Digest ", "[REDACTED] ", sec)) == "Digest [REDACTED]"
+    assert _assert_idem(_join("Digest ", "[[REDACTED]] ", sec)) == "Digest [REDACTED]"
+
+    # No-colon API key header variants (Api-Key, ApiKey, X-API-Key) + smuggled tails
+    for hdr in ("Api-Key", "ApiKey", "X-API-Key"):
+        out_h = _assert_idem(_join(hdr, " ", sec))
+        assert sec not in out_h
+        assert out_h == _join(hdr, " [REDACTED]")
+
+        out_h_prose = _assert_idem(_join("err ", hdr, " ", sec, " for call"))
+        assert sec not in out_h_prose
+        assert out_h_prose == _join("err ", hdr, " [REDACTED] for call")
+
+        out_h_smug = _assert_idem(_join(hdr, " ", "[REDACTED] ", sec))
+        assert sec not in out_h_smug
+        assert out_h_smug == _join(hdr, " [REDACTED]")
+
+        out_h_dbl = _assert_idem(_join(hdr, " ", "[[REDACTED]] ", sec))
+        assert sec not in out_h_dbl
+        assert out_h_dbl == _join(hdr, " [REDACTED]")
+
+
+def test_sanitizer_extra_smuggling_and_slash_bypasses() -> None:
+    sec = _join("s3cr3t", "Z9xQ7mK2p")
+
+    # red_smug_at_slash (raw, pct-encoded, bare)
+    for raw, exp in [
+        (_join("https://", "[REDACTED]@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "[REDACTED]%40/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (
+            _join("https%3A%2F%2F", "[REDACTED]%40%2F", sec, "%40example.com/a"),
+            "https%3A%2F%2F[REDACTED]%40example.com/a",
+        ),
+        (
+            _join("https%3A%2F%2F", "%5BREDACTED%5D%40%2F", sec, "%40example.com/a"),
+            "https%3A%2F%2F[REDACTED]%40example.com/a",
+        ),
+        (_join("[REDACTED]@/", sec, "@example.com"), "[REDACTED]@example.com"),
+    ]:
+        out = _assert_idem(raw)
+        assert sec not in out
+        assert out == exp
+
+    # red_smug_tok_sp & red_smug_tok_sp_uri
+    for raw, exp in [
+        (_join("token=", "[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("token=", "[[REDACTED]] ", sec), "token=[REDACTED]"),
+        (_join("token=", "[REDACTED] ", "[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("token%3D", "[REDACTED]%20", sec, "%26ok%3D1"), "token%3D[REDACTED]%26ok%3D1"),
+        (_join("token%253D", "[REDACTED]%2520", sec, "%2526ok%253D1"), "token%253D[REDACTED]%2526ok%253D1"),
+        (_join("token=", "[REDACTED] ", sec, " https://example.com"), "token=[REDACTED] https://example.com"),
+        (
+            _join("https://example.com/p?token=", "[REDACTED] ", sec, "&ok=1"),
+            "https://example.com/p?token=[REDACTED]&ok=1",
+        ),
+        (_join("https://", "[REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "user:", "[REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "user:", "[REDACTED] ", sec, "%40example.com/a"), "https://[REDACTED]%40example.com/a"),
+        (_join("https://", "[REDACTED] ", sec), "https://[REDACTED]"),
+    ]:
+        out = _assert_idem(raw)
+        assert sec not in out
+        assert out == exp
+
+    # dbl_bracket_bearer & bearer_red_smug_tok
+    for raw, exp in [
+        (_join("Bearer ", "[[REDACTED]] ", sec), "Bearer [REDACTED]"),
+        (_join("Basic ", "[[[REDACTED]]] ", sec), "Basic [REDACTED]"),
+        (_join("Bearer ", "[REDACTED] ", sec), "Bearer [REDACTED]"),
+        (_join("Bearer ", "[REDACTED] ", sec, " for call"), "Bearer [REDACTED] for call"),
+    ]:
+        out = _assert_idem(raw)
+        assert sec not in out
+        assert out == exp
+
+    # dbl_slash_red_sp, dbl_slash_red_sp2, eq_dbl_slash_red_sp, eq_dbl_slash_red_sp2
+    for raw, exp in [
+        (_join("// ", "[REDACTED] ", sec), "// [REDACTED]"),
+        (_join("//", "[REDACTED] ", sec), "//[REDACTED]"),
+        (_join("next=// ", "[REDACTED] ", sec), "next=// [REDACTED]"),
+        (_join("next=//", "[REDACTED] ", sec), "next=//[REDACTED]"),
+        (_join("next=//", "[REDACTED]", sec), "next=//[REDACTED]"),
+        (_join("token=// ", "[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("token=//", "[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("token=// ", "[REDACTED] ", sec, " https://example.com"), "token=[REDACTED] https://example.com"),
+        (_join("token=//", "[REDACTED] ", sec, " https://example.com"), "token=[REDACTED] https://example.com"),
+    ]:
+        out = _assert_idem(raw)
+        assert sec not in out
+        assert out == exp
+
+    # slash_only_pw_empty & slash_only_pw_bare
+    for raw, exp in [
+        (_join("https:///", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https:////", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://:/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://:", sec, "/@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://:@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https%3A%2F%2F%2F", sec, "%40example.com/a"), "https%3A%2F%2F[REDACTED]%40example.com/a"),
+        (_join("next=///", sec, "@example.com/a"), "next=//[REDACTED]@example.com/a"),
+        (_join("https://", sec, "/@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "alice/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("alice:/", sec, "@example.com"), "[REDACTED]@example.com"),
+        (_join("alice:", sec, "/@example.com"), "[REDACTED]@example.com"),
+        (_join(sec, ":/@example.com"), "[REDACTED]@example.com"),
+        (_join(":/", sec, "@example.com"), "[REDACTED]@example.com"),
+        (_join(":", sec, "/@example.com"), "[REDACTED]@example.com"),
+        (_join(sec, "/@example.com"), "[REDACTED]@example.com"),
+        (_join("https%3A%2F%2F", sec, "%2F%40example.com/a"), "https%3A%2F%2F[REDACTED]%40example.com/a"),
+    ]:
+        out = _assert_idem(raw)
+        assert sec not in out
+        assert out == exp
+
+    # at_slash_bare_uri, at_slash_bare_pct_uri, at_slash_bare_raw, enc2 bare userinfo
+    for raw, exp in [
+        (_join("https://", "alice@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "alice%40/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "alice@%2f", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://", "alice@/", sec, "%40example.com/a"), "https://[REDACTED]%40example.com/a"),
+        (
+            _join("https%3A%2F%2F", "alice%40%2F", sec, "%40example.com/a"),
+            "https%3A%2F%2F[REDACTED]%40example.com/a",
+        ),
+        (
+            _join("https%253A%252F%252F", "alice%2540%252F", sec, "%2540example.com/a"),
+            "https%253A%252F%252F[REDACTED]%2540example.com/a",
+        ),
+        (_join("alice@/", sec, "@example.com"), "[REDACTED]@example.com"),
+        (_join("alice@/", sec, "@example.com/a"), "[REDACTED]@example.com/a"),
+        (_join("db=", "alice@/", sec, "@example.com"), "db=[REDACTED]@example.com"),
+        (_join("https%253a%252f%252f", "alice", "%2540example.com"), "https%253a%252f%252f[REDACTED]%2540example.com"),
+    ]:
+        out = _assert_idem(raw)
+        assert sec not in out
+        assert out == exp
+
+
+def test_sanitize_json_strings_sanitizes_keys_and_handles_collisions_deterministically() -> None:
+    sec1 = _join("s3cr3t", "KeyOne99")
+    sec2 = _join("s3cr3t", "KeyTwo88")
+
+    # Dirty key carrying ANSI escapes and a secret is sanitized along with its value.
+    dirty: dict[str, Any] = {
+        _join("\x1b[31mAuthorization: ", "Bearer ", sec1): _join("Bearer ", sec1),
+    }
+    res = mod._sanitize_json_strings(dirty)
+    assert res == {"Authorization: [REDACTED]": "Bearer [REDACTED]"}
+    assert mod._sanitize_json_strings(res) == res
+
+    # Clean key retains its exact slot regardless of insertion order when a dirty key collides.
+    c1 = mod._sanitize_json_strings({"ts": 1000, "\x1b[31mts\x1b[0m": "spoofed"})
+    assert c1 == {"ts": 1000, "(2) ts": "spoofed"}
+    assert mod._sanitize_json_strings(c1) == c1
+
+    c2 = mod._sanitize_json_strings({"\x1b[31mts\x1b[0m": "spoofed", "ts": 1000})
+    assert c2 == {"(2) ts": "spoofed", "ts": 1000}
+    assert mod._sanitize_json_strings(c2) == c2
+
+    # Multiple dirty keys collapsing to the same sanitized key disambiguate deterministically & idempotently.
+    c3 = mod._sanitize_json_strings(
+        {
+            _join("Authorization: ", "Bearer ", sec1): "v1",
+            _join("Authorization: ", "Bearer ", sec2): "v2",
+            "nested": [{_join("\x1b[31mtoken=", sec1): _join("https://", "u:", sec2, "@example.com/a")}],
+        }
+    )
+    assert c3 == {
+        "Authorization: [REDACTED]": "v1",
+        "(2) Authorization: [REDACTED]": "v2",
+        "nested": [{"token=[REDACTED]": "https://[REDACTED]@example.com/a"}],
+    }
+    assert mod._sanitize_json_strings(c3) == c3
+
+    # Empty sanitized keys also disambiguate deterministically & idempotently.
+    c4 = mod._sanitize_json_strings({"\x1b[31m": "a", "\x1b[32m": "b"})
+    assert c4 == {"": "a", "(2)": "b"}
+    assert mod._sanitize_json_strings(c4) == c4
+
+    # End-to-end read_fleet_result preserves clean integer ts despite ANSI-colliding key.
+    payload = json.dumps(
+        {
+            "\x1b[31mts\x1b[0m": "not-an-int",
+            "ts": 1000,
+            _join("\x1b[31mAuthorization: ", "Bearer ", sec1): _join("Bearer ", sec1),
+        }
+    )
+    fleet_res = mod.read_fleet_result(_fake_run([("last-apply.json", (0, payload, ""))]), "dev")
+    assert fleet_res is not None
+    assert fleet_res["ts"] == 1000
+    assert fleet_res["(2) ts"] == "not-an-int"
+    assert fleet_res["Authorization: [REDACTED]"] == "Bearer [REDACTED]"
+    assert all(sec1 not in k and "\x1b" not in k for k in fleet_res)
 
 
 # --- Explicit O(N) < 0.06s performance benchmarks ---
@@ -954,14 +1201,21 @@ def _build_on_benchmarks() -> list[tuple[str, str]]:
         ("Basic*8k", "Basic " * 8000),
         ("50k_json_esc", _join('{\\"Authorization\\": \\"', '\\"' * 25000, '\\"}')),
         ("50k_query", "https://example.com/?" + "a=1&" * 12500),
+        ("50k_colon", "a:b " * 12500),
+        ("colon_dbl_open_50k", "a:b//" * 10000),
+        ("50k_red_smug", "token=[REDACTED] " * 2940),
+        ("50k_dbl_slash_red", "// [REDACTED] " * 3570),
+        ("50k_digest", _join("Digest ", "a=1, " * 10000)),
         ("enc_https_bare_at_50k", _join("https%3A%2F%2F", "a" * 50000, "@example.com")),
         ("enc_https_bare_at_100k", _join("https%3A%2F%2F", "a" * 100000, "@example.com")),
         ("enc_https_bare_at_red_50k", _join("https%3A%2F%2F[REDACTED]", "a" * 50000, "@example.com")),
-        ("enc2_https_bare_at_50k", _join("https%253A%252F%252F", "a" * 50000, "@example.com")),
+        ("enc2_https_bare_at_50k", _join("https%253A%252F%252F", "a%2540" * 8333, "example.com")),
+        ("enc2_lower_50k", _join("https%253a%252f%252f", "a%2540" * 8333, "example.com")),
         ("https_ats_up_4k", _join("https://", "@" * 4000, "u:", "p", "@example.com")),
         ("https_ats_up_8k", _join("https://", "@" * 8000, "u:", "p", "@example.com")),
         ("http_ats_up_4k", _join("http://", "@" * 4000, "u:", "p", "@example.com")),
         ("http_ats_up_8k", _join("http://", "@" * 8000, "u:", "p", "@example.com")),
+        ("https_ats_sp_4k", _join("https://", "a@b ") * 4000),
         ("dbl_bracket_red", "[" * 25000 + "REDACTED" + "]" * 25000),
         ("eq_dbl_open_50k", "next=//" + "a" * 50000),
         ("nested_uri_bomb", _join("https://", "a@") * 5000 + "example.com"),
@@ -990,4 +1244,6 @@ def test_sanitizer_linear_time_under_60ms(name, payload):
     if name == "enc_https_bare_at_red_50k":
         assert once == "https%3A%2F%2F[REDACTED]@example.com"
     if name == "enc2_https_bare_at_50k":
-        assert once == "https%253A%252F%252F[REDACTED]@example.com"
+        assert once == "https%253A%252F%252F[REDACTED]%2540example.com"
+    if name == "enc2_lower_50k":
+        assert once == "https%253a%252f%252f[REDACTED]%2540example.com"
