@@ -162,7 +162,22 @@ def test_validate_package_rejects_bad_inputs(bad_pkg: Any) -> None:
 
 @pytest.mark.parametrize(
     "bad_home",
-    [None, "", "relative/path", "/tmp/\x00bad", "/tmp/\x1b[31m", "/tmp/\u200b", "/tmp/\ud800", _StrSub("/tmp/ok")],
+    [
+        None,
+        "",
+        "relative/path",
+        "/tmp/../etc",
+        "/tmp/..",
+        "/..",
+        "/tmp/a\nb",
+        "/tmp/a\rb",
+        "/tmp/a\tb",
+        "/tmp/\x00bad",
+        "/tmp/\x1b[31m",
+        "/tmp/\u200b",
+        "/tmp/\ud800",
+        _StrSub("/tmp/ok"),
+    ],
 )
 def test_validate_home_rejects_invalid(bad_home: Any) -> None:
     with pytest.raises(ValueError):
@@ -508,6 +523,47 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
         ("red_smug_kv", _join("token=[REDACTED]", s1, "&ok=1"), s1),
         ("dbl_brack_bearer", _join("Bearer [[", s1, "]]"), s1),
         ("dbl_brack_kv", _join("token=[[", s1, "]]"), s1),
+        ("uri_bs_slash", _join("https:\\/\\/", "al", "ice", ":", s1, "@example.com\\/path"), s1),
+        ("uri_bs_slash_json", _join('{\\"url\\":\\"https:\\/\\/', "al", "ice", ":", s1, '@example.com\\/path\\"}'), s1),
+        ("uri_bs_slash_rel", _join("\\/\\/", "al", "ice", ":", s1, "@example.com\\/path"), s1),
+        ("uri_bs_slash_dbl", _join("https:\\\\/\\\\/", "al", "ice", ":", s1, "@example.com\\\\/path"), s1),
+        ("uri_bs_slash_pw_slash", _join("https:\\/\\/", "al", "ice", ":", s2, "\\/", s1, "@example.com\\/path"), s1),
+        ("uri_bs_slash_next", _join("next=https:\\/\\/", "al", "ice", ":", s1, "@example.com\\/path"), s1),
+        ("red_smug_dbl_slash", _join("https://[REDACTED]//", s1, "@example.com/p"), s1),
+        ("red_smug_dbl_slash_rel", _join("//[REDACTED]//", s1, "@example.com/p"), s1),
+        ("red_smug_after_brack", _join("[REDACTED]//", "al", "ice", ":", s1, "@example.com/p"), s1),
+        ("red_smug_single_slash", _join("https://[REDACTED]/", s1, "@example.com/p"), s1),
+        ("red_smug_at_slash_red", _join("https://[REDACTED]@/", s1, "@example.com/p"), s1),
+        ("red_smug_host_dbl", _join("https://example.com//[REDACTED]", s1, "@evil.example/p"), s1),
+        ("dbl_slash_red_sp", _join("//[REDACTED] ", s1, "@example.com/p"), s1),
+        ("dbl_slash_sp_red_sp", _join("// [REDACTED] ", s1, "@example.com/p"), s1),
+        ("dbl_slash_red_pct20", _join("target=%2F%2F[REDACTED]%20", s1, "%40example.com%2Fp"), s1),
+        ("dbl_slash_red_pct2520", _join("target=%252F%252F[REDACTED]%2520", s1, "%2540example.com%252Fp"), s1),
+        ("https_red_sp", _join("https://[REDACTED] ", s1, "@example.com/p"), s1),
+        ("cli_u_pw", _join("cu", "rl", " ", "-u", " ", "al", "ice", ":", s1, " https://example.com"), s1),
+        ("cli_u_pw_attached", _join("cu", "rl", " ", "-u", "al", "ice", ":", s1, " https://example.com"), s1),
+        ("cli_u_pw_at", _join("cu", "rl", " ", "-u", " ", "al", "ice", ":", "p", "@", s1, " https://example.com"), s1),
+        ("cli_u_pw_quoted", _join("cu", "rl", " ", "-u", ' "', "al", "ice", ":", s1, '" https://example.com'), s1),
+        ("cli_user_pw", _join("cu", "rl", " ", "--us", "er", " ", "al", "ice", ":", s1, " https://example.com"), s1),
+        ("cli_user_pw_eq", _join("cu", "rl", " ", "--us", "er=", "al", "ice", ":", s1, " https://example.com"), s1),
+        (
+            "cli_proxy_u_pw",
+            _join("cu", "rl", " ", "--pro", "xy-us", "er", " ", "al", "ice", ":", s1, " https://example.com"),
+            s1,
+        ),
+        (
+            "cli_proxy_u_pw_eq",
+            _join("cu", "rl", " ", "--pro", "xy-us", "er=", "al", "ice", ":", s1, " https://example.com"),
+            s1,
+        ),
+        ("cli_proxy_cap_u_pw", _join("cu", "rl", " ", "-U", " ", "al", "ice", ":", s1, " https://example.com"), s1),
+        ("uri_q_otp", _join("https://example.com/mfa?otp=", s1, "&ok=1"), s1),
+        ("uri_q_otp_enc", _join("https://example.com/mfa%3Fotp%3D", s1, "%26ok%3D1"), s1),
+        ("uri_q_auth_code", _join("https://example.com/cb?auth_code=", s1, "&state=ok"), s1),
+        ("uri_q_auth_code_hy", _join("https://example.com/cb?auth-code=", s1, "&state=ok"), s1),
+        ("uri_q_auth_code_enc", _join("https://example.com/cb%3Fauth_code%3D", s1), s1),
+        ("uri_q_hmac", _join("https://example.com/hook?hmac=", s1, "&ts=123"), s1),
+        ("uri_q_hmac_enc", _join("https://example.com/hook%3Fhmac%3D", s1), s1),
     ]
 
 
@@ -537,6 +593,16 @@ def test_sanitizer_preserves_benign_strings() -> None:
     ]
     preserved = sum(1 for _name, sample in benign if mod.sanitize_diagnostic(sample) == sample)
     assert preserved == 9
+    extra_benign = [
+        "adb shell pm list packages --user 0 com.tailscale.ipn",
+        "https://example.com:8080/@alice",
+        "https://[REDACTED]@example.com/@alice",
+        "https://[REDACTED] ok",
+        "// [REDACTED] ok",
+        "exit code=0 status=ok",
+    ]
+    for sample in extra_benign:
+        assert mod.sanitize_diagnostic(sample) == sample
 
 
 def test_sanitizer_strict_linear_performance() -> None:
@@ -544,10 +610,19 @@ def test_sanitizer_strict_linear_performance() -> None:
     stress_vectors = [
         ("https_bare_at_50k", "https://" + ("a" * 50000)),
         ("https_bare_at_100k", "https://" + ("a" * 100000)),
+        ("https_ats_50k", "https://" + ("@" * 50000)),
+        ("https_ats_100k", "https://" + ("@" * 100000)),
         ("enc_https_bare_at_50k", "https%3A%2F%2F" + ("a" * 50000)),
         ("enc_https_pct40_50k", "https%3A%2F%2F" + ("%40" * 16666)),
         ("enc_https_bare_at_100k", "https%3A%2F%2F" + ("a" * 100000)),
+        ("enc2_https_bare_at_100k", "https%253A%252F%252F" + ("a" * 100000)),
         ("https_ats_up_8k", "https://" + ("u:p@" * 2000)),
+        ("bs_https_bare_50k", "https:\\/\\/" + ("a" * 50000)),
+        ("bs_https_slashes_50k", "https:\\/\\/" + ("\\/" * 25000)),
+        ("red_sp_bomb_50k", "https://[REDACTED] " * 2600),
+        ("dbl_red_sp_bomb_50k", "//[REDACTED] " * 3800),
+        ("cli_u_bomb_50k", "-u " * 16000),
+        ("cli_user_bomb_50k", "--user " * 7000),
         ("auth_red_2700", "Authorization: " + ("[REDACTED] " * 270)),
         ("token_eq_x5000", "token=" * 5000),
         ("50k_pem_hdr", pem_prefix + ("A" * 50000)),

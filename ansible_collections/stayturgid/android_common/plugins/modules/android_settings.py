@@ -304,6 +304,10 @@ _CLI_FLAG_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s(\[{'\",;]))(--(?:" + "|".join(_CLI_FLAG_NAMES) + r"))(?:([=])|([ \t]+))",
     re.IGNORECASE,
 )
+_CLI_USER_FLAG_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[{'\",;]))(?:(--(?:proxy[-_])?user|-u)(?:(=)|([ \t]+))|(-u)(?=[^-\s]))",
+    re.IGNORECASE,
+)
 
 _AUTH_SCHEME_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(bearer|oauth|digest|hawk|basic)(?=[ \t\r\n])",
@@ -368,6 +372,10 @@ _ALWAYS_SENSITIVE_KEYS = frozenset(
         "private-token",
         "auth",
         "pass",
+        "otp",
+        "auth_code",
+        "auth-code",
+        "hmac",
     )
 )
 _COLON_UNQUOTED_SENSITIVE_KEYS = frozenset(
@@ -436,6 +444,8 @@ _KV_ROOT_TRIGGERS = (
     "return",
     "redirect",
     "callback",
+    "otp",
+    "hmac",
 )
 
 _ALL_KV_KEYS_SORTED = tuple(sorted(_ALWAYS_SENSITIVE_KEYS | _QUERY_ONLY_KEYS | _REDIRECT_KEYS, key=len, reverse=True))
@@ -537,6 +547,8 @@ def _validate_home(home: object) -> str:
     text = _validate_exact_str(home, "HOME", MAX_VALUE_LEN)
     if not os.path.isabs(text):
         raise ValueError("HOME must be an absolute path")
+    if ".." in text.split("/") or (os.sep != "/" and ".." in text.split(os.sep)):
+        raise ValueError("HOME must not contain '..' path segments")
     return text
 
 
@@ -877,7 +889,7 @@ def _is_uri_prefix_ok(text: str, pos: int) -> bool:
     if pos == 0:
         return True
     prev = text[pos - 1]
-    if prev in (" ", "\t", "\n", "\r", "'", '"', "`", "(", "[", "{", "<", ",", ";", "="):
+    if prev in (" ", "\t", "\n", "\r", "'", '"', "`", "(", "[", "]", "{", "<", ",", ";", "="):
         return True
     if pos >= 3 and text[pos - 3 : pos].lower() == "%3d":
         return True
@@ -886,16 +898,52 @@ def _is_uri_prefix_ok(text: str, pos: int) -> bool:
     return False
 
 
+def _is_redacted_at(text: str, pos: int) -> bool:
+    return pos + 10 <= len(text) and text[pos : pos + 10].lower() == "[redacted]"
+
+
+def _skip_hws_or_enc(text: str, pos: int, enc_level: int) -> int:
+    n = len(text)
+    j = pos
+    while j < n:
+        ch = text[j]
+        if ch in (" ", "\t"):
+            j += 1
+            continue
+        if ch == "%":
+            if _match_ci(text, j, "%20") or _match_ci(text, j, "%09"):
+                j += 3
+                continue
+            if enc_level == 2 and (_match_ci(text, j, "%2520") or _match_ci(text, j, "%2509")):
+                j += 5
+                continue
+        break
+    return j
+
+
 def _match_uri_opener(text: str, pos: int) -> tuple[int, int, bool] | None:
     """Return (opener_len, enc_level, is_scheme_uri) or None."""
     ch = text[pos]
     if ch == ":":
         if text.startswith("://", pos):
             return 3, 0, True
+        if text.startswith(":\\/\\/", pos):
+            return 5, 0, True
+        if text.startswith(":\\\\/\\\\/", pos):
+            return 7, 0, True
         return None
     if ch == "/":
-        if text.startswith("//", pos) and (pos == 0 or text[pos - 1] != ":") and _is_uri_prefix_ok(text, pos):
-            return 2, 0, False
+        if text.startswith("//", pos) and (pos == 0 or text[pos - 1] != ":"):
+            if _is_uri_prefix_ok(text, pos) or _is_redacted_at(text, _skip_hws_or_enc(text, pos + 2, 0)):
+                return 2, 0, False
+        return None
+    if ch == "\\":
+        if text.startswith("\\/\\/", pos) and (pos == 0 or text[pos - 1] != ":"):
+            if _is_uri_prefix_ok(text, pos) or _is_redacted_at(text, _skip_hws_or_enc(text, pos + 4, 0)):
+                return 4, 0, False
+        if text.startswith("\\\\/\\\\/", pos) and (pos == 0 or text[pos - 1] != ":"):
+            if _is_uri_prefix_ok(text, pos) or _is_redacted_at(text, _skip_hws_or_enc(text, pos + 6, 0)):
+                return 6, 0, False
         return None
     if ch == "%":
         if _match_ci(text, pos, "%3a%2f%2f"):
@@ -904,28 +952,72 @@ def _match_uri_opener(text: str, pos: int) -> tuple[int, int, bool] | None:
             return 15, 2, True
         if _match_ci(text, pos, "%2f%2f"):
             prev_is_colon = pos >= 3 and text[pos - 3 : pos].lower() == "%3a"
-            if not prev_is_colon and _is_uri_prefix_ok(text, pos):
+            if not prev_is_colon and (
+                _is_uri_prefix_ok(text, pos) or _is_redacted_at(text, _skip_hws_or_enc(text, pos + 6, 1))
+            ):
                 return 6, 1, False
         if _match_ci(text, pos, "%252f%252f"):
             prev_is_colon = pos >= 5 and text[pos - 5 : pos].lower() == "%253a"
-            if not prev_is_colon and _is_uri_prefix_ok(text, pos):
+            if not prev_is_colon and (
+                _is_uri_prefix_ok(text, pos) or _is_redacted_at(text, _skip_hws_or_enc(text, pos + 10, 2))
+            ):
                 return 10, 2, False
     return None
 
 
-_URI_OPENER_RE = re.compile(r"://|%3[aA]%2[fF]%2[fF]|%253[aA]%252[fF]%252[fF]|//|%2[fF]%2[fF]|%252[fF]%252[fF]")
+def _is_uri_stopper_after_ws(text: str, pos: int, enc_level: int) -> bool:
+    n = len(text)
+    if pos >= n:
+        return True
+    ch = text[pos]
+    if ch in ("\n", "\r", "'", '"', "`", "<", ">", ")", "}", ",", ";"):
+        return True
+    if ch == "%":
+        if _match_ci(text, pos, "%0a") or _match_ci(text, pos, "%0d"):
+            return True
+        if enc_level == 2 and (_match_ci(text, pos, "%250a") or _match_ci(text, pos, "%250d")):
+            return True
+    if ch == "\\":
+        return _match_uri_opener(text, pos) is not None or not (
+            text.startswith("\\/", pos) or text.startswith("\\\\/", pos)
+        )
+    if _match_uri_opener(text, pos) is not None:
+        return True
+    k = pos
+    lim = min(n, pos + 32)
+    while k < lim and (text[k].isalnum() or text[k] in ("+", ".", "-")):
+        k += 1
+    if k > pos and k < n:
+        if text[k] == ":" and text[pos:k].lower() in _EXCLUDED_BARE_SCHEMES:
+            return True
+        if text[k] in (":", "%"):
+            op = _match_uri_opener(text, k)
+            if op is not None and op[2]:
+                return True
+    return False
+
+
+_URI_OPENER_FAST_RE = re.compile(r"://|//")
+_URI_OPENER_RE = re.compile(
+    r"://|:\\\\/\\\\/|:\\/\\/|%3[aA]%2[fF]%2[fF]|%253[aA]%252[fF]%252[fF]|//|\\\\/\\\\/|\\/\\/|%2[fF]%2[fF]|%252[fF]%252[fF]"
+)
 
 
 def _redact_uri_authorities(text: str) -> str:
-    if "://" not in text and "//" not in text:
+    has_raw = "://" in text or "//" in text
+    has_bs_slash = "\\/" in text
+    has_enc = False
+    if "%" in text:
         low = text.lower()
-        if "%2f%2f" not in low and "%252f%252f" not in low:
-            return text
+        has_enc = "%2f%2f" in low or "%252f%252f" in low
+    if not has_raw and not has_bs_slash and not has_enc:
+        return text
+    opener_re = _URI_OPENER_RE if (has_bs_slash or has_enc) else _URI_OPENER_FAST_RE
     out: list[str] = []
     n = len(text)
     i = 0
     while i < n:
-        om = _URI_OPENER_RE.search(text, i)
+        om = opener_re.search(text, i)
         if not om:
             out.append(text[i:])
             break
@@ -940,7 +1032,13 @@ def _redact_uri_authorities(text: str) -> str:
         auth_start = pos + opener_len
         out.append(text[pos:auth_start])
 
-        j = auth_start
+        ws_after_open = _skip_hws_or_enc(text, auth_start, enc_level)
+        if ws_after_open > auth_start and _is_redacted_at(text, ws_after_open):
+            j = ws_after_open
+            saw_redacted = True
+        else:
+            j = auth_start
+            saw_redacted = _is_redacted_at(text, auth_start)
         first_slash = -1
         first_slash_len = 0
         first_colon = -1
@@ -949,12 +1047,78 @@ def _redact_uri_authorities(text: str) -> str:
         last_at_before_slash = -1
         last_at_after_slash = -1
         while j < n:
-            im = _URI_AUTH_INTEREST_RE.search(text, j)
-            if not im:
-                j = n
-                break
-            j = im.start()
             cj = text[j]
+            if cj != "@" and cj != "/" and cj != ":":
+                im = _URI_AUTH_INTEREST_RE.search(text, j)
+                if not im:
+                    j = n
+                    break
+                j = im.start()
+                cj = text[j]
+            if cj == "@":
+                while j + 1 < n and text[j + 1] == "@":
+                    j += 1
+                if first_slash == -1:
+                    last_at_before_slash = j
+                else:
+                    last_at_after_slash = j
+                j += 1
+                continue
+            if cj == "/":
+                if first_slash == -1:
+                    first_slash = j
+                    first_slash_len = 1
+                j += 1
+                while j < n and text[j] == "/":
+                    j += 1
+                continue
+            if cj == ":":
+                if first_slash != -1 and (
+                    text.startswith("://", j)
+                    or (has_bs_slash and (text.startswith(":\\/\\/", j) or text.startswith(":\\\\/\\\\/", j)))
+                ):
+                    first_qh = j
+                    break
+                if first_slash == -1 and first_colon == -1:
+                    first_colon = j
+                    first_colon_len = 1
+                j += 1
+                continue
+            if cj in (" ", "\t"):
+                after_ws = _skip_hws_or_enc(text, j, enc_level)
+                prev_is_redacted = j >= auth_start + 10 and text[j - 10 : j].lower() == "[redacted]"
+                prev_is_redacted_colon = j >= auth_start + 11 and text[j - 11 : j].lower() == "[redacted]:"
+                next_is_redacted = _is_redacted_at(text, after_ws)
+                if prev_is_redacted:
+                    saw_redacted = True
+                next_is_at = after_ws < n and (
+                    text[after_ws] == "@"
+                    or _match_ci(text, after_ws, "%40")
+                    or (enc_level == 2 and _match_ci(text, after_ws, "%2540"))
+                )
+                if (
+                    prev_is_redacted
+                    or prev_is_redacted_colon
+                    or next_is_redacted
+                    or (next_is_at and (saw_redacted or first_colon != -1))
+                ) and not _is_uri_stopper_after_ws(text, after_ws, enc_level):
+                    j = after_ws
+                    continue
+                break
+            if cj == "\\":
+                if has_bs_slash and text.startswith("\\/", j):
+                    if first_slash == -1:
+                        first_slash = j
+                        first_slash_len = 2
+                    j += 2
+                    continue
+                if has_bs_slash and text.startswith("\\\\/", j):
+                    if first_slash == -1:
+                        first_slash = j
+                        first_slash_len = 3
+                    j += 3
+                    continue
+                break
             if cj in _URI_DELIM_STOP:
                 break
             if cj == "%":
@@ -962,10 +1126,54 @@ def _redact_uri_authorities(text: str) -> str:
                     j += 1
                     continue
                 esc = text[j : j + 3].lower()
-                if esc in ("%20", "%09", "%0a", "%0d"):
+                if esc in ("%0a", "%0d"):
+                    break
+                if esc in ("%20", "%09"):
+                    after_ws = _skip_hws_or_enc(text, j, enc_level)
+                    prev_is_redacted = j >= auth_start + 10 and text[j - 10 : j].lower() == "[redacted]"
+                    prev_is_redacted_colon = j >= auth_start + 11 and text[j - 11 : j].lower() == "[redacted]:"
+                    next_is_redacted = _is_redacted_at(text, after_ws)
+                    if prev_is_redacted:
+                        saw_redacted = True
+                    next_is_at = after_ws < n and (
+                        text[after_ws] == "@"
+                        or _match_ci(text, after_ws, "%40")
+                        or (enc_level == 2 and _match_ci(text, after_ws, "%2540"))
+                    )
+                    if (
+                        prev_is_redacted
+                        or prev_is_redacted_colon
+                        or next_is_redacted
+                        or (next_is_at and (saw_redacted or first_colon != -1))
+                    ) and not _is_uri_stopper_after_ws(text, after_ws, enc_level):
+                        j = after_ws
+                        continue
                     break
                 if enc_level == 2 and esc == "%25":
                     esc2 = text[j : j + 5].lower()
+                    if esc2 in ("%250a", "%250d"):
+                        break
+                    if esc2 in ("%2520", "%2509"):
+                        after_ws = _skip_hws_or_enc(text, j, enc_level)
+                        prev_is_redacted = j >= auth_start + 10 and text[j - 10 : j].lower() == "[redacted]"
+                        prev_is_redacted_colon = j >= auth_start + 11 and text[j - 11 : j].lower() == "[redacted]:"
+                        next_is_redacted = _is_redacted_at(text, after_ws)
+                        if prev_is_redacted:
+                            saw_redacted = True
+                        next_is_at = after_ws < n and (
+                            text[after_ws] == "@"
+                            or _match_ci(text, after_ws, "%40")
+                            or _match_ci(text, after_ws, "%2540")
+                        )
+                        if (
+                            prev_is_redacted
+                            or prev_is_redacted_colon
+                            or next_is_redacted
+                            or (next_is_at and (saw_redacted or first_colon != -1))
+                        ) and not _is_uri_stopper_after_ws(text, after_ws, enc_level):
+                            j = after_ws
+                            continue
+                        break
                     if esc2 in ("%253f", "%2523"):
                         first_qh = j
                         break
@@ -1026,43 +1234,37 @@ def _redact_uri_authorities(text: str) -> str:
             if cj in ("?", "#"):
                 first_qh = j
                 break
-            if cj == "@":
-                if first_slash == -1:
-                    last_at_before_slash = j
-                else:
-                    last_at_after_slash = j
-                j += 1
-                continue
-            if cj == "/":
-                if first_slash == -1:
-                    first_slash = j
-                    first_slash_len = 1
-                j += 1
-                continue
-            if cj == ":":
-                if first_slash != -1 and text.startswith("://", j):
-                    first_qh = j
-                    break
-                if first_slash == -1 and first_colon == -1:
-                    first_colon = j
-                    first_colon_len = 1
-                j += 1
-                continue
             j += 1
         tok_end = first_qh if first_qh != -1 else j
 
         redact_end = -1
         if last_at_before_slash != -1:
-            if (
-                is_scheme
-                and last_at_after_slash != -1
-                and first_slash != -1
-                and (last_at_before_slash == auth_start or first_colon != -1)
-            ):
-                redact_end = last_at_after_slash
+            before_at_low = text[auth_start:last_at_before_slash].lower()
+            if last_at_after_slash != -1 and first_slash != -1:
+                if text[last_at_before_slash] == "%":
+                    at_before_len = 5 if _match_ci(text, last_at_before_slash, "%2540") else 3
+                else:
+                    at_before_len = 1
+                after_at_host = text[last_at_before_slash + at_before_len : first_slash]
+                is_real_host_after_at = (
+                    bool(after_at_host)
+                    and ("." in after_at_host or after_at_host.lower() == "localhost")
+                    and first_slash + first_slash_len == last_at_after_slash
+                )
+                if (
+                    is_scheme
+                    and (last_at_before_slash == auth_start or first_colon != -1 or "[redacted]" in before_at_low)
+                    and not (before_at_low == "[redacted]" and is_real_host_after_at)
+                ):
+                    redact_end = last_at_after_slash
+                elif "[redacted]" in before_at_low and not is_real_host_after_at:
+                    redact_end = last_at_after_slash
+                else:
+                    redact_end = last_at_before_slash
             else:
                 redact_end = last_at_before_slash
-        elif is_scheme and last_at_after_slash != -1 and first_slash != -1:
+        elif last_at_after_slash != -1 and first_slash != -1:
+            auth_before_after_at_low = text[auth_start:last_at_after_slash].lower()
             if first_colon != -1:
                 user_part = text[auth_start:first_colon]
                 pw_part = text[first_colon + first_colon_len : first_slash]
@@ -1072,13 +1274,16 @@ def _redact_uri_authorities(text: str) -> str:
                     and bool(_PORT_DIGITS_RE.match(pw_part))
                     and int(pw_part) <= 65535
                     and after_slash_pos == last_at_after_slash
+                    and "[redacted]" not in auth_before_after_at_low
                 )
                 if not is_host_port_at_path:
                     redact_end = last_at_after_slash
             else:
                 before_slash = text[auth_start:first_slash]
                 after_slash_pos = first_slash + first_slash_len
-                if (
+                if "[redacted]" in auth_before_after_at_low or before_slash == "":
+                    redact_end = last_at_after_slash
+                elif (
                     "." not in before_slash
                     and before_slash.lower() != "localhost"
                     and after_slash_pos == last_at_after_slash
@@ -1289,24 +1494,41 @@ def _redact_auth_schemes(text: str) -> str:
 
 
 def _redact_cli_flags(text: str) -> str:
-    if "--" not in text:
-        return text
-    out: list[str] = []
-    n = len(text)
-    i = 0
-    while i < n:
-        m = _CLI_FLAG_RE.search(text, i)
-        if not m:
-            out.append(text[i:])
-            break
-        out.append(text[i : m.end()])
-        _vs, val_end = _scan_secret_value(text, m.end())
-        if val_end > m.end():
-            out.append(_REDACTED)
-            i = val_end
-        else:
-            i = m.end()
-    return "".join(out)
+    if "--" in text:
+        out: list[str] = []
+        n = len(text)
+        i = 0
+        while i < n:
+            m = _CLI_FLAG_RE.search(text, i)
+            if not m:
+                out.append(text[i:])
+                break
+            out.append(text[i : m.end()])
+            _vs, val_end = _scan_secret_value(text, m.end())
+            if val_end > m.end():
+                out.append(_REDACTED)
+                i = val_end
+            else:
+                i = m.end()
+        text = "".join(out)
+    if "-u" in text or "-U" in text or ("--" in text and ("user" in text.lower())):
+        out2: list[str] = []
+        n = len(text)
+        i = 0
+        while i < n:
+            m = _CLI_USER_FLAG_RE.search(text, i)
+            if not m:
+                out2.append(text[i:])
+                break
+            out2.append(text[i : m.end()])
+            vs, val_end = _scan_secret_value(text, m.end())
+            if val_end > m.end() and ":" in text[vs:val_end]:
+                out2.append(_REDACTED)
+                i = val_end
+            else:
+                i = m.end()
+        text = "".join(out2)
+    return text
 
 
 def _extract_kv_key(text: str, sep_pos: int) -> tuple[str, int, bool, bool]:
@@ -1416,6 +1638,7 @@ def _redact_kv_and_query(text: str) -> str:
                 or "=" in raw_val
                 or "@" in raw_val
                 or "//" in raw_val
+                or "\\/" in raw_val
                 or "%3d" in low_val
                 or "%253d" in low_val
                 or "%40" in low_val
@@ -1468,9 +1691,9 @@ def sanitize_diagnostic(text: object) -> str:
     s = _redact_pem(s)
     s = _redact_headers(s)
     s = _redact_uri_authorities(s)
+    s = _redact_cli_flags(s)
     s = _redact_bare_userinfo(s)
     s = _redact_auth_schemes(s)
-    s = _redact_cli_flags(s)
     s = _redact_kv_and_query(s)
     s = _redact_token_prefixes(s)
     return s.strip()
