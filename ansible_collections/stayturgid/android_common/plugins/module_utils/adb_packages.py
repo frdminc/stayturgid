@@ -106,18 +106,26 @@ _PEM_BLOCK_RE = re.compile(
 )
 
 _PPK_HEADER_PREFIX = _join("PuT", "TY-User-Key", "-File-")
+_PPK_PUB_LINES_PREFIX = _join("Public", "-Lines:")
+_PPK_PRIV_LINES_PREFIX = _join("Private", "-Lines:")
+_PPK_MAC_PREFIX = _join("Private", "-MAC:")
 _PPK_FIELD_PREFIXES = (
     _join("Encry", "ption:"),
     _join("Com", "ment:"),
-    _join("Public", "-Lines:"),
-    _join("Private", "-Lines:"),
-    _join("Private", "-MAC:"),
+    _PPK_PUB_LINES_PREFIX,
+    _PPK_PRIV_LINES_PREFIX,
+    _PPK_MAC_PREFIX,
     _join("Key-", "Derivation:"),
     _join("Argon", "2-"),
 )
-_PPK_MAC_PREFIX = _join("Private", "-MAC:")
+_PPK_HEADER_LOW = _PPK_HEADER_PREFIX.lower()
+_PPK_PUB_LINES_LOW = _PPK_PUB_LINES_PREFIX.lower()
+_PPK_PRIV_LINES_LOW = _PPK_PRIV_LINES_PREFIX.lower()
+_PPK_MAC_LOW = _PPK_MAC_PREFIX.lower()
+_PPK_FIELD_PREFIXES_LOW = tuple(p.lower() for p in _PPK_FIELD_PREFIXES)
 _B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
-_LINE_SPLIT_RE = re.compile(r"(\r\n|\r|\n)")
+_PPK_SPLIT_RE = re.compile(r"(\r\n|\r|\n|\\r\\n|\\r|\\n)")
+_PPK_COUNT_RE = re.compile(r"^[ \t]*(\d+)")
 
 # DER/PKCS8 base64 blobs (>= 80 chars). Lookbehind intentionally excludes '=' so
 # assignments like KEY=<blob> are matched.
@@ -130,8 +138,11 @@ _SLACK_WH_RE = re.compile(
     re.IGNORECASE,
 )
 _DISCORD_WH_RE = re.compile(
-    _join("ht", "tps?://(?:(?:ptb|canary)", r"\.)?", "dis", "cord(?:app)?", r"\.com/api(?:/v\d+)?/webhooks/")
-    + r"\d+/[A-Za-z0-9._-]+",
+    r"(?:"
+    + _join("ht", "tps?://(?:(?:ptb|canary)", r"\.)?", "dis", "cord(?:app)?", r"\.com/api(?:/v\d+)?/", "web", "hooks/")
+    + r"|(?:/api|(?<![A-Za-z0-9_/-])api)(?:/v\d+)?/"
+    + _join("web", "hooks/")
+    + r")\d+/[A-Za-z0-9._-]+",
     re.IGNORECASE,
 )
 _PROVIDER_TOK_RE = re.compile(
@@ -160,6 +171,9 @@ _PROVIDER_TOK_RE = re.compile(
     + _join("s", "k_(?:live|test)_[A-Za-z0-9]{16,}")
     + "|"
     + _join("ey", "J[A-Za-z0-9_-]{8,}", r"\.", "ey", "J[A-Za-z0-9_-]{8,}", r"\.[A-Za-z0-9_-]{8,}")
+    + "|"
+    + _join("(?i:AGE-", "SEC", "RET-", "KEY-1)")
+    + r"[0-9A-Za-z]{20,}(?![0-9A-Za-z])"
     + "|"
     + r"[MN][A-Za-z0-9_-]{22,40}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}(?![A-Za-z0-9_-])"
     + r")"
@@ -224,13 +238,15 @@ _HDR_NAME_ALT = "|".join(_HDR_NAME_PARTS)
 _HDR_AUTH_SCHEMES = _join("(?:Bea", "rer|Ba", "sic|To", "ken|Dig", "est)")
 _REDACT_TAG_ESC = re.escape(_REDACT_TAG)
 
+_REDACT_TAG_TAIL_ESC = re.escape(_REDACT_TAG[1:])
+
 # Header rule covers line-start, CR/LF, escaped \r/\n, and quoted curl -H arguments.
 _HDR_RE = re.compile(
     r"(?:^|(?<=[\r\n\"'])|(?<=\\r)|(?<=\\n)|(?<=[ \t]))"
     r"(" + _HDR_NAME_ALT + r")([ \t]*:[ \t]*)"
     r"(?:(" + _HDR_AUTH_SCHEMES + r")[ \t]+)?"
-    r"(" + _REDACT_TAG_ESC + r"[^\s\\;,\"'\r\n}]*"
-    r"|(?:(?!\\[rn])[^\r\n\"';}\]])+)",
+    r"(" + _REDACT_TAG_ESC + r"[^\s\\;,\"'\r\n}\]]*"
+    r"|(?:" + _REDACT_TAG_ESC + r"|\[(?!" + _REDACT_TAG_TAIL_ESC + r")|(?!\\[rn])[^\r\n\"';}\]\[])+)",
     re.IGNORECASE,
 )
 
@@ -240,17 +256,39 @@ _HDR_X_AUTH_NOCOLON_RE = re.compile(
     + _join("x-auth-", "to", "ken")
     + r")([ \t]+)("
     + _REDACT_TAG_ESC
-    + r"[^\s\\;,\"'\r\n]*|[^\s\\;,\"'\]}\r\n]+)",
+    + r"[^\s\\;,\"'\r\n\]]*|[^\s\\;,\"'\]}\r\n]+)",
     re.IGNORECASE,
 )
 
-# CLI basic-auth flag (-u / --user) including spaced, attached, and quoted variants.
+# CLI basic-auth flag (-u / --user) including spaced, attached, quoted, and colon-space variants.
+_CLI_U_SP_TAIL = r"(?!(?:https?://|-))(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`;,&|\r\n\]]+)"
 _CLI_U_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(-u|--us"
     + "er)(?:"
-    + r"(=|[ \t]+)(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\s\"'`;,&|\r\n]*:\"[^\"\r\n]*\"|[^\s\"'`;,&|\r\n]*:'[^'\r\n]*'|[^\s\"'`;,&|\r\n]+))"
-    + r"|(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\s\"'`;,&|\r\n:]+:[^\s\"'`;,&|\r\n]*))"
+    + r"(=|[ \t]+)(?:"
+    + r"\"([^\"\r\n]*)\"(?:(?<=:\")[ \t]+(?P<qtail1>"
+    + _CLI_U_SP_TAIL
+    + r"))?"
+    + r"|'([^'\r\n]*)'(?:(?<=:')[ \t]+(?P<qtail2>"
+    + _CLI_U_SP_TAIL
+    + r"))?"
+    + r"|((?:"
+    + _REDACT_TAG_ESC
+    + r"|[^\s\"'`;,&|\r\n\]:]+)(?::(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[ \t]+"
+    + _CLI_U_SP_TAIL
+    + r"|[^\s\"'`;,&|\r\n\]]*)|[ \t]+:[ \t]+"
+    + _CLI_U_SP_TAIL
+    + r")?"
+    + r"|:(?:[ \t]+"
+    + _CLI_U_SP_TAIL
+    + r"|[^\s\"'`;,&|\r\n\]]+))"
     + r")"
+    + r"|(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\s\"'`;,&|\r\n:\]]+:[^\s\"'`;,&|\r\n\]]*))"
+    + r")"
+)
+_GIT_PUSH_CTX_RE = re.compile(
+    r"(?:^|[\s;&|])git[ \t]+(?:[^\r\n;&|]*[ \t]+)?push[ \t]+(?:--?[A-Za-z0-9-]+(?:=[^\s;&|]+)?[ \t]+)*$",
+    re.IGNORECASE,
 )
 
 _CLI_SECRET_FLAG_RE = re.compile(
@@ -270,7 +308,9 @@ _CLI_SECRET_FLAG_RE = re.compile(
     + _join("sec", "ret")
     + "|"
     + _join("auth-", "to", "ken")
-    + r"))(=|[ \t]+)(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\s\"'`;,&|\r\n]+))",
+    + r"))(=|[ \t]+)(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|("
+    + _REDACT_TAG_ESC
+    + r"|[^\s\"'`;,&|\r\n\]]+))",
     re.IGNORECASE,
 )
 
@@ -287,7 +327,7 @@ _JSON_KV_RE = re.compile(
     + r"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)(?:'|\Z)"
     + r"|("
     + _REDACT_TAG_ESC
-    + r"[^\s\",}\r\n]*|[^\s\",}\]\r\n]+))",
+    + r"[^\s\",}\]\r\n]*|[^\s\",}\]\r\n]+))",
     re.IGNORECASE,
 )
 
@@ -297,7 +337,9 @@ _ENV_KV_RE = re.compile(
     + r")(=)"
     + r"(?:\"([^\"\r\n\\]*(?:\\.[^\"\r\n\\]*)*)(?:\"|\Z)"
     + r"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)(?:'|\Z)"
-    + r"|([^\s\"'`;,&|\r\n]+))",
+    + r"|("
+    + _REDACT_TAG_ESC
+    + r"[^\s\"'`;,&|\r\n\]]*|[^\s\"'`;,&|\r\n]+))",
     re.IGNORECASE,
 )
 
@@ -309,7 +351,7 @@ _YAML_KV_RE = re.compile(
     + r"|'([^'\r\n\\]*(?:\\.[^'\r\n\\]*)*)(?:'|\Z)"
     + r"|("
     + _REDACT_TAG_ESC
-    + r"[^\s#,\r\n}]*|[^\s#,\r\n}\]]+))",
+    + r"[^\s#,\r\n}\]]*|[^\s#,\r\n}\]]+))",
     re.IGNORECASE,
 )
 
@@ -318,7 +360,7 @@ _PROSE_BEARER_RE = re.compile(
     + _HDR_AUTH_SCHEMES
     + r")([ \t]+)("
     + _REDACT_TAG_ESC
-    + r"[^\s\"'`,;)\r\n]*|[^\s\"'`,;)\]}\r\n]+)",
+    + r"[^\s\"'`,;)\]}\r\n]*|[^\s\"'`,;)\]}\r\n]+)",
     re.IGNORECASE,
 )
 
@@ -340,7 +382,7 @@ _PROSE_TOK_EQ_RE = re.compile(
     + r")[ \t]+(?:is|was|equals)[ \t]+)"
     + r"(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|("
     + _REDACT_TAG_ESC
-    + r"[^\s\"'`,;)\r\n]*|[^\s\"'`,;)\]}\r\n]+))",
+    + r"[^\s\"'`,;)\]}\r\n]*|[^\s\"'`,;)\]}\r\n]+))",
     re.IGNORECASE,
 )
 
@@ -360,21 +402,41 @@ _PROSE_TOK_VERB_RE = re.compile(
     + r")[ \t]+)"
     + r"(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|("
     + _REDACT_TAG_ESC
-    + r"[^\s\"'`,;)\r\n]*|[^\s\"'`,;)\]}\r\n]+))",
+    + r"[^\s\"'`,;)\]}\r\n]*|[^\s\"'`,;)\]}\r\n]+))",
     re.IGNORECASE,
 )
 
-_SLASH_ONLY_PW_RE = re.compile(
-    r"(//:)"
-    r"(" + _REDACT_TAG_ESC + r"[^\s/?#\"'`;,<>)\r\n]*|[^\s/?#\"'`;,<>)\]}\r\n]+)"
+_SLASH_PW_STOP_CHARS = frozenset(" \t\r\n\v\f/?#\"'`;,<>)]}")
+_SLASH_PW_ENC_RE = re.compile(
+    r"(//%3[aA]|%2[fF]%2[fF]%3[aA]|//%253[aA]|%252[fF]%252[fF]%253[aA])"
+    r"(?:%20|%2520|%3[aA]|%253[aA]|%2[fF]|%252[fF])*"
+    r"(" + _REDACT_TAG_ESC + r"[^\s/?#\"'`;,<>\r\n\]]*|[^\s/?#\"'`;,<>)\]}\r\n]+)"
 )
+_SLASH_PW_AFTER_RED_RE = re.compile(
+    r"(//" + _REDACT_TAG_ESC + r":[: \t/]*)"
+    r"(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|(" + _REDACT_TAG_ESC + r"[^\s/?#\"'`;,<>\r\n\]]*|[^\s/?#\"'`;,<>)\]}\r\n]+))"
+)
+_PORT_DIGITS_RE = re.compile(r"^[0-9]{1,5}$")
 
-# Cached stop-character matcher for URI authority boundaries.
+# Cached stop-character matchers and smuggling helpers for URI authority boundaries.
 _UI_STOP_RE = re.compile(r"[\s/?#\\<>\"';,()\[\]{}\r\n]")
 _UI_ENC_STOP_RE = re.compile(r"%2[fF]|%3[fF]|%23|%20|%252[fF]|%253[fF]|%2523|%2520")
-_UI_ENC1_DBL_SLASH_RE = re.compile(r"%2[fF]%2[fF]")
-_UI_ENC2_DBL_SLASH_RE = re.compile(r"%252[fF]%252[fF]")
+_UI_DBL_SLASH_RE = re.compile(r"//|%2[fF]%2[fF]|%252[fF]%252[fF]")
+_UI_ENC_COLON_RE = re.compile(r"%3[aA]|%253[aA]")
+_UI_ENC_START_SMUG_RE = re.compile(r"^(?:%20|%2520|=|%3[dD]|%253[dD])")
+_UI_ENC_END_SMUG_RE = re.compile(r"(?:%20|%2520)$")
+_UI_SMUG_SEP_ALT = r"(?:@/|/|@|%40%2[fF]|%2540%252[fF]|%40|%2540|%2[fF]|%252[fF]|[ \t]+)"
+_UI_REDACT_SMUG_PFX_RE = re.compile(r"^(?:" + _REDACT_TAG_ESC + _UI_SMUG_SEP_ALT + r")+")
+_UI_REDACT_SMUG_ANY_RE = re.compile(_REDACT_TAG_ESC + _UI_SMUG_SEP_ALT + r"[^\s/?#\\<>\"';,()\[\]{}\r\n]+$")
+_UI_BARE_AT_SLASH_RE = re.compile(
+    r"(?<!" + _REDACT_TAG_ESC + r")(@/|@%2[fF]|%40/|%40%2[fF]|%2540/|%2540%252[fF])"
+    r"(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|(" + _REDACT_TAG_ESC + r"[^\s/?#\"'`;,<>\r\n\]]*|[^\s/?#\"'`;,<>)\]}\r\n]+))"
+)
+_UI_EQ_DBL_SLASH_RED_RE = re.compile(
+    r"(=//|//=)(" + _REDACT_TAG_ESC + r"(?:[ \t]+" + _REDACT_TAG_ESC + r")*[ \t]+)([^\s/?#\"'`;,<>)\]}\r\n]+)"
+)
 _BARE_STOP_CHARS = frozenset(" \t\r\n\v\f\"'`;,()<>={}[]/")
+_TOKEN_WORD_LOW = _join("to", "ken")
 
 _HDR_HINTS = ("auth", "cook", "api", "tok", "key", "sec", "ovh")
 _KV_HINTS = (
@@ -671,24 +733,83 @@ def _truncate_text(
     return text[:cut] + suffix
 
 
+def _find_ppk_start(line_low: str) -> int:
+    best = -1
+    for pfx in (_PPK_HEADER_LOW, _PPK_PUB_LINES_LOW, _PPK_PRIV_LINES_LOW, _PPK_MAC_LOW):
+        pos = line_low.find(pfx)
+        if pos != -1 and (best == -1 or pos < best):
+            best = pos
+    return best
+
+
+def _parse_ppk_line_count(line_low: str, pfx_len: int) -> int:
+    m = _PPK_COUNT_RE.match(line_low[pfx_len:])
+    if not m:
+        return 0
+    return min(int(m.group(1)), 10000)
+
+
+def _is_ppk_mac_body_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped == _REDACT_TAG:
+        return False
+    if not _B64_LINE_RE.match(stripped):
+        return False
+    return len(stripped) >= 8 or stripped.startswith("AAAA")
+
+
+_PPK_MAC_TAIL_RE = re.compile(r"^(.*[\s\"':=])([A-Za-z0-9+/=_-]{8,}|AAAA[A-Za-z0-9+/=_-]+)$")
+
+
 def _redact_ppk_blocks(text: str) -> str:
-    if _PPK_HEADER_PREFIX not in text:
+    low = text.lower()
+    if (
+        _PPK_HEADER_LOW not in low
+        and _PPK_PUB_LINES_LOW not in low
+        and _PPK_PRIV_LINES_LOW not in low
+        and _PPK_MAC_LOW not in low
+    ):
         return text
-    parts = _LINE_SPLIT_RE.split(text)
+    parts = _PPK_SPLIT_RE.split(text)
     out: List[str] = []
     in_ppk = False
     saw_mac = False
+    remaining_lines = 0
     idx = 0
     total = len(parts)
     while idx < total:
         line = parts[idx]
         delim = parts[idx + 1] if idx + 1 < total else ""
+        line_low = line.lower()
         if not in_ppk:
-            if line.startswith(_PPK_HEADER_PREFIX):
-                in_ppk = True
-                saw_mac = False
-                out.append(_REDACT_TAG)
-                out.append(delim)
+            start_pos = _find_ppk_start(line_low)
+            if start_pos != -1:
+                matched_tail = line_low[start_pos:]
+                if matched_tail.startswith(_PPK_MAC_LOW):
+                    # Headerless MAC-only PPK: also drop contiguous preceding base64 key lines.
+                    while len(out) >= 2 and _is_ppk_mac_body_line(out[-2]):
+                        out.pop()
+                        out.pop()
+                    if len(out) >= 2:
+                        tm = _PPK_MAC_TAIL_RE.match(out[-2])
+                        if tm and tm.group(2) != _REDACT_TAG:
+                            out[-2] = tm.group(1)
+                    if start_pos > 0:
+                        out.append(line[:start_pos])
+                    out.append(_REDACT_TAG)
+                    out.append(delim)
+                else:
+                    in_ppk = True
+                    saw_mac = False
+                    remaining_lines = 0
+                    if matched_tail.startswith(_PPK_PUB_LINES_LOW):
+                        remaining_lines = _parse_ppk_line_count(matched_tail, len(_PPK_PUB_LINES_LOW))
+                    elif matched_tail.startswith(_PPK_PRIV_LINES_LOW):
+                        remaining_lines = _parse_ppk_line_count(matched_tail, len(_PPK_PRIV_LINES_LOW))
+                    if start_pos > 0:
+                        out.append(line[:start_pos])
+                    out.append(_REDACT_TAG)
+                    out.append(delim)
             else:
                 out.append(line)
                 out.append(delim)
@@ -697,33 +818,33 @@ def _redact_ppk_blocks(text: str) -> str:
             if not stripped:
                 in_ppk = False
                 saw_mac = False
+                remaining_lines = 0
                 out.append(line)
                 out.append(delim)
             elif saw_mac:
                 in_ppk = False
                 saw_mac = False
-                out.append(line)
-                out.append(delim)
-            elif line.startswith(_PPK_MAC_PREFIX):
+                remaining_lines = 0
+                continue
+            elif line_low.startswith(_PPK_MAC_LOW):
                 saw_mac = True
-            elif any(line.startswith(pfx) for pfx in _PPK_FIELD_PREFIXES) or _B64_LINE_RE.match(stripped):
+                remaining_lines = 0
+            elif line_low.startswith(_PPK_PUB_LINES_LOW):
+                remaining_lines = _parse_ppk_line_count(line_low, len(_PPK_PUB_LINES_LOW))
+            elif line_low.startswith(_PPK_PRIV_LINES_LOW):
+                remaining_lines = _parse_ppk_line_count(line_low, len(_PPK_PRIV_LINES_LOW))
+            elif any(line_low.startswith(pfx) for pfx in _PPK_FIELD_PREFIXES_LOW):
+                pass
+            elif remaining_lines > 0:
+                remaining_lines -= 1
+            elif _B64_LINE_RE.match(stripped):
                 pass
             else:
                 in_ppk = False
-                out.append(line)
-                out.append(delim)
+                remaining_lines = 0
+                continue
         idx += 2
     return "".join(out)
-
-
-def _find_authority_end(text: str, start: int, encoded: int) -> int:
-    m = _UI_STOP_RE.search(text, start)
-    end = m.start() if m else len(text)
-    if encoded:
-        em = _UI_ENC_STOP_RE.search(text, start, end)
-        if em:
-            end = em.start()
-    return end
 
 
 def _last_match_end(pattern: Pattern[str], text: str, start: int, end: int) -> int:
@@ -741,174 +862,453 @@ def _last_match_end(pattern: Pattern[str], text: str, start: int, end: int) -> i
 def _is_already_redacted_userinfo(span: str) -> bool:
     if span == _REDACT_TAG:
         return True
-    if "%" in span:
-        return span.upper() == "%5B" + _REDACT_TAG[1:-1] + "%5D"
+    if span and span[0] == "%":
+        core = _REDACT_TAG[1:-1]
+        up = span.upper()
+        return up == "%5B" + core + "%5D" or up == "%255B" + core + "%255D"
     return False
 
 
+def _is_enc_slash_or_hash(span_low: str) -> bool:
+    return (
+        "%2f" in span_low
+        or "%252f" in span_low
+        or "%23" in span_low
+        or "%2523" in span_low
+        or "/" in span_low
+        or "#" in span_low
+    )
+
+
 def _redact_userinfo(text: str) -> str:
-    """Linear-time URI userinfo redactor with monotonic floor and cached finds."""
+    """Linear-time URI userinfo redactor with monotonic floor and cached stop searches."""
     n = len(text)
     if n == 0:
         return text
     next_at = text.find("@", 0)
     next_p40 = text.find("%40", 0)
     next_p2540 = text.find("%2540", 0)
-    if next_at == -1 and next_p40 == -1 and next_p2540 == -1:
-        return text
+    if next_at != -1 or next_p40 != -1 or next_p2540 != -1:
+        next_ds = text.find("//", 0)
+        has_slash_colon = "/:" in text
+        has_enc_dbl_slash = False
+        has_enc_colon = False
+        if "%" in text:
+            t_low = text.lower()
+            has_enc_dbl_slash = "%2f%2f" in t_low or "%252f%252f" in t_low
+            has_enc_colon = "%3a" in t_low or "%253a" in t_low
+        has_redact_tag = _REDACT_TAG in text
+        out: List[str] = []
+        out_append = out.append
+        floor = 0
+        cursor = 0
+        stop_pos = -1
+        enc_stop_pos = -1
+        bare_stops = _BARE_STOP_CHARS
+        ui_stop_search = _UI_STOP_RE.search
+        ui_enc_stop_search = _UI_ENC_STOP_RE.search
+        redact_tag = _REDACT_TAG
+        tag_len = len(redact_tag)
+        tag_lens = (tag_len, tag_len + 4, tag_len + 8)
 
-    has_dbl_slash = "//" in text
-    out: List[str] = []
-    floor = 0
-    cursor = 0
-    bare_stops = _BARE_STOP_CHARS
-    ui_stop_search = _UI_STOP_RE.search
-    redact_tag = _REDACT_TAG
+        while True:
+            if next_at != -1 and next_at < cursor:
+                next_at = text.find("@", cursor)
+            if next_p40 != -1 and next_p40 < cursor:
+                next_p40 = text.find("%40", cursor)
+            if next_p2540 != -1 and next_p2540 < cursor:
+                next_p2540 = text.find("%2540", cursor)
 
-    while True:
-        if next_at != -1 and next_at < cursor:
-            next_at = text.find("@", cursor)
-        if next_p40 != -1 and next_p40 < cursor:
-            next_p40 = text.find("%40", cursor)
-        if next_p2540 != -1 and next_p2540 < cursor:
-            next_p2540 = text.find("%2540", cursor)
-
-        at_pos = -1
-        marker = ""
-        enc_level = 0
-        if next_at != -1:
-            at_pos = next_at
-            marker = "@"
+            at_pos = -1
+            marker = ""
             enc_level = 0
-        if next_p40 != -1 and (at_pos == -1 or next_p40 < at_pos):
-            at_pos = next_p40
-            marker = "%40"
-            enc_level = 1
-        if next_p2540 != -1 and (at_pos == -1 or next_p2540 < at_pos):
-            at_pos = next_p2540
-            marker = "%2540"
-            enc_level = 2
-        if at_pos == -1:
-            break
+            if next_at != -1:
+                at_pos = next_at
+                marker = "@"
+                enc_level = 0
+            if next_p40 != -1 and (at_pos == -1 or next_p40 < at_pos):
+                at_pos = next_p40
+                marker = "%40"
+                enc_level = 1
+            if next_p2540 != -1 and (at_pos == -1 or next_p2540 < at_pos):
+                at_pos = next_p2540
+                marker = "%2540"
+                enc_level = 2
+            if at_pos == -1:
+                break
 
-        marker_len = len(marker)
-        after_pos = at_pos + marker_len
+            marker_len = len(marker)
+            after_pos = at_pos + marker_len
 
-        # Fast-skip contiguous '@' with no preceding content since floor.
-        if enc_level == 0 and at_pos == floor:
-            floor_next = after_pos
-            while floor_next < n and text[floor_next] == "@":
-                floor_next += 1
-            out.append(text[floor:floor_next])
-            floor = floor_next
-            cursor = floor_next
-            continue
+            # Fast-skip contiguous '@' with no preceding content since floor.
+            if enc_level == 0 and at_pos == floor:
+                floor_next = after_pos
+                while floor_next < n and text[floor_next] == "@":
+                    floor_next += 1
+                out_append(text[floor:floor_next])
+                floor = floor_next
+                cursor = floor_next
+                continue
 
-        # Extend to the last identical delimiter in the same authority segment
-        # so multi-'@' credentials (or '[REDACTED]@extra@host') redact completely.
-        if enc_level == 0 and after_pos < n and text[after_pos] == "/":
-            auth_end = after_pos
-        else:
-            auth_end = _find_authority_end(text, after_pos, enc_level)
-        if auth_end > after_pos:
-            last_same = text.rfind(marker, after_pos, auth_end)
-            if last_same != -1:
-                at_pos = last_same
-                after_pos = at_pos + marker_len
+            # Extend to the last identical delimiter in the same authority segment
+            # using monotonically cached stop searches so repeated markers stay O(N).
+            if enc_level == 0 and after_pos < n and text[after_pos] == "/":
+                auth_end = after_pos
+                if has_redact_tag and at_pos - tag_len >= floor and text[at_pos - tag_len : at_pos] == redact_tag:
+                    peek_pos = after_pos + 1
+                    if stop_pos < peek_pos:
+                        sm = ui_stop_search(text, peek_pos)
+                        stop_pos = sm.start() if sm else n
+                    if stop_pos > peek_pos:
+                        last_after = text.rfind("@", peek_pos, stop_pos)
+                        if last_after != -1:
+                            at_pos = last_after
+                            after_pos = at_pos + 1
+                            auth_end = stop_pos
+            else:
+                if stop_pos < after_pos:
+                    sm = ui_stop_search(text, after_pos)
+                    stop_pos = sm.start() if sm else n
+                auth_end = stop_pos
+                if enc_level:
+                    if enc_stop_pos < after_pos:
+                        em = ui_enc_stop_search(text, after_pos)
+                        enc_stop_pos = em.start() if em else n
+                    if enc_stop_pos < auth_end:
+                        auth_end = enc_stop_pos
+                if auth_end > after_pos:
+                    last_same = text.rfind(marker, after_pos, auth_end)
+                    if last_same != -1:
+                        at_pos = last_same
+                        after_pos = at_pos + marker_len
 
-        if enc_level == 2:
-            ui_start = _last_match_end(_UI_ENC2_DBL_SLASH_RE, text, floor, at_pos)
-        elif enc_level == 1:
-            ui_start = _last_match_end(_UI_ENC1_DBL_SLASH_RE, text, floor, at_pos)
-        elif has_dbl_slash:
-            ds = text.rfind("//", floor, at_pos)
-            ui_start = ds + 2 if ds != -1 else -1
-        else:
-            ui_start = -1
-
-        handled = False
-        if ui_start != -1:
-            span = text[ui_start:at_pos]
-            if "\r" not in span and "\n" not in span and not _is_already_redacted_userinfo(span):
-                if enc_level > 0:
-                    # Encoded URI authority must not cross an unencoded or encoded stop char.
-                    has_stop = bool(ui_stop_search(span)) or bool(_UI_ENC_STOP_RE.search(span))
-                    if span and not has_stop:
-                        out.append(text[floor:ui_start])
-                        out.append(redact_tag)
-                        out.append(marker)
-                        floor = after_pos
-                        handled = True
+            if has_enc_dbl_slash:
+                ui_start = _last_match_end(_UI_DBL_SLASH_RE, text, floor, at_pos)
+            elif next_ds != -1:
+                if next_ds < floor:
+                    next_ds = text.find("//", floor)
+                if next_ds != -1 and next_ds + 2 <= at_pos:
+                    ds = text.rfind("//", next_ds, at_pos)
+                    ui_start = ds + 2 if ds != -1 else -1
                 else:
-                    # Plain URI authority allows direct userinfo plus bounded
-                    # space/equals/trailing-punctuation cues before '@'.
-                    allow = False
-                    if span == "":
+                    ui_start = -1
+            else:
+                ui_start = -1
+
+            handled = False
+            if ui_start != -1:
+                span = text[ui_start:at_pos]
+                already_red = False
+                if len(span) in tag_lens and span[0] in ("[", "%"):
+                    already_red = _is_already_redacted_userinfo(span)
+                if not already_red and "\r" not in span and "\n" not in span:
+                    if enc_level > 0:
                         allow = False
-                    elif not ui_stop_search(span):
-                        allow = True
-                    elif (
-                        "/" not in span
-                        and "#" not in span
-                        and (
-                            span.startswith(" ")
-                            or span.startswith("=")
-                            or ":" in span
-                            or span.endswith("?. ")
-                            or span.endswith("? ")
-                            or span.endswith(". ")
-                            or (span.endswith(" ") and " " not in span.rstrip(" ") and "\t" not in span.rstrip(" "))
-                            or redact_tag in span
-                        )
-                    ):
-                        if (
-                            not re.search(r"[^ \t][ \t]+[^ \t]+[ \t]+[^ \t]", span)
-                            or span.startswith("=")
-                            or ":" in span
-                        ):
+                        if span:
+                            if has_redact_tag and "[" in span:
+                                smug_m = _UI_REDACT_SMUG_PFX_RE.match(span)
+                                if smug_m:
+                                    tail = span[smug_m.end() :]
+                                    if tail and not ui_stop_search(tail) and not ui_enc_stop_search(tail):
+                                        allow = True
+                            if not allow and not ui_stop_search(span):
+                                if not ui_enc_stop_search(span):
+                                    allow = True
+                                elif not _is_enc_slash_or_hash(span.lower()) and (
+                                    ":" in span
+                                    or (has_enc_colon and bool(_UI_ENC_COLON_RE.search(span)))
+                                    or _UI_ENC_START_SMUG_RE.search(span)
+                                    or _UI_ENC_END_SMUG_RE.search(span)
+                                ):
+                                    allow = True
+                        if allow:
+                            out.append(text[floor:ui_start])
+                            out.append(redact_tag)
+                            out.append(marker)
+                            floor = after_pos
+                            handled = True
+                    else:
+                        allow = False
+                        if span == "":
+                            allow = False
+                        elif not ui_stop_search(span):
                             allow = True
-                    if allow:
-                        out.append(text[floor:ui_start])
-                        out.append(redact_tag)
-                        out.append(marker)
+                        elif has_redact_tag and "[" in span:
+                            smug_m = _UI_REDACT_SMUG_PFX_RE.match(span)
+                            if smug_m:
+                                tail = span[smug_m.end() :]
+                                if tail and not ui_stop_search(tail):
+                                    allow = True
+                            elif redact_tag in span:
+                                smug_any = _UI_REDACT_SMUG_ANY_RE.search(span)
+                                if (
+                                    smug_any
+                                    and "/" not in span[: smug_any.start()]
+                                    and "#" not in span[: smug_any.start()]
+                                ):
+                                    allow = True
+                        if (
+                            not allow
+                            and span
+                            and "/" not in span
+                            and "#" not in span
+                            and (
+                                span.startswith(" ")
+                                or span.startswith("=")
+                                or ":" in span
+                                or span.endswith("?. ")
+                                or span.endswith("? ")
+                                or span.endswith(". ")
+                                or (span.endswith(" ") and " " not in span.rstrip(" ") and "\t" not in span.rstrip(" "))
+                            )
+                        ):
+                            if (
+                                not re.search(r"[^ \t][ \t]+[^ \t]+[ \t]+[^ \t]", span)
+                                or span.startswith("=")
+                                or ":" in span
+                            ):
+                                allow = True
+                        if allow:
+                            out_append(text[floor:ui_start] + redact_tag + marker)
+                            floor = after_pos
+                            handled = True
+
+            # Bare token immediately before '@/' or encoded '%40/' / '%40%2f' / '%2540/' / '%2540%252f'.
+            if not handled and after_pos < n:
+                ch_after = text[after_pos]
+                is_at_slash = ch_after == "/"
+                if not is_at_slash and enc_level and ch_after == "%":
+                    if enc_level == 1:
+                        is_at_slash = after_pos + 3 <= n and text[after_pos + 1] == "2" and text[after_pos + 2] in "fF"
+                    else:
+                        is_at_slash = (
+                            after_pos + 5 <= n
+                            and text[after_pos + 1 : after_pos + 4] == "252"
+                            and text[after_pos + 4] in "fF"
+                        )
+                if is_at_slash:
+                    bare_start = at_pos
+                    while bare_start > floor and text[bare_start - 1] not in bare_stops:
+                        bare_start -= 1
+                    if bare_start < at_pos:
+                        span = text[bare_start:at_pos]
+                        if not (
+                            len(span) in tag_lens and span[0] in ("[", "%") and _is_already_redacted_userinfo(span)
+                        ):
+                            out_append(text[floor:bare_start] + redact_tag + marker)
+                            floor = after_pos
+                            handled = True
+
+            # Bare smuggling after '[REDACTED]' (e.g. '[REDACTED]@tok@host', '[REDACTED] tok@host').
+            if not handled and has_redact_tag and text.find(redact_tag, floor, at_pos) != -1:
+                sm = _UI_REDACT_SMUG_ANY_RE.search(text, floor, at_pos)
+                if sm and "#" not in text[sm.start() : at_pos]:
+                    out_append(text[floor : sm.start()] + redact_tag + marker)
+                    floor = after_pos
+                    handled = True
+
+            # Bare '[REDACTED]@<non-domain-token>' with no preceding '//'.
+            if (
+                not handled
+                and has_redact_tag
+                and enc_level == 0
+                and ui_start == -1
+                and after_pos < n
+                and text[after_pos] != "/"
+                and at_pos - tag_len >= floor
+                and text[at_pos - tag_len : at_pos] == redact_tag
+            ):
+                if stop_pos < after_pos:
+                    sm = ui_stop_search(text, after_pos)
+                    stop_pos = sm.start() if sm else n
+                after_tok = text[after_pos:stop_pos]
+                if after_tok and "." not in after_tok and after_tok.lower() != "localhost" and after_tok != redact_tag:
+                    out_append(text[floor:at_pos])
+                    floor = stop_pos
+                    handled = True
+
+            # Encoded user:pass%40host or user%253apass%2540host without '//'.
+            if not handled and enc_level > 0 and has_enc_colon:
+                bare_start = at_pos
+                while bare_start > floor and text[bare_start - 1] not in bare_stops:
+                    bare_start -= 1
+                if bare_start < at_pos and _UI_ENC_COLON_RE.search(text, bare_start, at_pos):
+                    seg = text[bare_start:at_pos]
+                    if not (
+                        len(seg) in tag_lens and seg[0] in ("[", "%") and _is_already_redacted_userinfo(seg)
+                    ) and not ui_enc_stop_search(seg):
+                        out_append(text[floor:bare_start] + redact_tag + marker)
                         floor = after_pos
                         handled = True
 
-        # Bare token immediately before '@/' (empty host, e.g. tok@/path).
-        if not handled and enc_level == 0 and after_pos < n and text[after_pos] == "/":
-            bare_start = at_pos
-            while bare_start > floor and text[bare_start - 1] not in bare_stops:
-                bare_start -= 1
-            span = text[bare_start:at_pos]
-            if span and not _is_already_redacted_userinfo(span):
-                out.append(text[floor:bare_start])
-                out.append(redact_tag)
-                out.append(marker)
+            # Single-slash empty-user credential '/:<secret>@host'.
+            if not handled and enc_level == 0 and has_slash_colon:
+                ds1 = text.rfind("/:", floor, at_pos)
+                if ds1 != -1 and ds1 + 2 < at_pos:
+                    seg = text[ds1 + 2 : at_pos]
+                    if not (
+                        len(seg) in tag_lens and seg[0] in ("[", "%") and _is_already_redacted_userinfo(seg)
+                    ) and not ui_stop_search(seg):
+                        out_append(text[floor : ds1 + 2] + redact_tag + marker)
+                        floor = after_pos
+                        handled = True
+
+            if not handled:
+                out_append(text[floor:after_pos])
                 floor = after_pos
-                handled = True
+            cursor = floor
 
-        if not handled:
-            out.append(text[floor:after_pos])
-            floor = after_pos
-        cursor = floor
+        if floor != 0:
+            out_append(text[floor:])
+            text = "".join(out)
 
-    if floor == 0:
-        return text
-    out.append(text[floor:])
-    return "".join(out)
+    # Empty-user '@/' / '%40/' / '%2540/' followed directly by a token (lookbehind skips '[REDACTED]@/' for idempotency).
+    need_bare_at_slash = "@/" in text
+    if not need_bare_at_slash and "%" in text:
+        low = text.lower()
+        need_bare_at_slash = "@%2f" in low or "%40/" in low or "%40%2f" in low or "%2540/" in low or "%2540%252f" in low
+    if need_bare_at_slash:
+
+        def _repl_bare_at_slash(m: re.Match[str]) -> str:
+            pfx, dq, sq, unq = m.group(1, 2, 3, 4)
+            if dq is not None:
+                return m.group(0) if dq in ("", _REDACT_TAG) else pfx + '"' + _REDACT_TAG + '"'
+            if sq is not None:
+                return m.group(0) if sq in ("", _REDACT_TAG) else pfx + "'" + _REDACT_TAG + "'"
+            if unq == _REDACT_TAG:
+                return m.group(0)
+            return pfx + _REDACT_TAG
+
+        text = _UI_BARE_AT_SLASH_RE.sub(_repl_bare_at_slash, text)
+
+    if ("=//" in text or "//=" in text) and _REDACT_TAG in text:
+
+        def _repl_eq_dbl_red(m: re.Match[str]) -> str:
+            val = m.group(3)
+            if val == _REDACT_TAG or val.lower() in _PROSE_STOP_WORDS:
+                return m.group(0)
+            return m.group(1) + _REDACT_TAG
+
+        text = _UI_EQ_DBL_SLASH_RED_RE.sub(_repl_eq_dbl_red, text)
+
+    return text
+
+
+def _is_valid_port_text(val: str) -> bool:
+    if not _PORT_DIGITS_RE.match(val):
+        return False
+    port = int(val)
+    return 1 <= port <= 65535
 
 
 def _redact_slash_only_pw(text: str) -> str:
-    if "//:" not in text:
-        return text
+    if "//:" in text:
+        n = len(text)
+        out: List[str] = []
+        floor = 0
+        pos = 0
+        stops = _SLASH_PW_STOP_CHARS
+        redact_tag = _REDACT_TAG
+        tag_len = len(redact_tag)
+        while pos < n:
+            idx = text.find("//:", pos)
+            if idx == -1:
+                break
+            pfx_start = idx + 3
+            p = pfx_start
+            while p < n and text[p] in " \t:/":
+                p += 1
+            replace_start = p
+            # Handle '//:[REDACTED]:<secret>' / '//:[REDACTED]: <secret>' without touching '//:[REDACTED]/path'.
+            if text.startswith(redact_tag, p):
+                after_tag = p + tag_len
+                if after_tag < n and text[after_tag] in ": \t":
+                    q = after_tag
+                    while q < n and text[q] in " \t":
+                        q += 1
+                    if q < n and text[q] == ":":
+                        q += 1
+                        while q < n and text[q] in " \t:/":
+                            q += 1
+                        replace_start = p
+                        p = q
+            if p >= n:
+                pos = p
+                continue
+            ch = text[p]
+            if ch in ('"', "'"):
+                close = text.find(ch, p + 1)
+                if close == -1 or ("\r" in text[p + 1 : close] or "\n" in text[p + 1 : close]):
+                    end = p + 1
+                    while end < n and text[end] not in "\r\n":
+                        end += 1
+                    inner = text[p + 1 : end]
+                    if inner and inner != redact_tag:
+                        out.append(text[floor:replace_start])
+                        out.append(ch + redact_tag)
+                        floor = end
+                    pos = end
+                else:
+                    inner = text[p + 1 : close]
+                    if inner and inner != redact_tag:
+                        out.append(text[floor:replace_start])
+                        out.append(ch + redact_tag + ch)
+                        floor = close + 1
+                    pos = close + 1
+                continue
+            if ch in stops:
+                pos = p + 1
+                continue
+            if text.startswith(redact_tag, p):
+                end = p + tag_len
+                while end < n and text[end] not in stops and text[end] != "]":
+                    end += 1
+                val = text[p:end]
+                if val != redact_tag:
+                    out.append(text[floor:replace_start])
+                    out.append(redact_tag)
+                    floor = end
+                pos = end
+                continue
+            end = p
+            while end < n and text[end] not in stops:
+                end += 1
+            if end > p:
+                out.append(text[floor:replace_start])
+                out.append(redact_tag)
+                floor = end
+            pos = end
+        if floor != 0:
+            out.append(text[floor:])
+            text = "".join(out)
 
-    def _repl(m: re.Match[str]) -> str:
-        val = m.group(2)
-        if val == _REDACT_TAG:
-            return m.group(0)
-        return m.group(1) + _REDACT_TAG
+    if "%" in text:
+        low = text.lower()
+        if "%3a" in low or "%253a" in low:
 
-    return _SLASH_ONLY_PW_RE.sub(_repl, text)
+            def _repl_enc_slash_pw(m: re.Match[str]) -> str:
+                val = m.group(2)
+                if val == _REDACT_TAG:
+                    return m.group(0)
+                return m.group(0)[: m.start(2) - m.start(0)] + _REDACT_TAG
+
+            text = _SLASH_PW_ENC_RE.sub(_repl_enc_slash_pw, text)
+
+    if ("//" + _REDACT_TAG + ":") in text:
+
+        def _repl_after_red(m: re.Match[str]) -> str:
+            pfx, dq, sq, unq = m.group(1), m.group(2), m.group(3), m.group(4)
+            if dq is not None:
+                return m.group(0) if dq in ("", _REDACT_TAG) else pfx + '"' + _REDACT_TAG + '"'
+            if sq is not None:
+                return m.group(0) if sq in ("", _REDACT_TAG) else pfx + "'" + _REDACT_TAG + "'"
+            if unq == _REDACT_TAG or unq.lower() in _SAFE_SCALAR_VALUES or _is_valid_port_text(unq):
+                return m.group(0)
+            return pfx + _REDACT_TAG
+
+        text = _SLASH_PW_AFTER_RED_RE.sub(_repl_after_red, text)
+
+    return text
 
 
 def _redact_header_match(m: re.Match[str]) -> str:
@@ -931,18 +1331,23 @@ def _redact_x_auth_nocolon(m: re.Match[str]) -> str:
 
 
 def _redact_cli_u(m: re.Match[str]) -> str:
-    flag = m.group(1)
-    sep = m.group(2)
+    flag, sep, dq, qtail1, sq, qtail2, unq, dq2, sq2, unq2 = m.group(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
     if sep is not None:
-        dq, sq, unq = m.group(3), m.group(4), m.group(5)
         if dq is not None:
+            if qtail1 is not None:
+                return flag + sep + _REDACT_TAG
             return m.group(0) if dq in ("", _REDACT_TAG) else flag + sep + '"' + _REDACT_TAG + '"'
         if sq is not None:
+            if qtail2 is not None:
+                return flag + sep + _REDACT_TAG
             return m.group(0) if sq in ("", _REDACT_TAG) else flag + sep + "'" + _REDACT_TAG + "'"
         if unq == _REDACT_TAG or (unq.startswith("-") and ":" not in unq):
             return m.group(0)
+        if flag == "-u" and ":" not in unq and '"' not in unq and "'" not in unq:
+            before = m.string[max(0, m.start() - 80) : m.start()]
+            if _GIT_PUSH_CTX_RE.search(before):
+                return m.group(0)
         return flag + sep + _REDACT_TAG
-    dq2, sq2, unq2 = m.group(6), m.group(7), m.group(8)
     if dq2 is not None:
         return m.group(0) if dq2 in ("", _REDACT_TAG) else flag + '"' + _REDACT_TAG + '"'
     if sq2 is not None:
@@ -1070,6 +1475,8 @@ def _redact_prose_bearer(m: re.Match[str]) -> str:
     scheme, sep, val = m.group(1), m.group(2), m.group(3)
     if val == _REDACT_TAG or val.lower() in _PROSE_STOP_WORDS:
         return m.group(0)
+    if scheme == _TOKEN_WORD_LOW and val.isalpha() and val.islower() and len(val) <= 12:
+        return m.group(0)
     return scheme + sep + _REDACT_TAG
 
 
@@ -1155,7 +1562,7 @@ def sanitize_diagnostic(text: Any, max_chars: Optional[int] = _MAX_DIAGNOSTIC_CH
     s_low = s.lower()
     if "slack" in s_low:
         s = _SLACK_WH_RE.sub(_REDACT_TAG, s)
-    if "cord" in s_low:
+    if "cord" in s_low or "hook" in s_low:
         s = _DISCORD_WH_RE.sub(_REDACT_TAG, s)
     s = _PROVIDER_TOK_RE.sub(_REDACT_TAG, s)
 
