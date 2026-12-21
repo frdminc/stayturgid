@@ -1208,3 +1208,285 @@ def test_sanitizer_wave2_linear_time_stress_bombs() -> None:
         assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
         twice = mod._sanitize_diagnostic(once)
         assert twice == once, "%s is not idempotent" % name
+
+
+def test_sanitizer_redacts_standalone_digest_params_and_preserves_benign_prose() -> None:
+    sec = _join("Dyn", "Sec", "9482", "X7Q")
+    sec2 = _join("Sec", "Two", "7788", "Z")
+    red = _join("[", "REDACTED", "]")
+    dred = _join("[", red, "]")
+
+    cases: dict[str, str] = {
+        "digest_resp_dq": _join("Digest ", "response", '="', sec, '"'),
+        "digest_resp_sq": _join("Digest ", "response", "='", sec, "'"),
+        "digest_resp_unquoted": _join("Digest ", "response", "=", sec),
+        "digest_resp_json_esc": _join('{"msg": "Digest ', "response", '=\\"', sec, '\\""}'),
+        "digest_resp_unclosed": _join("Digest ", "response", '="', sec),
+        "digest_resp_esc_quote": _join("Digest ", "response", '="ab\\"cd', sec, '"'),
+        "digest_resp_bws": _join("Digest ", "response", ' = "', sec, '"'),
+        "digest_empty_then_nonce": _join("Digest ", "response", "=, ", "nonce", '="', sec, '"'),
+        "digest_multi_comma": _join(
+            "Digest ",
+            "username",
+            '="alice", realm="api", ',
+            "nonce",
+            '="',
+            sec,
+            '", uri="/v1", ',
+            "response",
+            '="',
+            sec2,
+            '", ',
+            "opaque",
+            '="',
+            sec,
+            '", ',
+            "cnonce",
+            '="',
+            sec2,
+            '", nc=00000001, qop=auth, algorithm=SHA-256',
+        ),
+        "digest_multi_comma_nospace": _join(
+            "Digest ",
+            "username",
+            '="alice",',
+            "nonce",
+            '="',
+            sec,
+            '",',
+            "response",
+            '="',
+            sec2,
+            '",',
+            "opaque",
+            '="',
+            sec,
+            '",',
+            "cnonce",
+            '="',
+            sec2,
+            '"',
+        ),
+        "digest_multi_space": _join(
+            "Digest ",
+            "username",
+            "=alice ",
+            "nonce",
+            "=",
+            sec,
+            " ",
+            "response",
+            "=",
+            sec2,
+            " qop=auth",
+        ),
+        "digest_user_star_unquoted": _join(
+            "Digest ", "username*", "=UTF-8''alice%20", sec, ", ", "response", '="', sec2, '"'
+        ),
+        "digest_user_star_quoted": _join(
+            "Digest ", "username*", "=\"UTF-8''alice%20", sec, '", ', "response", '="', sec2, '"'
+        ),
+        "digest_upper": _join(
+            "DIGEST ",
+            "RESPONSE",
+            '="',
+            sec,
+            '", ',
+            "NONCE",
+            '="',
+            sec2,
+            '", ',
+            "OPAQUE",
+            '="',
+            sec,
+            '", ',
+            "CNONCE",
+            '="',
+            sec2,
+            '", ',
+            "USERNAME",
+            '="',
+            sec,
+            '"',
+        ),
+        "digest_lower": _join("digest ", "response", '="', sec, '"'),
+        "digest_nextnonce_rspauth": _join(
+            "Digest ",
+            "nextnonce",
+            '="',
+            sec,
+            '", ',
+            "rspauth",
+            '="',
+            sec2,
+            '", ',
+            "authzid",
+            '="',
+            sec,
+            '"',
+        ),
+        "digest_midline_hdr": _join(
+            "log ", "Authorization", ": Digest ", "username", '="alice", ', "response", '="', sec, '" ok'
+        ),
+        "digest_param_auth": _join(
+            "authorization", "=Digest ", "response", '="', sec, '", ', "nonce", '="', sec2, '" ok'
+        ),
+        "digest_smug_dred": _join("Digest ", dred, " ", sec),
+        "digest_resp_smug_q": _join("Digest ", "response", '="', dred, " ", sec, '"'),
+        "digest_resp_smug_u": _join("Digest ", "response", "=", red, " ", sec),
+        "digest_resp_red_then_ustar": _join("Digest ", "response", "=", red, " ", "username*", "=UTF-8''", sec),
+        "digest_resp_dred_then_ustar": _join(
+            "Digest ", "response", "=", dred, " ", sec, " ", "username*", "=UTF-8''", sec2
+        ),
+        "digest_resp_then_bearer": _join("Digest ", "response", '="', sec, '" ', "Bearer ", sec2),
+        "digest_raw_token": _join("Digest ", sec),
+        "digest_realm_then_resp": _join('Digest realm="api", ', "response", '="', sec, '"'),
+    }
+    for name, raw in cases.items():
+        out = _assert_sanitized_and_idempotent(raw, [sec, sec2])
+        assert red in out, "%s missing marker: %r" % (name, out)
+        assert "[[" not in out and "]]" not in out, "%s left nested brackets: %r" % (name, out)
+
+    exact_cases: list[tuple[str, str]] = [
+        (_join("Digest ", "response", '="', sec, '"'), 'Digest response="[REDACTED]"'),
+        (_join("Digest ", "response", "=", sec), "Digest response=[REDACTED]"),
+        (
+            _join(
+                'Digest realm="api", ', "nonce", '="', sec, '", ', "response", '="', sec2, '", qop=auth, nc=00000001'
+            ),
+            'Digest realm="api", nonce="[REDACTED]", response="[REDACTED]", qop=auth, nc=00000001',
+        ),
+        (
+            _join("Digest ", "username*", "=UTF-8''alice%20", sec, ", ", "response", '="', sec2, '"'),
+            'Digest username*=[REDACTED], response="[REDACTED]"',
+        ),
+        (
+            _join("log ", "Authorization", ": Digest ", "username", '="alice", ', "response", '="', sec, '" ok'),
+            "log Authorization: [REDACTED] ok",
+        ),
+        (
+            _join("Digest ", "response", '="', sec, '" ', "Bearer ", sec2),
+            'Digest response="[REDACTED]" Bearer [REDACTED]',
+        ),
+    ]
+    for raw, expected in exact_cases:
+        assert _assert_sanitized_and_idempotent(raw, [sec, sec2]) == expected
+
+    benign_digest = [
+        "Digest mismatch",
+        "Digest mismatch.",
+        "Digest format=sha256",
+        "Digest format=sha256, status=ok",
+        "Digest header invalid",
+        "Digest verification failed",
+    ]
+    for benign in benign_digest:
+        assert _assert_sanitized_and_idempotent(benign) == benign
+
+
+def test_sanitizer_closes_enc2_userinfo_pw_and_preserves_prose_bearer() -> None:
+    sec = _join("Dyn", "Sec", "9482", "X7Q")
+    sec_lower = _join("dyn", "sec", "lower", "only")
+    red = _join("[", "REDACTED", "]")
+    dred = _join("[", red, "]")
+
+    enc_cases: dict[str, str] = {
+        "enc2_uri_lower": _join("https%253a%252f%252f", "alice", "%253a", sec, "%2540example.com%252fa"),
+        "enc2_uri_upper": _join("https%253A%252F%252F", "alice", "%253A", sec, "%2540example.com%252Fa"),
+        "enc2_raw_scheme": _join("https://", "alice", "%253a", sec, "%2540example.com/a"),
+        "enc2_raw_scheme_upper": _join("https://", "alice", "%253A", sec, "%2540example.com/a"),
+        "enc2_enc1_scheme": _join("https%3a%2f%2f", "alice", "%253a", sec, "%2540example.com%2fa"),
+        "enc2_enc1_scheme_upper": _join("https%3A%2F%2F", "alice", "%253A", sec, "%2540example.com%2Fa"),
+        "enc2_mixed_slash": _join("https%253a//", "alice", "%253a", sec, "%2540example.com/a"),
+        "enc2_bare_lower": _join("alice", "%253a", sec, "%2540example.com"),
+        "enc2_bare_upper": _join("alice", "%253A", sec, "%2540example.com"),
+        "enc2_bare_path_lower": _join("alice", "%253a", sec, "%2540example.com%252fa"),
+        "enc2_bare_path_upper": _join("alice", "%253A", sec, "%2540example.com%252Fa"),
+        "enc2_bare_empty_user": _join("%253a", sec, "%2540example.com"),
+        "enc2_bare_empty_user_upper": _join("%253A", sec, "%2540example.com"),
+        "enc2_bare_after_enc2_eq": _join("url%253d", "alice", "%253a", sec, "%2540example.com"),
+        "enc2_bare_after_enc2_sp": _join("msg%2520", "alice", "%253a", sec, "%2540example.com"),
+        "enc2_bare_colon_slash": _join("%253a%252f", sec, "%2540example.com"),
+        "enc2_bare_no_host": _join("alice", "%253a", sec, "%2540"),
+        "enc1_bare_lower": _join("alice", "%3a", sec, "%40example.com"),
+        "enc1_bare_upper": _join("alice", "%3A", sec, "%40example.com"),
+        "enc2_raw_colon_enc2_at": _join("alice", ":", sec, "%2540example.com"),
+        "enc2_colon_raw_at": _join("alice", "%253a", sec, "@example.com"),
+        "bearer_token_sec": _join("bearer ", "token ", sec),
+        "bearer_token_lower_sec": _join("bearer ", "token ", sec_lower),
+        "bearer_token_smug": _join("bearer ", "token ", dred, " ", sec),
+        "bearer_token_eq": _join("bearer ", "token=", sec),
+        "bearer_of_sec": _join("bearer ", "of ", sec),
+        "bearer_lower_sec": _join("bearer ", sec_lower),
+    }
+    for name, raw in enc_cases.items():
+        out = _assert_sanitized_and_idempotent(raw, [sec, sec_lower])
+        assert red in out, "%s missing marker: %r" % (name, out)
+
+    benign_cases = [
+        "the bearer of good news arrived",
+        "the bearer token good news arrived",
+        "the bearer token is missing",
+        "missing bearer token",
+        "Bearer of good news",
+        "rate limit token bucket exhausted",
+        "mailto%3Aalice%40example.com",
+        "mailto%253Aalice%2540example.com",
+        "https%3A%2F%2Fexample.com%2F%40alice",
+        "https%253A%252F%252Fexample.com%252F%2540alice",
+        "https%253A%252F%252Fexample.com%253A8080%252F%2540alice",
+        "https%253A%252F%252Fexample.com%253Femail%253Dalice%2540example.com",
+        "git%40github.com%3Aorg%2Frepo.git",
+        "time%3A12%3A30%20alice%40example.com",
+        "msg%253Dalice%2540example.com",
+    ]
+    for benign in benign_cases:
+        assert _assert_sanitized_and_idempotent(benign) == benign
+
+
+def test_sanitizer_wave3_ansi_and_linear_timing() -> None:
+    ansi_vectors: dict[str, str] = {
+        "sgr": "\x1b[31mhi\x1b[0m",
+        "csi_priv": "\x1b[?25lhi\x1b[?25h",
+        "csi_tilde": "\x1b[1;5Chi",
+        "csi_c1": "\x9b31mhi\x9b0m",
+        "osc_bel": "\x1b]0;title\x07hi",
+        "osc_st": "\x1b]52;c;abc\x1b\\hi",
+        "osc_c1_st": "\x1b]0;title\x9chi",
+        "osc_c1": "\x9d0;title\x07hi",
+        "dcs": "\x1bPqdata\x1b\\hi",
+        "dcs_c1": "\x90qdata\x9chi",
+        "sos": "\x1bXdata\x1b\\hi",
+        "sos_c1": "\x98data\x9chi",
+        "pm": "\x1b^data\x1b\\hi",
+        "pm_c1": "\x9edata\x9chi",
+        "apc": "\x1b_data\x1b\\hi",
+        "apc_c1": "\x9fdata\x9chi",
+        "esc_charset": "\x1b(Bhi",
+        "esc_charset_alt": "\x1b)0hi",
+        "esc_2char": "\x1bMhi",
+        "cr_bare": "a\rbhi",
+        "nul_bs": "a\x00\x08\x7fhi",
+        "bidi_rlo": "\u202ehi\u202c",
+        "zwsp": "\u200bhi",
+        "ls_ps": "a\u2028b\u2029hi",
+    }
+    for name, raw in ansi_vectors.items():
+        out = _assert_sanitized_and_idempotent(raw)
+        assert out.replace("hi", "").replace("a", "").replace("b", "") == "", "%s leaked ctrl: %r" % (name, out)
+
+    bombs: dict[str, str] = {
+        "50k_digest_kv": "Digest " + ("a=1, " * 10000),
+        "50k_digest_resp_rep": "Digest " + ("response=x " * 4500),
+        "50k_digest_unclosed": 'Digest response="' + ("a" * 50000),
+        "50k_digest_resp_lbrack": "Digest response=" + ("[" * 50000),
+        "50k_pct_at": "a%2540" * 8000,
+        "50k_pct_colon_at": ":%2540" + ("a%2540" * 8000),
+        "50k_pct_mixed_bomb": ("%253a" * 5000) + ("%2540" * 5000),
+    }
+    for name, payload in bombs.items():
+        t0 = time.perf_counter()
+        once = mod._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
+        assert mod._sanitize_diagnostic(once) == once, "%s is not idempotent" % name
