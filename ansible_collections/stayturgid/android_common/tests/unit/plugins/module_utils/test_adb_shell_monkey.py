@@ -359,6 +359,81 @@ def _secret_cases() -> list[tuple[str, str, str]]:
         ("adb_pair", _join("adb pa", "ir 192.0.2.1:37001 ", "123456"), "123456"),
         ("kv_encoded_key", _join("pass%77ord=", pw), pw),
         ("kv_bearer_plus", _join("auth=", "Bea", "rer+", tok), tok),
+        (
+            "uri_comma_cred_cred",
+            _join("https", "://", "u1", ":", pw, "@", "a.example", ",https", "://", "u2", ":", tok, "@", "b.example"),
+            tok,
+        ),
+        (
+            "uri_semi_cred_cred",
+            _join("https", "://", "u1", ":", pw, "@", "a.example", ";https", "://", "u2", ":", tok, "@", "b.example"),
+            tok,
+        ),
+        ("at_slash_bare_num_host", _join("https", "://", "usr", ":1234", "/@", "bare", "/a"), "1234"),
+        ("at_slash_bare_num_only", _join("https", "://", "usr", ":1234", "/@"), "1234"),
+        ("at_slash_bare_num_slash", _join("https", "://", "usr", ":1234", "/@", "/a"), "1234"),
+        ("at_slash_bare_raw", _join("usr", ":", pw, "/@", "host.example"), pw),
+        ("at_slash_bare_enc", _join("next=", "usr%3A", pw, "%2F%40", "host.example"), pw),
+        ("at_slash_bare_dbl", _join("//", "usr", ":1234", "/@", "bare"), "1234"),
+        ("matrix_jsess", _join("https://app.example/app", ";jsess", "ionid=", tok), tok),
+        ("matrix_jsess_bare", _join("/app", ";JSESS", "IONID=", tok), tok),
+        ("matrix_jsess_enc", _join("/app", "%3Bjsess", "ionid%3D", tok), tok),
+        ("matrix_phpsess", _join("/app", ";php", "sessid=", tok), tok),
+        ("bare_pct23_id", _join("%23id", "_tok", "en%3D", tok), tok),
+        ("bare_pct2523_id", _join("%2523id", "_tok", "en%253D", tok), tok),
+        ("bare_pct23_id_pair", _join("%23id", "_tok", "en%3D", tok, "%26other%3D1"), tok),
+        ("bare_pct2523_id_pair", _join("%2523id", "_tok", "en%253D", tok, "%2526other%253D1"), tok),
+        ("bare_pct23_id_multi", _join("%23id", "_tok", "en%3D", tok, "%23access", "_tok", "en%3D", pw), pw),
+        ("bare_pct23_next", _join("https://app.example/cb", "%23id", "_tok", "en%3D", tok), tok),
+        ("bare_pct23_q", _join("next=", "%23id", "_tok", "en%3D", tok), tok),
+        ("bare_pct23_id_eq_val", _join("%23id", "_tok", "en%3D", tok, "%3D", pw), pw),
+        ("bare_pct3f_key", _join("next%3Dhttps%3A%2F%2Fapp.example%2Fcb%3F", "ke", "y%3D", tok), tok),
+        ("auth_quoted_custom", _join("Auth", "orization: ", '"Cus', "tom ", tok, '"'), tok),
+        ("auth_json_plain", _join('{"Auth', 'orization": ', '"Cus', "tom ", tok, '", "ok": 1}'), tok),
+        ("auth_json_esc", _join('{\\"Auth', 'orization\\": ', '\\"Cus', "tom ", tok, '\\"}'), tok),
+        ("auth_json_single", _join("{'Auth", "orization': ", "'Cus", "tom ", tok, "'}"), tok),
+        ("auth_json_inner_esc", _join('{"Auth', 'orization": ', '"Cus', 'tom \\"a\\" ', tok, '", "ok": 1}'), tok),
+        ("auth_json_nested", _join('{"msg": "{\\"Auth', 'orization\\": ', '\\"Bea', "rer ", tok, '\\"}"}'), tok),
+        ("auth_json_unterm", _join('{"Auth', 'orization": ', '"Cus', "tom ", tok), tok),
+        ("red_smug_json_auth", _join('{"Auth', 'orization": ', '"[REDACTED] ', tok, '"}'), tok),
+        ("red_smug_json_auth_b", _join('{"Auth', 'orization": ', '"Bea', "rer [REDACTED] ", tok, '"}'), tok),
+        ("red_smug_json_auth_q", _join('{"Auth', 'orization": ', '"\\"[REDACTED]\\" ', tok, '"}'), tok),
+        ("red_smug_json_auth_after", _join('{"Auth', 'orization": ', '"[REDACTED]" ', tok, ', "ok": 1}'), tok),
+        (
+            "red_smug_json_auth_esc",
+            _join('{\\"Auth', 'orization\\": ', '\\"[REDACTED] ', tok, '\\", \\"ok\\": 1}'),
+            tok,
+        ),
+        ("red_smug_json_unq_after", _join('{"Auth', 'orization": ', "[REDACTED] ", tok, ', "ok": 1}'), tok),
+        ("red_smug_dbl_brack", _join("[[REDACTED]] ", "tok", "en=", tok), tok),
+        ("red_smug_auth_quote", _join("Auth", "orization: ", '"[REDACTED]" ', tok), tok),
+        ("red_smug_scheme", _join("[REDACTED]", "://", pw, "@", "evil.example"), pw),
+        ("red_smug_dbl_slash_slash", _join("url=//", "[REDACTED]/", pw, "@", "evil.example"), pw),
+        ("red_smug_dbl_slash_bare", _join("//", "[REDACTED]:", pw, "@", "evil.example"), pw),
+        ("red_smug_dbl_slash_bare_sl", _join("//", "[REDACTED]/", pw, "@", "evil.example"), pw),
+        ("red_smug_dbl_slash_bare_at", _join("//", "[REDACTED]@", pw, "@", "evil.example"), pw),
+        ("red_smug_dbl_slash_https_sl", _join("https", "://", "[REDACTED]/", pw, "@", "evil.example"), pw),
+        ("red_smug_next_at_pct", _join("next=", "https%3A%2F%2F%5BREDACTED%5D%40", pw, "%40evil.example"), pw),
+        ("red_smug_next_at_bare_pct", _join("next=", "%5BREDACTED%5D%40", pw, "%40evil.example"), pw),
+        ("red_smug_next_at_bare", _join("next=", "[REDACTED]@", pw, "@", "evil.example"), pw),
+        ("red_smug_next_at_colon", _join("next=", "[REDACTED]:", pw, "@", "evil.example"), pw),
+        ("red_smug_next_at_slash", _join("next=", "[REDACTED]/", pw, "@", "evil.example"), pw),
+        (
+            "red_smug_next_at_url_pct",
+            _join("https://app.example/cb?next=", "%5BREDACTED%5D%40", pw, "%40evil.example"),
+            pw,
+        ),
+        ("red_smug_next_at_url_raw", _join("https://app.example/cb?next=", "[REDACTED]@", pw, "@", "evil.example"), pw),
+        ("red_smug_next_at_sl_pct", _join("next=", "https%3A%2F%2F%5BREDACTED%5D%2F", pw, "%40evil.example"), pw),
+        (
+            "red_smug_next_at_dbl_pct",
+            _join("next=", "https%253A%252F%252F%255BREDACTED%255D%2540", pw, "%2540evil.example"),
+            pw,
+        ),
+        ("red_smug_next_at_bare_dbl", _join("next=", "%255BREDACTED%255D%2540", pw, "%2540evil.example"), pw),
+        ("red_smug_pct23_id", _join("%23id", "_tok", "en%3D", "%5BREDACTED%5D", tok), tok),
+        ("red_smug_pct23_id_raw", _join("%23id", "_tok", "en%3D", "[REDACTED]", tok), tok),
+        ("eq_dbl_slash_bare_tok", _join("tok", "en=//", tok), tok),
     ]
 
 
@@ -369,6 +444,8 @@ def test_sanitizer_redacts_all_secret_patterns_and_is_idempotent():
         out = adb_shell.sanitize_diagnostic(raw)
         assert secret not in out, f"{name}: leaked secret fragment in {out!r}"
         assert "[REDACTED]" in out, f"{name}: missing redaction marker in {out!r}"
+        if "]]" not in raw:
+            assert "]]" not in out, f"{name}: unexpected double closing bracket in {out!r}"
         assert adb_shell.sanitize_diagnostic(out) == out, f"{name}: not idempotent"
 
 
@@ -431,6 +508,16 @@ def test_sanitizer_preserves_benign_strings():
         "https://example.com/search?q=100%25+pure&next=%2Fdashboard",
         "https://example.com/login?next=https%3A%2F%2Fexample.com%2Fhome",
         "invalid token: please retry",
+        "http://[::1]:8080/@alice/repo",
+        "http://intranet:8080/users/alice@example.com",
+        _join('{"Auth', 'orization": "[REDACTED]", "ok": 1}'),
+        _join('{"Auth', 'orization": "Bea', 'rer [REDACTED]", "ok": 1}'),
+        _join('{"Auth', 'orization": [REDACTED], "ok": 1}'),
+        _join("https://app.example/cb?next=", "[REDACTED]@evil.example"),
+        _join("https://app.example/cb?next=", "%5BREDACTED%5D%40evil.example"),
+        _join("%23id", "_tok", "en%3D[REDACTED]"),
+        "foo%3Dbar%26baz%3Dqux",
+        "https://example.com/login?next=https%3A%2F%2Fexample.com%2Fsearch%3Ftoken_count%3D42",
     ]
     for s in benign:
         assert adb_shell.sanitize_diagnostic(s) == s
@@ -458,6 +545,13 @@ def test_sanitizer_adversarial_linear_time_under_100ms():
         ("bidi_ctrl_60k", "\u202e\u200b\u2028\x85" * 15000),
         ("uri_redacted_smuggle_65k", "https://[REDACTED]:" + "a" * 65000 + "@h"),
         ("eq_slash_60k", "url=//" + "a/" * 30000),
+        ("auth_json_unterm_50k", _join('{"Auth', 'orization": "') + "a" * 50000),
+        ("auth_json_esc_50k", _join('{\\"Auth', 'orization\\": \\"') + '\\\\\\"' * 8000 + '\\"}'),
+        ("bare_slash_at_50k", "a:" * 25000 + "/@h"),
+        ("red_smug_50k", "[REDACTED]:" * 4500 + "@h"),
+        ("pct3d_50k", "a%3D1%26" * 6250),
+        ("pct253d_50k", "%2523id_token%253D" * 2700),
+        ("dbl_slash_50k", "//a@b " * 8333),
     ]
     assert len(adversarial) >= 18
     for name, payload in adversarial:
