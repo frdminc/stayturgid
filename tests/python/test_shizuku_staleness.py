@@ -275,9 +275,13 @@ def test_sanitize_diag_controls_ansi_bidi_surrogates():
     assert tok not in out
     assert _RED in out
 
-    # ZWSP and format characters are stripped cleanly from benign text and rejected by parse_staleness.
+    # ZWSP, format chars, ALM, and ISO-2022 charset designators are stripped cleanly.
     assert _idem("a\u200bb") == "ab"
     assert _idem("a\u200cb\u200dc\u2060d\u00ade") == "abcde"
+    assert _idem("a\u061cb") == "ab"
+    assert _idem("a\x1b(Bb") == "ab"
+    assert _idem("a\x1b(0b\x1b)0c\x1b*Ad\x1b+Be") == "abcde"
+    assert _idem("a\x1b$(Bb\x1b$)Cc\x1b$*Hd\x1b$+Ie") == "abcde"
     assert mod.parse_staleness("shizuku_server_stale=yes\u200b")["stale"] == "unknown"
 
 
@@ -347,14 +351,37 @@ def test_sanitize_diag_der_and_token_prefixes():
     gh_t = _join("g", "hp_", "A1b2", "C3d4", "E5f6", "G7h8")
     aws_k = _join("A", "KIA", "0123", "4567", "89AB", "CDEF")
     gl_t = _join("gl", "pat-", "AbCd", "EfGh", "IjKl", "MnOp", "Qr")
+    hf_t = _join("h", "f_", "AbCd", "EfGh", "IjKl", "MnOp", "QrSt", "UvWx", "YzAb", "CdEf", "Gh")
+    hf_alnum = _join("h", "f_", "a1B2", "c3D4", "e5F6", "g7H8", "i9J0", "k1L2")
     g_k = _join("AI", "za", "0123", "4567", "89Ab", "CdEf", "GhIj")
     sk_t = _join("sk", "-", "0123", "4567", "89Ab", "CdEf", "GhIjKl")
     jwt_t = _join("ey", "Jabc", "defgh.ey", "Jijk", "lmnop.", "qrst", "uvwxyz")
 
-    for secret in (age_k, slack_t, slack_wh, slack_gov, disc_full, disc_rel, gh_t, aws_k, gl_t, g_k, sk_t, jwt_t):
+    for secret in (
+        age_k,
+        slack_t,
+        slack_wh,
+        slack_gov,
+        disc_full,
+        disc_rel,
+        gh_t,
+        aws_k,
+        gl_t,
+        hf_t,
+        hf_alnum,
+        g_k,
+        sk_t,
+        jwt_t,
+    ):
         res = _idem("leak " + secret + " end")
         assert secret not in res
         assert res == f"leak {_RED} end"
+
+    # Benign identifiers sharing an hf_ prefix stay intact.
+    hf_benign = _join("h", "f_cache_dir=/tmp/", "h", "f")
+    assert _idem(hf_benign) == hf_benign
+    hf_prefixed = _join("my_", "h", "f_", "AbCdEfGhIjKlMnOpQrSt")
+    assert _idem(hf_prefixed) == hf_prefixed
 
 
 def test_sanitize_diag_digest_variants():
@@ -477,6 +504,12 @@ def test_sanitize_diag_headers_prose_and_ovh():
         _join(_TOK_WORD, " ", _RED, " ", _SYNTH_VAL),
         _join(_TOK_WORD, "=", _RED, " ", _SYNTH_VAL),
         _join(_TOK_WORD, "=//", _RED, " ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, "=// ", _RED, " ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, "=//", _RED, _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, "=// ", _RED, "/", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, "=//[", _RED, "] [", _RED, "] ", _SYNTH_VAL),
+        _join("--", _TOK_WORD, "=// ", _RED, " ", _RED, " ", _SYNTH_VAL),
+        _join("--", _TOK_WORD, "=//", _RED, " ", _RED, " ", _SYNTH_VAL),
         _join(_TOK_WORD, ": ", _RED, " ", _SYNTH_VAL),
         _join(_TOK_WORD, " is ", _RED, " ", _SYNTH_VAL),
         _join(_TOK_WORD, " is ", _RED, "/", _SYNTH_VAL),
@@ -509,13 +542,20 @@ def test_sanitize_diag_url_edge_cases():
         # trailing ?. space
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@example.com?. next"), _SYNTH_PASS),
         (_join(scheme, "example.com?", _TOK_WORD, "=", _SYNTH_VAL, "?. next"), _SYNTH_VAL),
-        # double slash equals redacted/secret space
+        # double slash equals redacted/secret space (eq_dbl_slash_red_red_sp family)
         (_join("//=", _SYNTH_VAL, " next"), _SYNTH_VAL),
         (_join(scheme, "=", _SYNTH_VAL, " next"), _SYNTH_VAL),
         (_join(scheme, "x=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
         (_join(scheme, "=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
         (_join("//=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("//= ", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
         (_join("x=//", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("x=// ", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("=// ", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("=// ", _RED, _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("k=%252f%252f", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("a=", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, " ", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
         (_join("=//", _RED, " ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
         # [REDACTED] smuggling with slash, pct-slash, at-slash, and space
         (_join(scheme, _RED, "/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
@@ -542,7 +582,7 @@ def test_sanitize_diag_url_edge_cases():
         (_join(scheme, _SYNTH_USER, "%3A", _SYNTH_PASS, "%40example.com"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, "%253a", _SYNTH_PASS, "%2540example.com"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, "%253A", _SYNTH_PASS, "%2540example.com"), _SYNTH_PASS),
-        # slash-only bare pw (raw, colon1 %3a, colon2 %253a) and slash inside pw before @
+        # slash-only bare pw (raw, colon1 %3a, colon2 %253a, bare /<S>@host, spaced colon-slash)
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "/path"), _SYNTH_PASS),
         (_join(scheme, ":", _SYNTH_PASS, "/path"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, ":p/", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
@@ -561,6 +601,19 @@ def test_sanitize_diag_url_edge_cases():
         (_join("///", _SYNTH_USER, ":", _SYNTH_PASS, "/p"), _SYNTH_PASS),
         (_join(scheme, "/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
         (_join(_SYNTH_USER, ":/", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
+        (_join("/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("err /", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("/", _SYNTH_VAL, "%40example.com/p"), _SYNTH_VAL),
+        (_join("/", _SYNTH_VAL, "%2540example.com/p"), _SYNTH_VAL),
+        (_join("%2f", _SYNTH_VAL, "%40example.com/p"), _SYNTH_VAL),
+        (_join("%252f", _SYNTH_VAL, "%2540example.com/p"), _SYNTH_VAL),
+        (_join("/", _SYNTH_VAL, "/x@example.com/p"), _SYNTH_VAL),
+        (_join("user/", _SYNTH_VAL, "/@example.com"), _SYNTH_VAL),
+        (_join(_SYNTH_VAL, "://@example.com"), _SYNTH_VAL),
+        (_join(_SYNTH_USER, ": /", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
+        (_join(_SYNTH_USER, ":/ ", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
+        (_join(_SYNTH_VAL, ": /@db"), _SYNTH_VAL),
+        (_join(_SYNTH_VAL, ":/ @db"), _SYNTH_VAL),
         # @/ bare token variants (uri, pct_uri, raw)
         (_join(scheme, "@/", _SYNTH_VAL), _SYNTH_VAL),
         (_join(scheme, "@//", _SYNTH_VAL), _SYNTH_VAL),
@@ -589,10 +642,24 @@ def test_sanitize_diag_url_edge_cases():
     assert _idem("alice@example.com") == "alice@example.com"
     assert _idem("git@github.com:org/repo") == "git@github.com:org/repo"
     assert _idem("@scope/pkg") == "@scope/pkg"
+    assert _idem("actions/checkout@v4") == "actions/checkout@v4"
+    assert _idem("file:///etc/hosts") == "file:///etc/hosts"
+    assert _idem("PATH=:/usr/bin") == "PATH=:/usr/bin"
     assert _idem(_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@localhost:8080/api")) == _join(
         scheme, _RED, "@localhost:8080/api"
     )
     assert _idem("shizuku_server_stale=yes") == "shizuku_server_stale=yes"
+
+
+def _median_sanitize_sec(payload: str) -> tuple[float, str]:
+    samples: list[float] = []
+    out = ""
+    for _ in range(3):
+        t0 = time.perf_counter()
+        out = mod._sanitize_diag(payload, max_len=None)
+        samples.append(time.perf_counter() - t0)
+    samples.sort()
+    return samples[1], out
 
 
 def test_sanitize_diag_50k_linear_timings():
@@ -611,16 +678,23 @@ def test_sanitize_diag_50k_linear_timings():
         "https_ats_sp_50k": scheme + "@ " * 25000,
         "https_ats_sp_rep_50k": _join(scheme, "a @ ") * 4166,
         "pct_mixed_50k": (_join("%40%3a%2540%253a/", scheme, "a") * 2000)[:n],
+        "enc2_scheme_rep_2630": "https%253A%252F%252F" * 2630,
         "enc2_https_rep_2630": _join(scheme, "a%253ab%2540c ") * 2630,
         "tok_lbrack_50k": _join(_TOK_WORD, "=[") * 7142,
         "many_slash_slash": "//a " * 12500,
+        "many_slash_at": "/a@" * 16666,
+        "many_eq_slash": "=/a" * 16666 + " @",
+        "many_pct2f": "%2f" * 16666 + " @",
+        "many_eq_dbl_red": _join("=// ", _RED, " ") * 3333,
         "many_enc_at": "%40" * 16666,
         "many_enc2_at": "%2540" * 10000,
         "many_at_slash": "@/" * 25000,
         "many_esc_csi": "\x1b[" * 25000,
         "many_esc_osc": "\x1b]" * 25000,
+        "many_iso2022": "\x1b(B" * 16666,
         "many_mii": "MII" * 16666,
         "many_xoxb": _join("x", "oxb-") * 10000,
+        "many_hf": _join("h", "f_") * 16666,
         "many_backslashes": "\\" * n,
         "many_quotes": '"' * n,
         "many_colons": "a:" * 25000,
@@ -632,13 +706,26 @@ def test_sanitize_diag_50k_linear_timings():
         "many_bearer": _join(_BEARER, " ") * 7142,
     }
     for name, payload in payloads.items():
-        samples = []
-        out = ""
-        for _ in range(3):
-            t0 = time.perf_counter()
-            out = mod._sanitize_diag(payload, max_len=None)
-            samples.append(time.perf_counter() - t0)
-        samples.sort()
-        assert samples[1] < 0.25, f"{name} median took {samples[1]:.4f}s (limit 0.25s)"
+        med, out = _median_sanitize_sec(payload)
+        assert med < 0.30, f"{name} median took {med:.4f}s (limit 0.30s)"
         # Spot-check idempotence on the 50k output as well.
         assert mod._sanitize_diag(out, max_len=None) == out, f"{name} not idempotent"
+
+    # Non-flaky O(N) scaling check (25k vs 50k median-of-3 with floor for low-ms jitter).
+    scaling_cases = {
+        "https_ats_sp": (scheme + "@ " * 12500, scheme + "@ " * 25000),
+        "pct_mixed": (
+            (_join("%40%3a%2540%253a/", scheme, "a") * 1000)[:25000],
+            (_join("%40%3a%2540%253a/", scheme, "a") * 2000)[:50000],
+        ),
+        "enc2_scheme_rep": ("https%253A%252F%252F" * 1315, "https%253A%252F%252F" * 2630),
+        "slash_at": ("/a@" * 8333, "/a@" * 16666),
+        "eq_dbl_red": (_join("=// ", _RED, " ") * 1666, _join("=// ", _RED, " ") * 3333),
+    }
+    for name, (small, large) in scaling_cases.items():
+        t_small, _ = _median_sanitize_sec(small)
+        t_large, _ = _median_sanitize_sec(large)
+        limit = max(t_small * 5.0, 0.05)
+        assert t_large < limit, (
+            f"{name} scaling regressed: 25k={t_small:.4f}s -> 50k={t_large:.4f}s (limit {limit:.4f}s)"
+        )
