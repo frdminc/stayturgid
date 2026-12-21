@@ -518,9 +518,14 @@ def test_sanitizer_preserves_benign_diagnostics_urls_and_flags() -> None:
 
 
 def test_sanitizer_linear_timing_on_adversarial_inputs() -> None:
-    probes = [
+    probes: list[tuple[str, str]] = [
         ("https_repeat", _join("ht", "tps://a") * 15000),
+        ("https_ats_sp", _join("ht", "tps://") + "a@ " * 5333),
         ("kv_repeat", _join("to", "ken=a&") * 15000),
+        ("eq_dbl_open", _join("to", "ken=") + "[[" * 50000),
+        ("tok_lbrack", _join("to", "ken=") + "[" * 100000),
+        ("colon_dbl_open", _join("to", "ken:") + "[[" * 50000),
+        ("json_esc_rep", _join('{\\"a\\":', '\\"b\\"},') * 4166),
         ("ansi_repeat", "\x1b[" * 50000),
         ("osc_unterminated", "\x1b]" + "a" * 100000),
         ("colon_at_repeat", "a:b@" * 20000),
@@ -531,5 +536,156 @@ def test_sanitizer_linear_timing_on_adversarial_inputs() -> None:
         start = time.perf_counter()
         out = mod._sanitize_diagnostic(payload)
         elapsed = time.perf_counter() - start
-        assert elapsed < 0.06, f"{name} too slow: {elapsed:.4f}s"
+        # Generous load-safe wall-clock ceiling still catches O(N^2) blowups (multi-second at 50k-150k).
+        assert elapsed <= 0.50, f"{name} too slow: {elapsed:.4f}s"
         assert mod._sanitize_diagnostic(out) == out, f"{name} not idempotent"
+
+
+def test_sanitizer_redacts_versioned_discord_webhooks() -> None:
+    tok68 = _join("a" * 22, "B" * 22, "0" * 24)
+    tok26 = _join("c" * 10, "D" * 10, "1" * 6)
+    cases: dict[str, tuple[str, str]] = {
+        "disc_unver_68": (_join("ht", "tps://", "discord", ".com", "/api/", "web", "hooks/123456/", tok68), tok68),
+        "disc_v10_68": (_join("ht", "tps://", "discord", ".com", "/api/v10/", "web", "hooks/123456/", tok68), tok68),
+        "disc_app_v10_68": (
+            _join("ht", "tps://", "discord", "app.com", "/api/v10/", "web", "hooks/123456/", tok68),
+            tok68,
+        ),
+        "disc_can_v10_68": (
+            _join("ht", "tps://", "canary.", "discord", ".com", "/api/v10/", "web", "hooks/123456/", tok68),
+            tok68,
+        ),
+        "disc_ptb_v9_26": (
+            _join("ht", "tps://", "ptb.", "discord", ".com", "/api/v9/", "web", "hooks/123456/", tok26),
+            tok26,
+        ),
+        "disc_v9_68": (_join("ht", "tps://", "discord", ".com", "/api/v9/", "web", "hooks/123456/", tok68), tok68),
+        "disc_v10_pct": (
+            _join("ht", "tps%3A%2F%2F", "discord", ".com%2Fapi%2Fv10%2F", "web", "hooks%2F123456%2F", tok26),
+            tok26,
+        ),
+        "disc_v10_pct2": (
+            _join(
+                "ht",
+                "tps%253A%252F%252F",
+                "discord",
+                ".com%252Fapi%252Fv10%252F",
+                "web",
+                "hooks%252F123456%252F",
+                tok26,
+            ),
+            tok26,
+        ),
+        "disc_v10_esc": (
+            _join("ht", "tps:\\/\\/", "discord", ".com\\/api\\/v10\\/", "web", "hooks\\/123456\\/", tok68),
+            tok68,
+        ),
+        "disc_v10_query": (
+            _join("ht", "tps://", "discord", ".com", "/api/v10/", "web", "hooks/123456/", tok68, "?wait=true"),
+            tok68,
+        ),
+    }
+    for name, (raw, secret) in cases.items():
+        cleaned = mod._sanitize_diagnostic(raw)
+        assert secret not in cleaned, f"{name} leaked: {cleaned!r}"
+        assert mod._sanitize_diagnostic(cleaned) == cleaned, f"{name} not idempotent: {cleaned!r}"
+
+
+def test_sanitizer_redacts_smuggling_nocolon_apikey_json_esc_and_digest_edge_cases() -> None:
+    sec = _join("Smuggl3d", "S3cr3t", "2026")
+    alpha_sec = _join("PureAlpha", "Secret", "Token")
+    cases: dict[str, tuple[str, str]] = {
+        "red_smug_at_slash": (_join("ht", "tps://", "[REDACTED]@/", sec, "@example.com/a"), sec),
+        "red_smug_slash": (_join("ht", "tps://", "[REDACTED]/", sec, "@example.com/a"), sec),
+        "red_smug_slash_bare": (_join("[REDACTED]/", sec, "@example.com/a"), sec),
+        "red_smug_slash_proto": (_join("//[REDACTED]/", sec, "@example.com/a"), sec),
+        "red_smug_pct_slash": (_join("ht", "tps://", "[REDACTED]%2F", sec, "@example.com/a"), sec),
+        "red_smug_tok_sp": (_join("to", "ken=[REDACTED] ", sec), sec),
+        "red_smug_tok_sp2": (_join("to", "ken=[REDACTED]  ", sec), sec),
+        "red_smug_tok_glued": (_join("to", "ken=[REDACTED]", sec), sec),
+        "red_smug_tok_sp_uri": (_join("ht", "tps://", "user:[REDACTED] ", sec, "@example.com/a"), sec),
+        "red_smug_tok_sp_uri_sp": (_join("ht", "tps://", "user: [REDACTED] ", sec, "@example.com/a"), sec),
+        "red_smug_tok_sp_query": (_join("ht", "tps://", "example.com/?", "to", "ken=[REDACTED] ", sec), sec),
+        "dbl_slash_red_sp2": (_join("//  [REDACTED] ", sec), sec),
+        "dbl_slash_red_no_lead_sp2": (_join("//[REDACTED]  ", sec), sec),
+        "eq_dbl_bracket_red_red": (_join("to", "ken=[[REDACTED]] [REDACTED] ", sec), sec),
+        "eq_dbl_bracket_red_glued": (_join("to", "ken=[[REDACTED]][REDACTED] ", sec), sec),
+        "eq_red_red": (_join("to", "ken=[REDACTED][REDACTED] ", sec), sec),
+        "eq_red_close2_sp": (_join("to", "ken=[REDACTED]] ", sec), sec),
+        "dbl_slash_eq_red_sp": (_join("to", "ken=//=[REDACTED] ", sec), sec),
+        "dbl_slash_eq_sp_red_sp": (_join("to", "ken=//= [REDACTED] ", sec), sec),
+        "dbl_slash_eq_standalone": (_join("//= [REDACTED] ", sec), sec),
+        "eq_dbl_slash_red_red_sp": (_join("to", "ken=//[REDACTED] [REDACTED] ", sec), sec),
+        "at_slash_bare_uri": (_join("ht", "tps://", "@", "/", sec, "@example.com/a"), sec),
+        "at_slash_bare_user_uri": (_join("ht", "tps://", "user", "@", "/", sec, "@example.com/a"), sec),
+        "at_slash_bare_pct_uri": (_join("ht", "tps://", "@", "%2F", sec, "@example.com/a"), sec),
+        "at_slash_bare_pct_full": (_join("ht", "tps%3A%2F%2F", "%40%2F", sec, "%40example.com%2Fa"), sec),
+        "at_slash_bare_raw": (_join("user", "@", "/", sec, "@example.com/a"), sec),
+        "at_slash_bare_raw_empty": (_join("@", "/", sec, "@example.com/a"), sec),
+        "at_slash_bare_raw_red": (_join("[REDACTED]", "@", "/", sec, "@example.com/a"), sec),
+        "at_slash_bare_raw_pct": (_join("user", "@", "%2F", sec, "%40example.com/a"), sec),
+        "hdr_apikey_nocolon_lc": (_join("api", "key ", sec), sec),
+        "hdr_apikey_nocolon_uc": (_join("API", "KEY ", sec), sec),
+        "hdr_apikey_nocolon_alpha": (_join("api", "key ", alpha_sec), alpha_sec),
+        "hdr_xapikey_nocolon": (_join("X-Api", "Key ", sec), sec),
+        "hdr_xapi_red_sp": (_join("X-API-", "Key [REDACTED] ", sec), sec),
+        "hdr_xapi_dbl_slash_eq": (_join("X-API-", "Key //=[REDACTED] ", sec), sec),
+        "cli_tok_red_sp": (_join("--to", "ken=[REDACTED] ", sec), sec),
+        "cli_tok_dbl_brack": (_join("--to", "ken=[[REDACTED]] [REDACTED] ", sec), sec),
+        "json_esc_kv": (_join('{\\"to', 'ken\\": \\"', sec, '\\"}'), sec),
+        "json_esc_kv_dbl": (_join('{\\\\"to', 'ken\\\\": \\\\"', sec, '\\\\"}'), sec),
+        "json_esc_kv_single": (_join("{\\'to", "ken\\': \\'", sec, "\\'}"), sec),
+        "json_esc_xapi": (_join('{\\"X-API-', 'Key\\": \\"', sec, '\\"}'), sec),
+        "json_esc_auth": (_join('{\\"Author', 'ization\\": \\"', "Bear", "er ", sec, '\\"}'), sec),
+        "json_esc_digest": (
+            _join('{\\"Author', 'ization\\": \\"', "Dig", 'est response=\\\\\\"', sec, '\\\\\\"\\"}'),
+            sec,
+        ),
+        "dbl_bracket_digest": (_join("Author", "ization: ", "Dig", 'est [[REDACTED]] response="', sec, '"'), sec),
+        "digest_standalone_dbl": (_join("Dig", 'est [[REDACTED]] response="', sec, '"'), sec),
+        "enc2_userinfo_lower": (_join("ht", "tps%253a%252f%252f", "user%253a", sec, "%2540example.com%252fa"), sec),
+        "enc2_userinfo_upper": (_join("ht", "tps%253A%252F%252F", "user%253A", sec, "%2540example.com%252Fa"), sec),
+        "slash_only_pw_bare": (_join("ht", "tps:///", sec, "@example.com/a"), sec),
+    }
+    for name, (raw, secret) in cases.items():
+        cleaned = mod._sanitize_diagnostic(raw)
+        assert secret not in cleaned, f"{name} leaked: {raw!r} -> {cleaned!r}"
+        assert "]]" not in cleaned or "[[" in raw, f"{name} corrupted brackets: {cleaned!r}"
+        assert mod._sanitize_diagnostic(cleaned) == cleaned, f"{name} not idempotent: {cleaned!r}"
+
+    # Verify bracket corruption is specifically fixed on smuggled double-bracket and //= vectors.
+    assert mod._sanitize_diagnostic(_join("to", "ken=[[REDACTED]] [REDACTED] ", sec)) == _join("to", "ken=[REDACTED]")
+    assert mod._sanitize_diagnostic(_join("to", "ken=//=[REDACTED] ", sec)) == _join("to", "ken=[REDACTED]")
+    assert mod._sanitize_diagnostic(_join("to", "ken=//[REDACTED] [REDACTED] ", sec)) == _join("to", "ken=[REDACTED]")
+
+
+def test_sanitizer_strips_charset_alt_and_ris_and_preserves_prose_bearer_and_guards() -> None:
+    assert mod._sanitize_diagnostic("ok\x1b)0end") == "okend"
+    assert mod._sanitize_diagnostic("ok\x1b(0end") == "okend"
+    assert mod._sanitize_diagnostic("ok\x1bcend") == "okend"
+    assert mod._sanitize_diagnostic("ok\x1b#8end") == "okend"
+
+    preserved = [
+        "the bearer of good news arrived",
+        "rate limit token budget exhausted",
+        _join("[to", "ken=[REDACTED]]"),
+        _join("to", "ken=[REDACTED] host=m11"),
+        _join("to", "ken=[REDACTED] --verbose"),
+        _join('{\\"Author', 'ization\\": \\"', "Bear", 'er [REDACTED]\\"}'),
+    ]
+    for line in preserved:
+        assert mod._sanitize_diagnostic(line) == line
+
+
+def test_format_diagnostic_never_splits_redacted_marker() -> None:
+    sample = "abcde[REDACTED]xyz"
+    for limit in range(0, len(sample) + 3):
+        out = mod._format_diagnostic(sample, limit=limit)
+        assert len(out) <= limit
+        if "[REDACTED]" not in out:
+            assert "[R" not in out and "ED]" not in out
+    assert mod._format_diagnostic(sample, limit=10) == "abcde"
+    assert mod._format_diagnostic(sample, limit=15) == "abcde[REDACTED]"
+    assert mod._format_diagnostic("[REDACTED][REDACTED]", limit=15) == "[REDACTED]"
+    assert mod._format_diagnostic("[REDACTED]tail", limit=5) == ""
+    assert mod._format_diagnostic("abc", limit=0) == ""

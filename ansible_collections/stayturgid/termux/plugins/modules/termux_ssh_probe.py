@@ -105,8 +105,8 @@ _ANSI_ESC_RE = re.compile(
     r"|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c\n]*(?:\x1b(?!\\)[^\x07\x1b\x9c\n]*)*(?:\x07|\x1b\\|\x9c)?"
     r"|\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x9b[0-?]*[ -/]*[@-~]"
-    r"|\x1b[ -/]+[@-~]"
-    r"|\x1b[@-Z\\-_]"
+    r"|\x1b[ -/]+[0-~]"
+    r"|\x1b[@-Z\\-_c]"
 )
 
 # PEM / OpenSSH / PGP private-key markers (assembled without contiguous literals).
@@ -149,38 +149,51 @@ _SEP_EQ_ALT = r"(?:=|%3[dD]|%253[dD])"
 _SEP_SCHEME_ALT = _SEP_COLON_ALT + _SEP_SLASH_ALT + _SEP_SLASH_ALT
 _URI_START_RE = re.compile(
     r"(?<![A-Za-z0-9+.-])(?P<scheme>[A-Za-z][A-Za-z0-9+.-]{0,31})(?P<sep>" + _SEP_SCHEME_ALT + r")"
-    r"|(?<![A-Za-z0-9+.-:])(?P<smuggle>//)(?=[ \t]+\[+REDACTED\]+[ \t]+)"
+    r"|(?<![A-Za-z0-9+.-:])(?P<smuggle>//)(?=[ \t]*(?:(?:=|%3[dD]|%253[dD])[ \t]*)?\[+REDACTED\]+[ \t]+)"
     r"|(?<![A-Za-z0-9+.-:])(?P<protorel>//)"
 )
-_SMUGGLED_REDACTED_PREFIX_RE = re.compile(r"[ \t]*\[+REDACTED\]+[ \t]+")
+_SMUGGLED_REDACTED_PREFIX_RE = re.compile(
+    r"[ \t]*(?:(?:=|%3[dD]|%253[dD])[ \t]*)?\[+REDACTED\]+(?:[ \t]+\[+REDACTED\]+)*[ \t]+"
+)
 _URI_STOP_CHARS = frozenset(" \t\n\"'<>`;,)|")
 _URI_SCAN_LIMIT_SPACE = 256
 _SLASH_SEP_RE = re.compile(r"/|%2[fF]|%252[fF]")
 _COLON_SEP_RE = re.compile(r":|%3[aA]|%253[aA]")
 _AT_SEP_RE = re.compile(r"@|%40|%2540")
 _QUERY_OR_FRAG_RE = re.compile(r"\?|%3[fF]|%253[fF]|#|%23|%2523")
+_REDACTED_END_RE = re.compile(r"\[+REDACTED\]+\Z")
+_COLON_END_RE = re.compile(r"(?::|%3[aA]|%253[aA])\Z")
 
 # Webhook patterns (assembled with _join).
+_WEBHOOK_SLASH_ALT = r"(?:/|\\/|%2[fF]|%252[fF])"
 _WEBHOOK_PREFIXES = (
-    _join("hooks", ".slack", ".com") + _SEP_SLASH_ALT + r"(?:services|triggers|workflows)" + _SEP_SLASH_ALT,
-    r"(?:(?:canary|ptb)\.)?"
+    _join("hooks", ".slack", ".com") + _WEBHOOK_SLASH_ALT + r"(?:services|triggers|workflows)" + _WEBHOOK_SLASH_ALT,
+    r"(?:(?:www|canary|ptb)\.)?"
     + _join("discord", "(?:app)?", ".com")
-    + _SEP_SLASH_ALT
+    + _WEBHOOK_SLASH_ALT
     + "api"
-    + _SEP_SLASH_ALT
+    + _WEBHOOK_SLASH_ALT
+    + r"(?:v[0-9]+"
+    + _WEBHOOK_SLASH_ALT
+    + r")?"
     + _join("web", "hooks")
-    + _SEP_SLASH_ALT,
+    + _WEBHOOK_SLASH_ALT,
     r"(?:[A-Za-z0-9-]+\.)*"
     + _join("(?:web", "hook|out", "look)", ".office(?:365)?", ".com")
-    + _SEP_SLASH_ALT
+    + _WEBHOOK_SLASH_ALT
     + r"(?:webhookb2|webhook)"
-    + _SEP_SLASH_ALT,
-    _join("hooks", ".zapier", ".com") + _SEP_SLASH_ALT + "hooks" + _SEP_SLASH_ALT + "catch" + _SEP_SLASH_ALT,
+    + _WEBHOOK_SLASH_ALT,
+    _join("hooks", ".zapier", ".com")
+    + _WEBHOOK_SLASH_ALT
+    + "hooks"
+    + _WEBHOOK_SLASH_ALT
+    + "catch"
+    + _WEBHOOK_SLASH_ALT,
 )
 _WEBHOOK_RE = re.compile(
     r"(?i)(?P<prefix>(?:"
     + "|".join(_WEBHOOK_PREFIXES)
-    + r"))(?P<tail>(?:(?!%3[fF]|%253[fF]|%26|%2526|%23|%2523)[^\s\"'<>`;,)&?#])+)"
+    + r"))(?P<tail>(?:(?!\\[\"']|%3[fF]|%253[fF]|%26|%2526|%23|%2523)[^\s\"'<>`;,)&?#}])+)"
 )
 _TELEGRAM_WEBHOOK_RE = re.compile(
     r"(?i)(?P<prefix>"
@@ -233,9 +246,10 @@ _API_HDR_NAMES = (
     _join("x-", "master-", "key"),
     _join("set-", "cookie"),
     "cookie",
+    _join("x-", "api", "key"),
     "apikey",
 )
-_NO_COLON_API_HDR_NAMES = tuple(n for n in _API_HDR_NAMES if "-" in n)
+_NO_COLON_API_HDR_NAMES = tuple(n for n in _API_HDR_NAMES if "-" in n or n == "apikey")
 _AUTH_SCHEME_ALT = r"Bearer|Basic|Digest|Token|OAuth|ApiKey|Hawk|AWS4-HMAC-SHA256"
 _DIGEST_PARAM_NAMES = (
     "username",
@@ -251,11 +265,11 @@ _DIGEST_PARAM_NAMES = (
     "userhash",
 )
 _DIGEST_START_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])Digest[ \t]+(?=(?:" + "|".join(_DIGEST_PARAM_NAMES) + r")[ \t]*=)"
+    r"(?i)(?<![A-Za-z0-9_-])Digest[ \t]+(?=(?:\[+REDACTED\]+[ \t]+)*(?:" + "|".join(_DIGEST_PARAM_NAMES) + r")[ \t]*=)"
 )
 _DIGEST_PAIR_RE = re.compile(r'[ \t]*[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|[^\s,;"\n]+)')
 _HDR_COLON_FIXED_RE = re.compile(
-    r'(?i)(?:^|(?<=[\s;,{"\'(\[|<>]))(?P<q>["\']?)(?P<name>'
+    r'(?i)(?:^|(?<=[\s;,{"\'(\[|\\<>]))(?P<q>(?:\\{1,2})?["\']|)(?P<name>'
     + "|".join(re.escape(n) for n in _AUTH_HDR_NAMES + _API_HDR_NAMES)
     + r")(?P=q)[ \t]*:[ \t]*"
 )
@@ -463,14 +477,18 @@ _SENSITIVE_KV_SUFFIXES = frozenset(
     )
 )
 _KV_RE = re.compile(
-    r"(?:^|(?<=[\s;,?&\"'({\[|<>])|(?<=%2[6fF])|(?<=%3[fFbB])|(?<=%2526)|(?<=%253[fFbB]))"
-    r'(?P<q>["\']?)(?P<key>[A-Za-z][A-Za-z0-9_.-]{0,63})(?P=q)'
+    r"(?:^|(?<=[\s;,?&\"'({\[|\\<>])|(?<=%2[6fF])|(?<=%3[fFbB])|(?<=%2526)|(?<=%253[fFbB]))"
+    r'(?P<q>(?:\\{1,2})?["\']|)(?P<key>[A-Za-z][A-Za-z0-9_.-]{0,63})(?P=q)'
     r"(?P<pre_ws>[ \t]*)(?P<sep>" + _SEP_EQ_ALT + "|" + _SEP_COLON_ALT + r")(?P<post_ws>[ \t]*)"
-    r"(?=(?P<fast>[^\s\"'/\[\]<>`;,)}|#&%][^\s\"'<>`;,)}\]|#&%]*))?"
+    r"(?=(?P<fast>[^\s\"'/\[\]\\<>`;,)}|#&%][^\s\"'\\<>`;,)}\]|#&%]*))?"
 )
 _KV_DELIM_PREFIX_RE = re.compile(r"(?:\?|&|;|%3[fFbB]|%26|%253[fFbB]|%2526)\Z")
 _KV_VAL_STOP_RE = re.compile(r"[\s\"'<>`;,)}\]|#&]|%26|%2526|%23|%2523|%3[bB]|%253[bB]")
-_KV_SMUGGLED_SLASH_RE = re.compile(r"(?://|%2[fF]%2[fF]|%252[fF]%252[fF])[ \t]*\[+REDACTED\]+")
+_KV_SMUGGLED_SLASH_RE = re.compile(
+    r"(?://|%2[fF]%2[fF]|%252[fF]%252[fF])(?:[ \t]*(?:=|%3[dD]|%253[dD]))?[ \t]*\[+REDACTED\]+"
+)
+_KV_SEPARATE_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=")
+_KV_OPEN_QUOTE_RE = re.compile(r'(\\{0,2})(["\'])')
 
 # Bare userinfo (single token scan, zero backtracking).
 _BARE_TOKEN_RE = re.compile(r"[^\s\"'<>`;,()\[\]{}|]+")
@@ -769,7 +787,7 @@ def _redact_uris_and_userinfo(text: str) -> str:
             continue
         if match.group("smuggle") is not None:
             out.append(text[pos:after_sep])
-            if after_sep >= n or text[after_sep] not in (" ", "\t", "["):
+            if after_sep >= n or text[after_sep] not in (" ", "\t", "=", "%", "["):
                 pos = after_sep
                 next_match = _URI_START_RE.search(text, pos)
                 continue
@@ -779,6 +797,13 @@ def _redact_uris_and_userinfo(text: str) -> str:
                 next_match = _URI_START_RE.search(text, pos)
                 continue
             tok_start = sm.end()
+            while tok_start < n and text[tok_start] == "[":
+                rm_extra = _REDACTED_BRACKET_RE.match(text[tok_start : tok_start + 24])
+                if rm_extra is None:
+                    break
+                tok_start += rm_extra.end()
+                while tok_start < n and text[tok_start] in (" ", "\t"):
+                    tok_start += 1
             tok_end = _advance_single_token(text, tok_start, _URI_STOP_CHARS)
             at_m = _AT_SEP_RE.search(text, tok_start, tok_end)
             out.append(_REDACTED)
@@ -795,18 +820,48 @@ def _redact_uris_and_userinfo(text: str) -> str:
             k = after_sep
             limit = min(n, next_scheme_pos)
             first_slash = -1
+            first_colon_end = -1
             last_at = -1
+            last_at_end = -1
+            first_at_after_slash = -1
             while k < limit:
                 ch = text[k]
-                if ch in _URI_STOP_CHARS:
-                    break
-                if ch == "?" or ch == "#":
+                if ch in _URI_STOP_CHARS or ch == "?" or ch == "#":
                     break
                 if ch == "/":
-                    first_slash = k
-                    break
+                    if first_slash == -1:
+                        first_slash = k
+                        is_empty_at_slash = last_at != -1 and k == last_at_end
+                        is_red_lead = (
+                            last_at == -1
+                            and _REDACTED_BRACKET_RE.match(text[after_sep : min(k, after_sep + 24)]) is not None
+                        )
+                        is_nonport_colon = (
+                            last_at == -1
+                            and first_colon_end != -1
+                            and not text[first_colon_end:k].isdigit()
+                            and not (
+                                after_sep < n
+                                and text[after_sep] == "["
+                                and _REDACTED_BRACKET_RE.match(text[after_sep : min(k, after_sep + 24)]) is None
+                            )
+                        )
+                        if not (is_empty_at_slash or is_red_lead or is_nonport_colon):
+                            break
+                    k += 1
+                    continue
+                if ch == ":":
+                    if first_slash == -1 and first_colon_end == -1:
+                        first_colon_end = k + 1
+                    k += 1
+                    continue
                 if ch == "@":
-                    last_at = k
+                    if first_slash == -1:
+                        last_at = k
+                        last_at_end = k + 1
+                    else:
+                        first_at_after_slash = k
+                        break
                     k += 1
                     continue
                 if ch == "%":
@@ -814,17 +869,48 @@ def _redact_uris_and_userinfo(text: str) -> str:
                         break
                     sl = _SLASH_SEP_RE.match(text, k)
                     if sl is not None:
-                        first_slash = k
-                        break
+                        if first_slash == -1:
+                            first_slash = k
+                            is_empty_at_slash = last_at != -1 and k == last_at_end
+                            is_red_lead = (
+                                last_at == -1
+                                and _REDACTED_BRACKET_RE.match(text[after_sep : min(k, after_sep + 24)]) is not None
+                            )
+                            is_nonport_colon = (
+                                last_at == -1
+                                and first_colon_end != -1
+                                and not text[first_colon_end:k].isdigit()
+                                and not (
+                                    after_sep < n
+                                    and text[after_sep] == "["
+                                    and _REDACTED_BRACKET_RE.match(text[after_sep : min(k, after_sep + 24)]) is None
+                                )
+                            )
+                            if not (is_empty_at_slash or is_red_lead or is_nonport_colon):
+                                break
+                        k = sl.end()
+                        continue
+                    co = _COLON_SEP_RE.match(text, k)
+                    if co is not None:
+                        if first_slash == -1 and first_colon_end == -1:
+                            first_colon_end = co.end()
+                        k = co.end()
+                        continue
                     at = _AT_SEP_RE.match(text, k)
                     if at is not None:
-                        last_at = k
+                        if first_slash == -1:
+                            last_at = k
+                            last_at_end = at.end()
+                        else:
+                            first_at_after_slash = k
+                            break
                         k = at.end()
                         continue
                 k += 1
-            if last_at != -1:
+            target_at = first_at_after_slash if first_at_after_slash != -1 else last_at
+            if target_at != -1:
                 out.append(_REDACTED)
-                pos = last_at
+                pos = target_at
             else:
                 pos = first_slash if first_slash != -1 else k
                 out.append(text[after_sep:pos])
@@ -848,17 +934,24 @@ def _redact_uris_and_userinfo(text: str) -> str:
             break
         sm = (
             _SMUGGLED_REDACTED_PREFIX_RE.match(text, after_sep)
-            if after_sep < limit and text[after_sep] in (" ", "\t", "[")
+            if after_sep < limit and text[after_sep] in (" ", "\t", "=", "%", "[")
             else None
         )
-        if sm is not None:
+        if sm is not None and sm.end() <= limit:
             tok_start = sm.end()
+            while tok_start < limit and text[tok_start] == "[":
+                rm_extra = _REDACTED_BRACKET_RE.match(text[tok_start : tok_start + 24])
+                if rm_extra is None:
+                    break
+                tok_start += rm_extra.end()
+                while tok_start < limit and text[tok_start] in (" ", "\t"):
+                    tok_start += 1
             scan_limit = min(n, next_scheme_pos, tok_start + _URI_SCAN_LIMIT_SPACE)
             k = tok_start
             tokens_seen = 0
             found_at = -1
             first_tok_end = _advance_single_token(text, tok_start, _URI_STOP_CHARS)
-            while k < scan_limit and tokens_seen < 2:
+            while k < scan_limit and tokens_seen < 4:
                 ch = text[k]
                 if ch in _URI_STOP_CHARS and ch not in (" ", "\t"):
                     break
@@ -884,18 +977,42 @@ def _redact_uris_and_userinfo(text: str) -> str:
         first_slash = -1
         first_colon_end = -1
         last_at_before_slash = -1
+        last_at_before_slash_end = -1
         first_at_after_slash = -1
+        ws_jumps = 0
+        ws_limit = min(limit, after_sep + _URI_SCAN_LIMIT_SPACE)
         while k < limit:
             ch = text[k]
+            if ch in (" ", "\t"):
+                if ws_jumps < 4 and k < ws_limit and first_slash == -1 and last_at_before_slash == -1:
+                    prev = text[max(after_sep, k - 24) : k]
+                    if _REDACTED_END_RE.search(prev) is not None or _COLON_END_RE.search(prev) is not None:
+                        while k < ws_limit and text[k] in (" ", "\t"):
+                            k += 1
+                        ws_jumps += 1
+                        continue
+                break
             if ch in _URI_STOP_CHARS or ch == "?" or ch == "#":
                 break
             if ch == "/":
                 if first_slash == -1:
                     first_slash = k
+                    is_empty_at_slash = last_at_before_slash != -1 and k == last_at_before_slash_end
+                    is_red_lead = (
+                        last_at_before_slash == -1
+                        and _REDACTED_BRACKET_RE.match(text[after_sep : min(k, after_sep + 24)]) is not None
+                    )
+                    if is_empty_at_slash or is_red_lead:
+                        k += 1
+                        continue
                     if last_at_before_slash != -1 or first_colon_end == -1:
                         break
                     after_colon = text[first_colon_end:first_slash]
-                    if (after_colon and after_colon.isdigit()) or (after_sep < n and text[after_sep] == "["):
+                    if (after_colon and after_colon.isdigit()) or (
+                        after_sep < n
+                        and text[after_sep] == "["
+                        and _REDACTED_BRACKET_RE.match(text[after_sep : min(first_slash, after_sep + 24)]) is None
+                    ):
                         break
                 k += 1
                 continue
@@ -907,6 +1024,7 @@ def _redact_uris_and_userinfo(text: str) -> str:
             if ch == "@":
                 if first_slash == -1:
                     last_at_before_slash = k
+                    last_at_before_slash_end = k + 1
                 else:
                     first_at_after_slash = k
                     break
@@ -919,10 +1037,22 @@ def _redact_uris_and_userinfo(text: str) -> str:
                 if sl is not None:
                     if first_slash == -1:
                         first_slash = k
+                        is_empty_at_slash = last_at_before_slash != -1 and k == last_at_before_slash_end
+                        is_red_lead = (
+                            last_at_before_slash == -1
+                            and _REDACTED_BRACKET_RE.match(text[after_sep : min(k, after_sep + 24)]) is not None
+                        )
+                        if is_empty_at_slash or is_red_lead:
+                            k = sl.end()
+                            continue
                         if last_at_before_slash != -1 or first_colon_end == -1:
                             break
                         after_colon = text[first_colon_end:first_slash]
-                        if (after_colon and after_colon.isdigit()) or (after_sep < n and text[after_sep] == "["):
+                        if (after_colon and after_colon.isdigit()) or (
+                            after_sep < n
+                            and text[after_sep] == "["
+                            and _REDACTED_BRACKET_RE.match(text[after_sep : min(first_slash, after_sep + 24)]) is None
+                        ):
                             break
                     k = sl.end()
                     continue
@@ -936,6 +1066,7 @@ def _redact_uris_and_userinfo(text: str) -> str:
                 if at is not None:
                     if first_slash == -1:
                         last_at_before_slash = k
+                        last_at_before_slash_end = at.end()
                     else:
                         first_at_after_slash = k
                         break
@@ -943,7 +1074,7 @@ def _redact_uris_and_userinfo(text: str) -> str:
                     continue
             k += 1
 
-        target_at = last_at_before_slash if last_at_before_slash != -1 else first_at_after_slash
+        target_at = first_at_after_slash if first_at_after_slash != -1 else last_at_before_slash
         if target_at != -1:
             out.append(_REDACTED)
             pos = target_at
@@ -978,6 +1109,17 @@ def _consume_digest_params(text: str, start: int) -> int:
     k = start
     matched = False
     while k < n:
+        ws = k
+        while ws < n and text[ws] in (" ", "\t"):
+            ws += 1
+        if ws < n and text[ws] == "[":
+            rm = _REDACTED_BRACKET_RE.match(text[ws : ws + 24])
+            if rm is not None:
+                matched = True
+                k = ws + rm.end()
+                continue
+        break
+    while k < n:
         pm = _DIGEST_PAIR_RE.match(text, k)
         if pm is None:
             break
@@ -991,6 +1133,84 @@ def _consume_digest_params(text: str, start: int) -> int:
             continue
         break
     return k if matched else start
+
+
+def _parse_quoted_value(text: str, start: int) -> tuple[str, int, int] | None:
+    """Parse raw or JSON-escaped (1x/2x) quoted value starting at start."""
+    n = len(text)
+    if start >= n or text[start] not in ('"', "'", "\\"):
+        return None
+    m = _KV_OPEN_QUOTE_RE.match(text, start)
+    if m is None:
+        return None
+    q_bs = len(m.group(1))
+    q_ch = m.group(2)
+    open_end = m.end()
+    k = open_end
+    if q_bs == 0:
+        while k < n and text[k] != "\n":
+            if text[k] == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if text[k] == q_ch:
+                break
+            k += 1
+    else:
+        while k < n and text[k] != "\n":
+            if text[k] == q_ch:
+                break
+            if text[k] == "\\":
+                bs_end = k
+                while bs_end < n and text[bs_end] == "\\":
+                    bs_end += 1
+                run_len = bs_end - k
+                if bs_end < n and text[bs_end] == q_ch and run_len == q_bs:
+                    break
+                k = bs_end + (1 if bs_end < n else 0)
+                continue
+            k += 1
+    return m.group(0), open_end, k
+
+
+def _consume_redacted_chain(
+    text: str,
+    start: int,
+    stop_fn: Any,
+    base_collapsed: bool,
+) -> tuple[int, bool]:
+    """Consume chained [REDACTED] markers, glued tails, or one smuggled secret token."""
+    n = len(text)
+    k = start
+    collapsed = base_collapsed
+    while k < n:
+        ws = k
+        while ws < n and text[ws] in (" ", "\t"):
+            ws += 1
+        if ws < n and text[ws] == "[":
+            rm_next = _REDACTED_BRACKET_RE.match(text[ws : ws + 24])
+            if rm_next is not None:
+                k = ws + rm_next.end()
+                collapsed = True
+                continue
+        if ws == k:
+            cand_end = stop_fn(text, k)
+            if cand_end > k:
+                k = cand_end
+                collapsed = True
+            break
+        if ws < n:
+            cand_end = stop_fn(text, ws)
+            if cand_end > ws:
+                tok = text[ws:cand_end]
+                if tok.startswith("--"):
+                    break
+                sep_m = _KV_SEPARATE_PARAM_RE.match(tok)
+                if sep_m is not None and sep_m.end() < len(tok.rstrip("=")):
+                    break
+                k = cand_end
+                collapsed = True
+        break
+    return k, collapsed
 
 
 _AUTH_RUN_STOP_RE = re.compile(r"[\n,;\"'|)}\]]")
@@ -1013,6 +1233,13 @@ def _consume_auth_run(text: str, start: int) -> int:
                 end_br += 1
             k = end_br
             continue
+        if text[s_idx] in ('"', "'") and s_idx > k and text[s_idx - 1] == "\\":
+            bs_start = s_idx
+            while bs_start > start and text[bs_start - 1] == "\\":
+                bs_start -= 1
+            if s_idx - bs_start <= 2:
+                k = bs_start
+                break
         k = s_idx
         break
     while k > start and text[k - 1] in (" ", "\t"):
@@ -1031,34 +1258,21 @@ def _consume_header_value(text: str, start: int, allow_semicolon: bool) -> int:
     return k
 
 
+def _single_token_stop(text: str, pos: int) -> int:
+    return _advance_single_token(text, pos, _SINGLE_TOKEN_STOP)
+
+
 def _consume_single_or_smuggled(text: str, start: int, had_extra_sep: bool) -> tuple[int, bool]:
     """Consume one secret token, or [REDACTED]+<S> when smuggled via spacing/brackets/slashes."""
-    n = len(text)
-    k = start
-    slash_m = _KV_SMUGGLED_SLASH_RE.match(text, k)
+    slash_m = _KV_SMUGGLED_SLASH_RE.match(text, start)
     if slash_m is not None:
-        k = slash_m.end()
-        ws = k
-        while ws < n and text[ws] in (" ", "\t"):
-            ws += 1
-        if ws > k and ws < n and text[ws] not in _SINGLE_TOKEN_STOP:
-            k = _advance_single_token(text, ws, _SINGLE_TOKEN_STOP)
-        return k, True
-    rm = _REDACTED_BRACKET_RE.match(text[k : k + 24])
+        return _consume_redacted_chain(text, slash_m.end(), _single_token_stop, True)
+    rm = _REDACTED_BRACKET_RE.match(text[start : start + 24])
     if rm is not None:
         red_tok = rm.group(0)
-        k += rm.end()
-        is_double = red_tok.startswith("[[")
-        if had_extra_sep or is_double:
-            ws = k
-            while ws < n and text[ws] in (" ", "\t"):
-                ws += 1
-            if ws > k and ws < n and text[ws] not in _SINGLE_TOKEN_STOP:
-                k = _advance_single_token(text, ws, _SINGLE_TOKEN_STOP)
-            return k, True
-        return k, False
-    end = _advance_single_token(text, k, _SINGLE_TOKEN_STOP)
-    return end, False
+        is_double = red_tok.startswith("[[") or red_tok.endswith("]]")
+        return _consume_redacted_chain(text, start + rm.end(), _single_token_stop, had_extra_sep or is_double)
+    return _single_token_stop(text, start), False
 
 
 def _looks_like_scheme_secret(scheme: str, token: str) -> bool:
@@ -1089,7 +1303,12 @@ def _looks_like_scheme_secret(scheme: str, token: str) -> bool:
 def _redact_headers_and_auth(text: str) -> str:
     lower = text.lower()
     # 1. Colon headers (Authorization, Proxy-Authorization, Cookie, Set-Cookie, API-key headers).
-    if ":" in text and any(cue in lower for cue in ("auth", "key", "tok", "cook", "sig", "cred", "sec")):
+    if ":" in text and (
+        "authorization" in lower
+        or "cookie" in lower
+        or "apikey" in lower
+        or ("-" in text and any(cue in lower for cue in ("key", "tok", "sig", "cred", "sec")))
+    ):
         out: list[str] = []
         pos = 0
         n = len(text)
@@ -1102,11 +1321,11 @@ def _redact_headers_and_auth(text: str) -> str:
             name = match.group("name").lower()
             quote = match.group("q")
             out.append(text[pos:val_start])
+            quoted_info = _parse_quoted_value(text, val_start)
             quoted_val = ""
-            if val_start < n and text[val_start] in ('"', "'"):
-                quoted_val = text[val_start]
+            if quoted_info is not None:
+                quoted_val, val_start, quoted_end = quoted_info
                 out.append(quoted_val)
-                val_start += 1
             if name in _AUTH_HDR_NAME_SET:
                 sm = _SCHEME_PREFIX_RE.match(text, val_start)
                 if sm is not None:
@@ -1114,27 +1333,26 @@ def _redact_headers_and_auth(text: str) -> str:
                     out.append(scheme + " ")
                     scheme_end = sm.end()
                     if scheme.lower() == "digest":
+                        if quoted_info is not None and quoted_end > scheme_end:
+                            out.append(_REDACTED)
+                            pos = quoted_end
+                            continue
                         dig_end = _consume_digest_params(text, scheme_end)
                         if dig_end > scheme_end:
                             out.append(_REDACTED)
                             pos = dig_end
                             continue
                     end = _consume_auth_run(text, scheme_end)
+                    if quoted_info is not None and quoted_end < end:
+                        end = quoted_end
                     if end > scheme_end:
                         out.append(_REDACTED)
                         pos = end
                         continue
                     pos = scheme_end
                     continue
-            if quoted_val:
-                k = val_start
-                while k < n and text[k] != "\n":
-                    if text[k] == "\\" and k + 1 < n:
-                        k += 2
-                        continue
-                    if text[k] == quoted_val:
-                        break
-                    k += 1
+            if quoted_info is not None:
+                k = quoted_end
                 if k == val_start and not quote:
                     pos = val_start
                 else:
@@ -1202,8 +1420,8 @@ def _redact_headers_and_auth(text: str) -> str:
         text = "".join(out)
         lower = text.lower()
 
-    # 4. No-colon hyphenated API-key / token headers.
-    if "-" in text and any(cue in lower for cue in ("key", "tok", "sig", "sec", "cred")):
+    # 4. No-colon API-key / token headers (hyphenated headers plus apikey).
+    if ("-" in text or "apikey" in lower) and any(cue in lower for cue in ("key", "tok", "sig", "sec", "cred")):
         out = []
         pos = 0
         n = len(text)
@@ -1242,11 +1460,25 @@ def _redact_headers_and_auth(text: str) -> str:
             if match is None:
                 out.append(text[pos:])
                 break
+            scheme = match.group("scheme")
+            m_start = match.start("scheme")
             val_start = match.end()
+            if scheme == "bearer" and (m_start == 0 or text[m_start - 1] in (" ", "\t", "\n")):
+                after_tok_end = _advance_single_token(text, val_start, _AUTH_RUN_STOP_CHARS | frozenset(" \t"))
+                if text[val_start:after_tok_end] == "of":
+                    nxt_ws = after_tok_end
+                    while nxt_ws < n and text[nxt_ws] in (" ", "\t"):
+                        nxt_ws += 1
+                    nxt_end = _advance_single_token(text, nxt_ws, _AUTH_RUN_STOP_CHARS | frozenset(" \t"))
+                    nxt_word = text[nxt_ws:nxt_end]
+                    if nxt_word and nxt_word.isascii() and nxt_word.isalpha() and nxt_word.islower():
+                        out.append(text[pos:after_tok_end])
+                        pos = after_tok_end
+                        continue
             end = _consume_auth_run(text, val_start)
             if end > val_start:
-                out.append(text[pos : match.start("scheme")])
-                out.append(match.group("scheme") + " " + _REDACTED)
+                out.append(text[pos:m_start])
+                out.append(scheme + " " + _REDACTED)
                 pos = end
             else:
                 out.append(text[pos:val_start])
@@ -1461,40 +1693,38 @@ def _redact_kv_params(text: str) -> str:
                 pos = sr.end()
                 continue
 
-        # Handle quoted values (including escaped quotes inside JSON strings).
-        first_ch = text[val_start] if val_start < n else ""
-        if first_ch == '"' or first_ch == "'":
-            q = first_ch
-            k = val_start + 1
-            while k < n and text[k] != "\n":
-                if text[k] == "\\" and k + 1 < n:
-                    k += 2
+        # Handle quoted values (including 1x/2x JSON-escaped quotes).
+        quoted_info = _parse_quoted_value(text, val_start)
+        if quoted_info is not None:
+            q_open, inner_start, k = quoted_info
+            inner = text[inner_start:k]
+            if compact_key in _AUTH_HDR_COMPACT:
+                sr_q = _SCHEME_REDACTED_RE.match(text, inner_start)
+                if sr_q is not None and sr_q.end() <= k:
+                    out_append(text[pos : sr_q.end()])
+                    pos = sr_q.end()
                     continue
-                if text[k] == q:
-                    break
-                k += 1
-            inner = text[val_start + 1 : k]
             if not inner or inner == _REDACTED:
                 out_append(text[pos:k])
                 pos = k
                 continue
             if post_ws or pre_ws:
-                out_append(text[pos : match.start("pre_ws")] + sep + q + _REDACTED)
+                out_append(text[pos : match.start("pre_ws")] + sep + q_open + _REDACTED)
             else:
-                out_append(text[pos : val_start + 1] + _REDACTED)
+                out_append(text[pos:inner_start] + _REDACTED)
             pos = k
             continue
 
-        # Handle smuggled // [REDACTED] <S>, //[REDACTED] <S>, = [REDACTED] <S>, =[[REDACTED]] <S>.
+        def _kv_stop_end(src: str, start_idx: int) -> int:
+            sm = stop_search(src, start_idx)
+            return sm.start() if sm is not None else len(src)
+
+        # Handle smuggled // [REDACTED] <S>, //[REDACTED] <S>, //=[REDACTED] <S>, = [REDACTED] <S>, =[[REDACTED]] <S>.
+        first_ch = text[val_start] if val_start < n else ""
         if first_ch == "/" or first_ch == "%":
             slash_sm = _KV_SMUGGLED_SLASH_RE.match(text, val_start)
             if slash_sm is not None:
-                k = slash_sm.end()
-                while k < n and text[k] in (" ", "\t"):
-                    k += 1
-                if k > slash_sm.end() and k < n:
-                    stop_m = stop_search(text, k)
-                    k = stop_m.start() if stop_m is not None else n
+                k, _collapsed = _consume_redacted_chain(text, slash_sm.end(), _kv_stop_end, True)
                 out_append(text[pos : match.start("pre_ws")] + sep + _REDACTED)
                 pos = k
                 continue
@@ -1504,23 +1734,28 @@ def _redact_kv_params(text: str) -> str:
             if rm is not None:
                 red_tok = rm.group(0)
                 after_red = val_start + rm.end()
-                is_double = red_tok.startswith("[[")
-                if post_ws or is_double:
-                    ws = after_red
-                    while ws < n and text[ws] in (" ", "\t"):
-                        ws += 1
-                    end = after_red
-                    has_tail = False
-                    if ws > after_red and ws < n:
-                        stop_m = stop_search(text, ws)
-                        cand_end = stop_m.start() if stop_m is not None else n
-                        if cand_end > ws:
-                            end = cand_end
-                            has_tail = True
-                    if has_tail or is_double:
-                        out_append(text[pos : match.start("pre_ws")] + sep + _REDACTED)
-                        pos = end
+                q_start = match.start("q")
+                if (
+                    q_start > 0
+                    and text[q_start - 1] == "["
+                    and red_tok.startswith("[")
+                    and not red_tok.startswith("[[")
+                    and red_tok.endswith("]]")
+                ):
+                    ws_chk = after_red
+                    while ws_chk < n and text[ws_chk] in (" ", "\t"):
+                        ws_chk += 1
+                    if ws_chk == n or _KV_VAL_STOP_RE.match(text, ws_chk) is not None:
+                        keep_end = after_red - 1
+                        out_append(text[pos:keep_end])
+                        pos = keep_end
                         continue
+                is_double = red_tok.startswith("[[") or red_tok.endswith("]]")
+                end, collapsed = _consume_redacted_chain(text, after_red, _kv_stop_end, is_double)
+                if collapsed:
+                    out_append(text[pos : match.start("pre_ws")] + sep + _REDACTED)
+                    pos = end
+                    continue
                 out_append(text[pos:after_red])
                 pos = after_red
                 continue
@@ -1538,9 +1773,25 @@ def _redact_kv_params(text: str) -> str:
 
 
 def _redact_bare_userinfo(text: str) -> str:
-    if ("@" not in text and "%40" not in text and "%2540" not in text) or (
-        ":" not in text and "%3" not in text and "%253" not in text
-    ):
+    if "@" not in text and "%40" not in text and "%2540" not in text:
+        return text
+    lower_t = text.lower()
+    has_colon = ":" in text or "%3a" in lower_t or "%253a" in lower_t
+    has_at_slash = (
+        "@/" in text
+        or "@%2f" in lower_t
+        or "@%252f" in lower_t
+        or "%40/" in text
+        or "%40%2f" in lower_t
+        or "%40%252f" in lower_t
+        or "%2540/" in text
+        or "%2540%2f" in lower_t
+        or "%2540%252f" in lower_t
+        or "redacted]/" in lower_t
+        or "redacted]%2f" in lower_t
+        or "redacted]%252f" in lower_t
+    )
+    if not has_colon and not has_at_slash:
         return text
     out: list[str] = []
     pos = 0
@@ -1552,9 +1803,6 @@ def _redact_bare_userinfo(text: str) -> str:
         pos = tok_end
 
         if "@" not in token and "%40" not in token and "%2540" not in token:
-            out.append(token)
-            continue
-        if ":" not in token and "%3a" not in token.lower() and "%253a" not in token.lower():
             out.append(token)
             continue
 
@@ -1569,6 +1817,34 @@ def _redact_bare_userinfo(text: str) -> str:
 
         at_m = _AT_SEP_RE.search(token)
         if at_m is None or at_m.end() >= len(token):
+            out.append(prefix + token)
+            continue
+
+        # Bare [REDACTED]/<secret>@host or [REDACTED]@/<secret>@host (brackets split _BARE_TOKEN_RE).
+        red_len = len(_REDACTED)
+        preceded_by_red = (
+            not prefix
+            and tok_start >= red_len
+            and text[tok_start - red_len : tok_start] == _REDACTED
+            and (tok_start == red_len or text[tok_start - red_len - 1] in " \t\n\"'<>`;,()|")
+        )
+        sl_after_at = _SLASH_SEP_RE.match(token, at_m.end())
+        if sl_after_at is not None:
+            at2_m = _AT_SEP_RE.search(token, sl_after_at.end())
+            if at2_m is not None and at2_m.end() < len(token) and token[at2_m.end()] in _HOST_LIKE_FIRST:
+                if preceded_by_red and at_m.start() == 0:
+                    out.append(token[at2_m.start() :])
+                else:
+                    out.append(prefix + _REDACTED + token[at2_m.start() :])
+                continue
+
+        if preceded_by_red:
+            sl_lead = _SLASH_SEP_RE.match(token, 0)
+            if sl_lead is not None and sl_lead.end() < at_m.start() and token[at_m.end()] in _HOST_LIKE_FIRST:
+                out.append(token[at_m.start() :])
+                continue
+
+        if ":" not in token and "%3a" not in token.lower() and "%253a" not in token.lower():
             out.append(prefix + token)
             continue
         if token[at_m.end()] not in _HOST_LIKE_FIRST:
@@ -1631,11 +1907,22 @@ def _sanitize_diagnostic(text: Any) -> str:
     return cleaned
 
 
+def _truncate_without_splitting_marker(cleaned: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    marker_len = len(_REDACTED)
+    search_start = max(0, limit - marker_len + 1)
+    idx = cleaned.find(_REDACTED, search_start, min(len(cleaned), limit + marker_len - 1))
+    if idx != -1 and idx < limit < idx + marker_len:
+        return cleaned[:idx]
+    return cleaned[:limit]
+
+
 def _format_diagnostic(text: str, limit: int = _MAX_DIAGNOSTIC_CHARS) -> str:
     cleaned = _sanitize_diagnostic(text)
-    if len(cleaned) > limit:
-        return cleaned[:limit]
-    return cleaned
+    return _truncate_without_splitting_marker(cleaned, limit)
 
 
 def _safe_exc_text(exc: BaseException) -> str:
