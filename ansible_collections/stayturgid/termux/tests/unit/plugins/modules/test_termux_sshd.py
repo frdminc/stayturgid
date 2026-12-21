@@ -523,7 +523,7 @@ def test_stale_listener_outputs_are_sanitized(mocker, tmp_path):
 # --- Sanitizer tests (ANSI, secret classes, preservation, idempotence, timing) ----------------
 
 
-def test_sanitizer_strips_24_ansi_control_bidi_and_surrogates():
+def test_sanitizer_strips_25_ansi_control_bidi_and_surrogates():
     cases = [
         ("\x1b[31merr\x1b[0m", "err"),
         ("\x1b[1;38;2;255;0;128mhi\x1b[m", "hi"),
@@ -548,6 +548,7 @@ def test_sanitizer_strips_24_ansi_control_bidi_and_surrogates():
         ("ok\x1b", "ok"),
         ("a\x00\x01\x02\x07\x08\x0b\x0c\x1fb", "ab"),
         ("a\x7f\x85\x9f\u200e\u200f\u202e\u2066\u2069\ufeffb", "ab"),
+        ("a\u200b\u200c\u00ad\u061c\u180eb", "ab"),
         ("a\ud800\udfffb", "ab"),
     ]
     for raw, expected in cases:
@@ -583,6 +584,65 @@ def test_sanitizer_redacts_secret_classes_idempotently():
             "lineOne",
         ),
         (_join("Priv", "ate-MAC: deadbeef123456\rnext"), "deadbeef123456"),
+        (
+            _join(
+                "PuTTY-User-Key-File-2: ssh-rsa\\nEncryption: none\\nPriv",
+                "ate-Lines: 1\\nAAAA",
+                probe_val,
+                "\\nPriv",
+                "ate-MAC: ",
+                probe_val,
+            ),
+            probe_val,
+        ),
+        (
+            _join(
+                "PuTTY-User-Key-File-2: ssh-rsa\\r\\nEncryption: none\\r\\nPriv",
+                "ate-Lines: 1\\r\\nAAAA",
+                probe_val,
+                "\\r\\nPriv",
+                "ate-MAC: ",
+                probe_val,
+            ),
+            probe_val,
+        ),
+        (
+            _join(
+                "PuTTY-User-Key-File-2: ssh-rsa\\rEncryption: none\\rPriv",
+                "ate-Lines: 1\\rAAAA",
+                probe_val,
+                "\\rPriv",
+                "ate-MAC: ",
+                probe_val,
+            ),
+            probe_val,
+        ),
+        (
+            _join(
+                "PuTTY-User-Key-File-3: ssh-ed25519\\rEncryption: none\\rArgon2-Salt: ",
+                probe_val,
+                "\\rPriv",
+                "ate-Lines: 1\\rAAAA",
+                probe_val,
+                "\\rPriv",
+                "ate-MAC: ",
+                probe_val,
+            ),
+            probe_val,
+        ),
+        (
+            _join(
+                "Pub",
+                "lic-Lines: 1\\nAAAA",
+                probe_val,
+                "\\nPriv",
+                "ate-Lines: 1\\nAAAA",
+                probe_val,
+                "\\nbadtail",
+            ),
+            probe_val,
+        ),
+        (_join("Priv", "ate-Lines: 1\\rAAAA", probe_val), probe_val),
         ("key=" + _join("M", "I", "I") + "A" * 77 + " ok", "A" * 77),
         (_join("https://hooks.slack", ".com/services/", "T12345/B12345/abcdef123456"), "abcdef123456"),
         (
@@ -593,6 +653,55 @@ def test_sanitizer_redacts_secret_classes_idempotently():
             _join("https://discord", ".com/api", "/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrSt"),
             "AbCdEfGhIjKlMnOpQrSt",
         ),
+        (
+            _join("https://discord", ".com/api/v10", "/webhooks/1234567890/AbCdEfGhIjKlMnOpQrSt"),
+            "AbCdEfGhIjKlMnOpQrSt",
+        ),
+        (_join("/api/v9", "/webhooks/12345678/AbCdEfGhIjKlMn"), "AbCdEfGhIjKlMn"),
+        (
+            _join("Auth", "orization: Dig", 'est username="a", response="', probe_val, '"'),
+            probe_val,
+        ),
+        (
+            _join("Proxy-Auth", "orization: Dig", 'est username="a", realm="r", response="', probe_val, '"'),
+            probe_val,
+        ),
+        (
+            _join("Auth", "orization:%20Dig", 'est%20username="a",%20response="', probe_val, '"'),
+            probe_val,
+        ),
+        (_join("Dig", 'est username="a", response="', probe_val, '"'), probe_val),
+        (_join("Dig", "est%20username=a,%20response=", probe_val), probe_val),
+        (
+            _join("AWS4-HMAC", "-SHA256 Credential=", probe_val, "/r, SignedHeaders=host, Sig", "nature=", probe_val),
+            probe_val,
+        ),
+        (
+            _join("[[Auth", "orization: Dig", 'est username="a", response="', probe_val, '"]]'),
+            probe_val,
+        ),
+        (
+            _join("Auth", "orization: Dig", 'est [[username="a", response="', probe_val, '"]]'),
+            probe_val,
+        ),
+        (
+            _join("Auth", "orization: [[Dig", 'est username="a", response="', probe_val, '"]]'),
+            probe_val,
+        ),
+        (
+            _join("Auth", "orization: Dig", 'est [REDACTED], response="', probe_val, '"'),
+            probe_val,
+        ),
+        (
+            _join("Auth", "orization: Dig", 'est [[ [REDACTED] ]], response="', probe_val, '"'),
+            probe_val,
+        ),
+        (
+            _join("[[Dig", 'est username="a", response="', probe_val, '"]]'),
+            probe_val,
+        ),
+        (_join("Auth", "orization: Dig", "est [[", probe_val, "]]"), probe_val),
+        (_join("Dig", "est [[", probe_val, "]]"), probe_val),
         (_join("API_", "TOK", "EN=", probe_val), probe_val),
         (_join("export ", "AUTH_", "TOK", 'EN="', probe_val, ' extra"'), probe_val),
         (_join("  ", "pass", "word: ", probe_val, " # note"), probe_val),
@@ -602,6 +711,14 @@ def test_sanitizer_redacts_secret_classes_idempotently():
         (_join(r"{\\\"", "sec", "ret", r"\\\":\\\"", probe_val, r"\\\"}"), probe_val),
         (_join("curl ", "-", "u", "ali", "ce", ":", probe_val, " https://example.com"), probe_val),
         (_join("curl ", "-", "u ", "ali", "ce", ":", probe_val, " https://example.com"), probe_val),
+        (_join("curl ", "-", "u ", "ali", "ce", " : ", probe_val, " https://example.com"), probe_val),
+        (_join("curl ", "-", "u ", "ali", "ce", ": ", probe_val, " https://example.com"), probe_val),
+        (_join("curl ", "-", "u ", "ali", "ce", " :", probe_val, " https://example.com"), probe_val),
+        (_join("curl ", "-", 'u "', "ali", "ce", '" : "', probe_val, '" https://example.com'), probe_val),
+        (_join("curl ", "--", "bea", "rer ", "//[REDACTED] ", probe_val), probe_val),
+        (_join("curl ", "--", "oauth2-bea", "rer ", "//[REDACTED] [REDACTED] ", probe_val), probe_val),
+        (_join("curl ", "--", "bea", "rer ", "//[REDACTED] /[REDACTED] ", probe_val), probe_val),
+        (_join("curl ", "--", "api-", "key ", "//[REDACTED] ", probe_val), probe_val),
         (_join("ok\r\nAuth", "orization: Bea", "rer ", probe_val, "\r\nnext"), probe_val),
         (_join("ok\\r\\nX-Auth-", "Tok", "en: ", probe_val, "\\r\\nnext"), probe_val),
         (_join("ok%0d%0aX-Auth-", "Tok", "en:%20", probe_val, "%0d%0anext"), probe_val),
@@ -613,7 +730,22 @@ def test_sanitizer_redacts_secret_classes_idempotently():
         (_join("X-Ovh-", "Signature: $1$", probe_val), probe_val),
         (_join("X-Auth-", "Tok", "en ", probe_val), probe_val),
         (_join("https://example.com/?tok", "en=", probe_val, "?. "), probe_val),
+        (_join("https://example.com/?tok", "en=[REDACTED] ", probe_val), probe_val),
+        (_join("https://example.com/?k", "ey=[REDACTED] ", probe_val, "&ok=1"), probe_val),
+        (_join("tok", "en=[REDACTED] ", probe_val, " reason"), probe_val),
+        (_join("X-Auth-", "Tok", "en: [REDACTED] ", probe_val), probe_val),
+        (_join("Auth", "orization: Bea", "rer [REDACTED] ", probe_val), probe_val),
+        (_join("prefix //=[REDACTED] ", probe_val, " suffix"), probe_val),
+        (_join("=//[REDACTED] [REDACTED] ", probe_val), probe_val),
         (_join("https://=[REDACTED] ", probe_val, "@example.com/api"), probe_val),
+        (_join("https://[REDACTED]@/", probe_val), probe_val),
+        (_join("https://[REDACTED]@[REDACTED]/", probe_val, "@example.com"), probe_val),
+        (_join("https://[REDACTED]/", probe_val, "@example.com"), probe_val),
+        (_join("https://[REDACTED]/", probe_val, "/@example.com"), probe_val),
+        (_join("https://[REDACTED]@%2f", probe_val), probe_val),
+        (_join("https://[REDACTED]//@ ", probe_val), probe_val),
+        (_join("https://[REDACTED]@", probe_val), probe_val),
+        (_join("https://[REDACTED]@", probe_val, "/p"), probe_val),
         (_join("https://[REDACTED]@my_bare_", probe_val), probe_val),
         (_join("https:// ", "ali", "ce", ":", probe_val, "@example.com/api"), probe_val),
         (_join("https://", "ali", "ce", "%3A", probe_val, "%40example.com/api"), probe_val),
@@ -651,9 +783,19 @@ def test_sanitizer_preserves_diagnostics_and_truncates_cleanly():
         "kex_exchange_identification: Connection reset by peer",
         "ssh -p 8022 m11",
         "id -u root",
+        "git push -u origin main",
+        "TOKEN_TTL=60 max_tokens=100",
+        "the bearer token arrived safely",
         "PasswordAuthentication no",
         "items=[a, [REDACTED]]",
         "See https://example.com and email alice@example.com",
+        "https://[REDACTED]@example.com:8443/api",
+        "[[Authorization: Digest [REDACTED]]]",
+        "digest algorithm is sha256",
+        "X-Auth-Token: [REDACTED] boom",
+        "invalid token: [REDACTED] for m11",
+        "curl --bearer [REDACTED] https://example.com",
+        "curl -u alice: https://example.com",
         "sshd -t: /data/data/com.termux/files/usr/etc/ssh/sshd_config line 5: error",
         "ssh-ed25519 sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5",
     ]
@@ -681,6 +823,7 @@ def test_sanitizer_50k_inputs_stay_linear_and_fast():
     inputs = [
         "[" * 50000,
         "[" * 49999 + "@",
+        "https://" + "@ " * 25000 + "example.com",
         "a%40" * 12500,
         "a%3Ab%40" * 6250,
         "a@" * 25000,
@@ -689,6 +832,8 @@ def test_sanitizer_50k_inputs_stay_linear_and_fast():
         _join("tok", "en=a ") * 6250,
         r"\"" * 25000,
         _join("M", "I", "I") + "A" * 49997,
+        _join("Priv", "ate-Lines: 0\\n") * 3000,
+        _join("Dig", "est a=1, ") * 4000,
     ]
     for sample in inputs:
         t0 = time.perf_counter()
