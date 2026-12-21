@@ -758,6 +758,108 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
         ("dbl_bracket_bare_at", _join("[[", gh, "]]@", tok), [gh, tok, "[["], ["[REDACTED]"]),
         ("dbl_bracket_double_at", _join("[[[REDACTED]]]", "@", "foo", "@example.com"), ["foo", "[["], ["@example.com"]),
         ("dbl_bracket_redacted", "[[[REDACTED]]]", ["[["], ["[REDACTED]"]),
+        (
+            "age_secret_41_lower",
+            _join("age-", "sec", "ret-key-1", "qpzry9x8", "gf2tvdw0", "s3jn54khc"),
+            [_join("qpzry9x8", "gf2tvdw0", "s3jn54khc")],
+            ["[REDACTED]"],
+        ),
+        (
+            "age_secret_mixed",
+            _join("Age-", "Sec", "ret-Key-1", "qpzry9x8", "gf2tvdw0", "s3jn54kh", "ce6mua7l"),
+            [_join("qpzry9x8", "gf2tvdw0", "s3jn54kh", "ce6mua7l")],
+            ["[REDACTED]"],
+        ),
+        (
+            "discord_short_id",
+            _join("https://disc", "ord.com/api/web", "hooks/12345/DiscShortSec_99ab"),
+            ["DiscShortSec_99ab", "12345"],
+            ["[REDACTED]"],
+        ),
+        (
+            "discord_rel_short",
+            _join("/api/web", "hooks/12345/DiscRelShort_99ab"),
+            ["DiscRelShort_99ab", "12345"],
+            ["[REDACTED]"],
+        ),
+        ("iso2022_ansi", "a\x1b(Bb\x1b$Bc\x1b$(Cd\x1b)0e", ["\x1b", "(B", "$B", "$(C", ")0"], ["abcde"]),
+        (
+            "http_userinfo_pct",
+            _join("http://", u, ":", pw, "%2Fx@example.com/p"),
+            [u, pw, "%2Fx"],
+            ["http://[REDACTED]@example.com/p"],
+        ),
+        (
+            "dbl_slash_eq_red_sp_x",
+            _join("https://x=[REDACTED] ", tok, "@example.com/p"),
+            [tok, "x="],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "crlf_hdr_generic_next",
+            _join(hdr_auth, ": ", s_br, " ", tok, "\r\nX-Next: ok"),
+            [tok],
+            [_join(hdr_auth, ": [REDACTED] X-Next: ok")],
+        ),
+        (
+            "crlf_hdr_non_hdr_tail",
+            _join(hdr_auth, ": [REDACTED] ", u, ":", pw),
+            [u, pw],
+            [_join(hdr_auth, ": [REDACTED]")],
+        ),
+        ("ovh_cons_key_q", _join('{"con', 'sumerKey": "', tok, '"}'), [tok], ['"[REDACTED]"']),
+        ("ovh_app_key_q", _join('{"app', 'licationKey": "', tok, '"}'), [tok], ['"[REDACTED]"']),
+        ("ovh_camel_cons_key_q", _join('{"ovhCon', 'sumerKey": "', tok, '"}'), [tok], ['"[REDACTED]"']),
+        (
+            "red_smug_slash_x",
+            _join("https://[REDACTED]/", tok, "/x@example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "red_smug_slash_inner_red",
+            _join("https://[REDACTED]/", tok, "/[REDACTED]@example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        ("red_smug_slash_bare_x", _join("[REDACTED]/", tok, "/x@example.com/p"), [tok], ["[REDACTED]@example.com/p"]),
+        (
+            "red_smug_slash_bare_inner",
+            _join("[REDACTED]/", tok, "/[REDACTED]@example.com/p"),
+            [tok],
+            ["[REDACTED]@example.com/p"],
+        ),
+        ("red_smug_tok_sp_kv", _join(k_tok, "=[REDACTED] ", tok), [tok], [_join(k_tok, "=[REDACTED] [REDACTED]")]),
+        (
+            "red_smug_tok_sp_kv_next",
+            _join(k_tok, "=[REDACTED] ", tok, " next"),
+            [tok],
+            [_join(k_tok, "=[REDACTED] [REDACTED] next")],
+        ),
+        (
+            "red_smug_tok_sp_kv_multi",
+            _join(k_tok, "=[REDACTED] ", tok, " ", pw),
+            [tok, pw],
+            [_join(k_tok, "=[REDACTED] [REDACTED] [REDACTED]")],
+        ),
+        (
+            "red_smug_tok_sp_kv_chain",
+            _join(k_tok, "=[REDACTED] api_key=[REDACTED] ", tok),
+            [tok],
+            [_join(k_tok, "=[REDACTED] api_key=[REDACTED] [REDACTED]")],
+        ),
+        (
+            "prose_bearer_real_after_kw",
+            _join("bea", "rer ", k_tok, " ", tok),
+            [tok],
+            [_join("bea", "rer ", k_tok, " [REDACTED]")],
+        ),
+        ("prose_bearer_colon_kw", _join("bea", "rer: ", k_tok), [k_tok], ["bea" + "rer: [REDACTED]"]),
+        ("trail_cli_comma", _join("cu", "rl ", "-", "u ", "u1:p1", ", done"), ["p1"], ["-u [REDACTED], done"]),
+        ("trail_cli_semi", _join("cu", "rl ", "-", "u ", "u1:p1", "; done"), ["p1"], ["-u [REDACTED]; done"]),
+        ("trail_cli_dot", _join("cu", "rl ", "-", "u ", "u1:p1", ". done"), ["p1"], ["-u [REDACTED]. done"]),
+        ("trail_cli_paren", _join("(cu", "rl ", "-", "u ", "u1:p1", ")"), ["p1"], ["(curl -u [REDACTED])"]),
+        ("trail_cli_tok_dot", _join("cu", "rl ", "-", "u ", tok, ". done"), [tok], ["-u [REDACTED]. done"]),
     ]
 
 
@@ -801,6 +903,12 @@ def test_sanitizer_redacts_all_classes_and_is_idempotent() -> None:
         _join("git -C /repo push -", "u upstream main"),
         _join("the ", "tok", "en length is 42 items"),
         _join("tok", "en expired while checking ", "Ba", "sic auth setup"),
+        _join("bea", "rer ", "tok", "en good news arrived"),
+        _join("bea", "rer auth failed"),
+        "https://[REDACTED]/api/v1/users",
+        "https://[REDACTED]/api/v1?email=a@example.com",
+        _join("tok", "en=[REDACTED] status=401"),
+        _join("tok", "en=[REDACTED] returned"),
     ]
     for sample in benign_samples:
         assert agh.sanitize_diagnostic(sample) == sample, f"over-redacted: {sample!r}"
@@ -869,6 +977,10 @@ def test_sanitizer_timing_linear_at_50k() -> None:
         "https_userinfo_rep": _join("https://", "a", ":", "b", "@") * (n // 12),
         "kv_rep": "k=v " * (n // 4),
         "plain_mixed": "rc=0 path=/opt/app ok:true " * 1600,
+        "red_smug_slash_no_at_50k": "https://[REDACTED]/https://[REDACTED]/" * 1300 + " @y",
+        "red_smug_pct_no_at_50k": "https://a%2fhttps://a%2f" * 2000 + " @y",
+        "red_smug_kv_rep_50k": _join("tok", "en=[REDACTED] ") * 2500,
+        "slash_red_at_50k": "/a" * 20000 + "[REDACTED]/@b",
     }
     slow: list[str] = []
     for name, payload in vectors.items():
