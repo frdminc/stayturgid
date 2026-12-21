@@ -1490,3 +1490,176 @@ def test_sanitizer_wave3_ansi_and_linear_timing() -> None:
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
         assert mod._sanitize_diagnostic(once) == once, "%s is not idempotent" % name
+
+
+def test_sanitizer_wave4_ppk_esc_cr_and_residuals() -> None:
+    sec = _join("Dyn", "Sec", "9482", "X7Q")
+    sec2 = _join("Sec", "Two", "7788", "Z")
+    sec_lower = _join("dyn", "sec", "lower", "only")
+    red = _join("[", "REDACTED", "]")
+    dred = _join("[", red, "]")
+
+    cases: dict[str, str] = {
+        "putty_ppk_esc_v2_r": _join(
+            "PuTTY-User-Key-File-",
+            "2: ssh-rsa\\r",
+            "Encryption: none\\r",
+            "Comment: ops\\r",
+            "Public-Lines: 1\\r",
+            "AAAAB3NzaC1yc2E\\r",
+            "Private-Lines: 1\\r",
+            "AAAA",
+            sec,
+            "\\rPrivate-MAC: ",
+            sec2,
+            "\\rdone",
+        ),
+        "putty_ppk_esc_v3_r": _join(
+            "PuTTY-User-Key-File-",
+            "3: ssh-ed25519\\r",
+            "Encryption: none\\r",
+            "Key-Derivation: Argon2id\\r",
+            "Argon2-Memory: 8192\\r",
+            "Private-Lines: 1\\r",
+            "AAAA",
+            sec,
+            "\\rPrivate-MAC: ",
+            sec2,
+            "\\rdone",
+        ),
+        "putty_ppk_esc_v2_r_eof": _join(
+            "PuTTY-User-Key-File-",
+            "2: ssh-rsa\\r",
+            "Encryption: none\\r",
+            "Private-Lines: 1\\r",
+            "AAAA",
+            sec,
+        ),
+        "putty_ppk_esc_v3_r_eof": _join(
+            "PuTTY-User-Key-File-",
+            "3: ssh-ed25519\\r",
+            "Encryption: none\\r",
+            "Private-Lines: 1\\r",
+            "AAAA",
+            sec,
+        ),
+        "putty_ppk_esc_partial_r": _join("Private-Lines: 1\\r", "AAAA", sec, "\\rPrivate-MAC: ", sec2),
+        "putty_ppk_esc_partial_eof_r": _join("Private-Lines: 1\\r", "AAAA", sec),
+        "pem_esc_r": _join(
+            "-----",
+            "BEGIN RSA ",
+            "PRIVATE KEY",
+            "-----\\r",
+            sec,
+            "\\r-----",
+            "END RSA ",
+            "PRIVATE KEY",
+            "-----\\rok",
+        ),
+        "cli_u_spaced": _join("curl -", "u alice ", sec, " https://example.com"),
+        "cli_u_spaced_red": _join("curl -", "u ", red, " ", sec, " https://example.com"),
+        "cli_u_spaced_dred": _join("curl -", "u ", dred, " ", sec, " https://example.com"),
+        "cli_u_spaced_colon": _join("curl -", "u alice: ", sec, " https://example.com"),
+        "cli_u_spaced_colon_red": _join("curl -", "u alice:", red, " ", sec, " https://example.com"),
+        "cli_u_spaced_quoted_url": _join('python -u "x.py"; curl -', "u alice ", sec, ' "https://example.com/p"'),
+        "cli_bearer_spaced": _join("curl --", "bearer alice ", sec, " https://example.com"),
+        "dbl_slash_eq_red_sp_tok": _join("token", "=//=", red, " ", sec),
+        "dbl_slash_eq_red_sp_bare": _join("//=", red, " ", sec),
+        "dbl_slash_eq_sp_red_sp": _join("token", "=// =", red, " ", sec),
+        "dbl_slash_eq_sp2_red_sp": _join("token", "=// = ", red, " ", sec),
+        "dbl_slash_eq_red_nosp": _join("//=", red, sec),
+        "dbl_slash_eq_red_lower": _join("token", "=//=", red, " ", sec_lower),
+        "dbl_slash_triple_eq": _join("token", "=///=", red, " ", sec),
+        "dbl_slash_x_eq": _join("token", "=x//=", red, " ", sec),
+        "dbl_slash_tok_sp": _join("token", "=// ", sec),
+        "dbl_slash_tok_eq_sp": _join("token", "=//= ", sec),
+        "dbl_slash_red_eq_red_sp": _join("//", red, "=", red, " ", sec),
+        "bearer_dbl_slash_eq": _join("Bearer //=", red, " ", sec),
+        "token_eq_ok_dbl_slash": _join("token", "=ok //=", red, " ", sec),
+        "dbl_slash_a_red_sp": _join("token", "=// a=", red, " ", sec),
+        "hdr_x_auth_token_nocolon": _join("X-Auth-", "Token ", sec),
+        "hdr_x_auth_token_nocolon_sp": _join("X Auth ", "Token ", sec),
+        "hdr_x_access_token_nocolon": _join("X-Access-", "Token ", sec),
+        "hdr_x_refresh_token_nocolon": _join("X-Refresh-", "Token ", sec),
+        "hdr_x_private_token_nocolon": _join("X-Private-", "Token ", sec),
+        "hdr_x_csrf_token_nocolon": _join("X-CSRF-", "Token ", sec),
+        "hdr_x_vault_token_nocolon": _join("X-Vault-", "Token ", sec),
+        "hdr_auth_token_nocolon": _join("auth-", "token ", sec),
+        "hdr_private_token_nocolon": _join("private-", "token ", sec),
+        "hdr_curl_x_auth_token_nocolon": _join("curl -H '", "X-Auth-", "Token ", sec, "' https://example.com"),
+        "red_at_bare_tok": _join(red, "@", sec),
+        "red_at_bare_tok_sp": _join(red, "@ ", sec),
+        "red_at_bare_tok_host": _join(red, "@", sec, " ok"),
+        "red_at_bare_tok_colon": _join(red, "@:", sec),
+        "red_at_bare_tok_chained": (red + "@") * 4,
+        "red_at_user_host": _join(red, "@", sec, "@example.com"),
+        "https_sp_at_colon": _join("https://", "alice: ", sec, "@example.com"),
+        "https_sp_at_scheme": _join("https:// ", sec, "@example.com"),
+        "https_sp_at_user": _join("https://", "alice ", sec, "@example.com"),
+        "https_sp_at_before": _join("https://", sec, " @example.com"),
+        "https_sp_at_user_pass_sp": _join("https://", "alice:", sec, " @example.com"),
+        "https_sp_at_colon_both": _join("https://", "alice: ", sec, " @example.com"),
+        "https_sp_at_scheme_sp_both": _join("https:// ", sec, " @example.com"),
+    }
+    for name, raw in cases.items():
+        out = _assert_sanitized_and_idempotent(raw, [sec, sec2, sec_lower])
+        assert red in out, "%s missing marker: %r" % (name, out)
+        assert "[[" not in out and "]]" not in out, "%s left nested brackets: %r" % (name, out)
+
+    exact_cases: list[tuple[str, str]] = [
+        (cases["putty_ppk_esc_v2_r"], "[REDACTED]\\rdone"),
+        (cases["putty_ppk_esc_v3_r"], "[REDACTED]\\rdone"),
+        (cases["putty_ppk_esc_partial_r"], "[REDACTED]"),
+        (cases["putty_ppk_esc_partial_eof_r"], "[REDACTED]"),
+        (cases["cli_u_spaced"], "curl -u [REDACTED] https://example.com"),
+        (cases["red_at_bare_tok_host"], "[REDACTED] ok"),
+        (cases["red_at_bare_tok_chained"], "[REDACTED]@"),
+        (cases["https_sp_at_colon"], "https://[REDACTED]@example.com"),
+        (cases["https_sp_at_before"], "https://[REDACTED]@example.com"),
+        (_join("https://example.com/p?", "token", "=", sec, ". ok"), "https://example.com/p?token=[REDACTED]. ok"),
+        (_join("token", "=", sec, ". ok"), "token=[REDACTED]. ok"),
+        (_join("?", "token", "=", sec, ". next"), "?token=[REDACTED]. next"),
+        (_join("https://example.com/p?", "token", "=", sec, "."), "https://example.com/p?token=[REDACTED]."),
+        (
+            _join("curl -", "u ", "alice", ":", sec, ' "https://example.com/p". ok'),
+            'curl -u [REDACTED] "https://example.com/p". ok',
+        ),
+        (
+            _join("curl -", "u ", "alice", ":", sec, " (https://example.com/p)"),
+            "curl -u [REDACTED] (https://example.com/p)",
+        ),
+        (
+            _join("curl -", "u ", "alice", ":", sec, " [https://example.com/p]"),
+            "curl -u [REDACTED] [https://example.com/p]",
+        ),
+    ]
+    for raw, expected in exact_cases:
+        assert _assert_sanitized_and_idempotent(raw, [sec, sec2, sec_lower]) == expected
+
+    benign_cases: list[str] = [
+        "https://example.com alice@example.com",
+        "https://example.com @alice",
+        "https://example.com/p alice@example.com",
+        "https://docs @team",
+        "https://[REDACTED]@example.com/api",
+        "https://[REDACTED]@app01:8080/api",
+        "[REDACTED]@example.com",
+        "[REDACTED]@localhost:8080",
+        "ssh [REDACTED]@host",
+        "X-Auth-Token header docs",
+        "access token expired",
+        "auth token invalid",
+        "refresh token revoked",
+        "https://example.com/p?token=[REDACTED]. ok",
+        "token=[REDACTED]. ok",
+    ]
+    for benign in benign_cases:
+        assert _assert_sanitized_and_idempotent(benign) == benign
+
+    # Verify chained bare @ and https:// + space-@ stay strictly linear.
+    red_at_50k = (red + "@") * 5000
+    assert _assert_sanitized_and_idempotent(red_at_50k) == "[REDACTED]@"
+    t0 = time.perf_counter()
+    mod._sanitize_diagnostic("https://" + ("@ " * 50000))
+    elapsed_50k = time.perf_counter() - t0
+    assert elapsed_50k < 0.25, "https_ats_sp_50k unexpectedly slow: %.4fs" % elapsed_50k

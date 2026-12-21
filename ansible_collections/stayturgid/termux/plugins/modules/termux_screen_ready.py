@@ -367,7 +367,12 @@ _CLI_U_UNQUOTED_VAL_RE = re.compile(
     r"(?:^|(?<=[\s;|&(\"'`]))"
     r"(--user|-[uU])"
     r"([ \t]*=[ \t]*|[ \t]+|(?=[A-Za-z0-9_.\[\]'-]*:))"
-    r"(?:\[+REDACTED\]+[^\s;|&)}\]><\"']*|[^\s;|&)}\]><\"']+)"
+    r"([^\s;|&)}\]><\"']+)"
+)
+_CLI_U_SPACED_CANDIDATE_RE = re.compile(
+    r"(?:^|(?<=[\s;|&(\"'`]))(?:--user|-[uU])"
+    r"(?:[ \t]*=[ \t]*|[ \t]+|(?=[A-Za-z0-9_.\[\]'-]*:))"
+    r"[^\s;|&)}\]><\"']+[ \t]+(?!(?:$|-|[\(\[]?(?i:https?|ftps?|ssh|wss?)://))"
 )
 _CLI_U_VAL_RE = re.compile(
     r"(?:^|(?<=[\s;|&(\"'`]))"
@@ -557,7 +562,13 @@ _BEARER_TOKEN_PROSE_FOLLOWERS = frozenset(
     }
 )
 
-_NOCOLON_API_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:x[ \t_-]{1,2})?api(?:[ \t_-]{1,4}key|key))([ \t]+)")
+_NOCOLON_API_KEY_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])("
+    r"(?:x[ \t_-]{1,2})?api(?:[ \t_-]{1,4}key|key)"
+    r"|x[ \t_-]{1,2}(?:auth|access|refresh|session|secret|private|csrf|xsrf|id|gitlab|github|vault)[ \t_-]{1,2}token"
+    r"|(?:auth|access|refresh|session|private)[_-]token"
+    r")([ \t]+)"
+)
 _NOCOLON_API_KEY_STOP_RE = re.compile(r"[\s,;}\"'\]<>:=]")
 _NOCOLON_PROSE_WORDS = frozenset(
     {
@@ -1061,6 +1072,8 @@ def _consume_line_sep(text: str, pos: int) -> tuple[int, bool]:
     if text[pos : pos + 4] == r"\r\n":
         return pos + 4, True
     if text[pos : pos + 2] == r"\n":
+        return pos + 2, True
+    if text[pos : pos + 2] == r"\r":
         return pos + 2, True
     return pos, False
 
@@ -1689,6 +1702,67 @@ def _redact_pct_at_slash(text: str) -> str:
     return "".join(out)
 
 
+def _preceded_by_cred_scheme_sep(text: str, slash_end: int) -> bool:
+    if slash_end < 4 or text[slash_end - 3 : slash_end] != "://":
+        return False
+    sch_start = slash_end - 3
+    while sch_start > 0 and (text[sch_start - 1].isalnum() or text[sch_start - 1] in ("+", "-", ".")):
+        sch_start -= 1
+    if sch_start == slash_end - 3:
+        return False
+    return text[sch_start : slash_end - 3].lower() not in _NON_CRED_COLON_SLASH_SCHEMES
+
+
+def _find_scheme_space_cred_start(
+    text: str,
+    tok_left: int,
+    left_floor: int,
+    left_part: str,
+    right_host_start: int,
+    n: int,
+) -> int | None:
+    p = tok_left
+    while p > left_floor and text[p - 1] in (" ", "\t"):
+        p -= 1
+    if p == tok_left or p <= left_floor:
+        return None
+    t1_end = p
+    t1_start = t1_end
+    while t1_start > left_floor and text[t1_start - 1] not in _BARE_CRED_LEFT_DELIMS:
+        t1_start -= 1
+    if t1_start == t1_end:
+        if left_part and _preceded_by_cred_scheme_sep(text, t1_end):
+            return tok_left
+        return None
+    t1 = text[t1_start:t1_end]
+    has_dot_right = False
+    r = right_host_start
+    while r < n and text[r] not in _BARE_CRED_RIGHT_DELIMS and text[r] != "/":
+        if text[r] == ".":
+            has_dot_right = True
+            break
+        r += 1
+    if _preceded_by_cred_scheme_sep(text, t1_start):
+        if t1.endswith(":") or ":" in t1:
+            return t1_start
+        if "." not in t1 and (left_part or has_dot_right or _looks_like_secret_token(t1)):
+            return t1_start
+        return None
+    if t1_start > left_floor and text[t1_start - 1] in (" ", "\t"):
+        p2 = t1_start
+        while p2 > left_floor and text[p2 - 1] in (" ", "\t"):
+            p2 -= 1
+        t2_start = p2
+        while t2_start > left_floor and text[t2_start - 1] not in _BARE_CRED_LEFT_DELIMS:
+            t2_start -= 1
+        if t2_start < p2 and text[p2 - 1] == ":" and _preceded_by_cred_scheme_sep(text, t2_start):
+            return t2_start
+        if t2_start == p2 and not left_part and _preceded_by_cred_scheme_sep(text, p2):
+            if "." not in t1 and (has_dot_right or _looks_like_secret_token(t1)):
+                return t1_start
+    return None
+
+
 def _redact_bare_creds(text: str) -> str:
     if "@" not in text:
         return text
@@ -1697,20 +1771,34 @@ def _redact_bare_creds(text: str) -> str:
     cursor = 0
     pos = 0
     min_tok_left = 0
+    text_find = text.find
+    left_delims = _BARE_CRED_LEFT_DELIMS
+    right_delims = _BARE_CRED_RIGHT_DELIMS
+    has_redacted = "REDACTED" in text
+    has_colon = ":" in text
+    has_slash = "/" in text
+    has_scheme_sep = "://" in text
     while pos < n:
-        at_idx = text.find("@", pos)
+        at_idx = text_find("@", pos)
         if at_idx == -1:
             break
         left_floor = cursor if cursor > min_tok_left else min_tok_left
+        if (at_idx == left_floor or text[at_idx - 1] in left_delims) and (
+            at_idx + 1 == n or text[at_idx + 1] in right_delims
+        ):
+            pos = at_idx + 1
+            min_tok_left = pos
+            continue
         tok_left = at_idx
-        while tok_left > left_floor and text[tok_left - 1] not in _BARE_CRED_LEFT_DELIMS:
+        while tok_left > left_floor and text[tok_left - 1] not in left_delims:
             tok_left -= 1
-        if text.startswith("REDACTED]", tok_left) or text.startswith("[REDACTED]", tok_left):
-            while tok_left > cursor and text[tok_left - 1] == "[":
-                tok_left -= 1
+        if has_redacted and tok_left < at_idx and text[tok_left] in ("R", "["):
+            if text.startswith("REDACTED]", tok_left) or text.startswith("[REDACTED]", tok_left):
+                while tok_left > cursor and text[tok_left - 1] == "[":
+                    tok_left -= 1
         tok_right = at_idx + 1
         last_at = at_idx
-        while tok_right < n and text[tok_right] not in _BARE_CRED_RIGHT_DELIMS:
+        while tok_right < n and text[tok_right] not in right_delims:
             if text[tok_right] == "/":
                 break
             if text[tok_right] == "@":
@@ -1718,7 +1806,7 @@ def _redact_bare_creds(text: str) -> str:
             tok_right += 1
 
         left_part = text[tok_left:last_at]
-        if last_at + 1 < n and text[last_at + 1] == "/":
+        if has_slash and last_at + 1 < n and text[last_at + 1] == "/":
             cont_start = last_at + 1
             while cont_start < n and text[cont_start] == "/":
                 cont_start += 1
@@ -1735,7 +1823,7 @@ def _redact_bare_creds(text: str) -> str:
                 pos = cont_last_at + 1
                 min_tok_left = pos
                 continue
-            if _is_bare_redacted_marker(left_part) and cont_end > cont_start:
+            if has_redacted and _is_bare_redacted_marker(left_part) and cont_end > cont_start:
                 seg_end = cont_start
                 while seg_end < cont_end and text[seg_end] != "/":
                     seg_end += 1
@@ -1746,11 +1834,11 @@ def _redact_bare_creds(text: str) -> str:
                 min_tok_left = pos
                 continue
 
-        colon_idx = left_part.find(":")
+        colon_idx = left_part.find(":") if has_colon and left_part else -1
         has_valid_right = (last_at + 1 < n) and (
             text[last_at + 1] == "/" or text[last_at + 1].isalnum() or text[last_at + 1] in (".", "_", "-", "[")
         )
-        at_delim_right = (last_at + 1 == n) or (text[last_at + 1] in _BARE_CRED_RIGHT_DELIMS)
+        at_delim_right = (last_at + 1 == n) or (text[last_at + 1] in right_delims)
         preceded_by_slash = tok_left > 0 and text[tok_left - 1] == "/"
         if colon_idx != -1:
             user_part = left_part[:colon_idx]
@@ -1758,10 +1846,7 @@ def _redact_bare_creds(text: str) -> str:
             if user_part == "":
                 if pass_part and (
                     (preceded_by_slash and (has_valid_right or at_delim_right))
-                    or (
-                        (tok_left == 0 or text[tok_left - 1] in _BARE_CRED_LEFT_DELIMS)
-                        and (has_valid_right or at_delim_right)
-                    )
+                    or ((tok_left == 0 or text[tok_left - 1] in left_delims) and (has_valid_right or at_delim_right))
                 ):
                     out.append(text[cursor:tok_left])
                     out.append(_REDACTED)
@@ -1804,6 +1889,15 @@ def _redact_bare_creds(text: str) -> str:
                     pos = last_at + 1
                     min_tok_left = pos
                     continue
+        if has_valid_right and has_scheme_sep:
+            sp_start = _find_scheme_space_cred_start(text, tok_left, left_floor, left_part, last_at + 1, n)
+            if sp_start is not None:
+                out.append(text[cursor:sp_start])
+                out.append(_REDACTED)
+                cursor = last_at
+                pos = last_at + 1
+                min_tok_left = pos
+                continue
         pos = last_at + 1
         min_tok_left = pos
     if cursor < n:
@@ -2100,11 +2194,36 @@ def _is_non_secret_trailing_token(
 ) -> bool:
     if not tok:
         return True
-    if skip_urls_and_flags and (tok.startswith("-") or _URL_SCHEME_PREFIX_RE.match(tok) is not None):
+    if skip_urls_and_flags and (tok.startswith("-") or _URL_SCHEME_PREFIX_RE.match(tok.lstrip("([")) is not None):
         return True
     if skip_param_assign and _PARAM_ASSIGN_WORD_RE.match(tok) is not None:
         return True
     return False
+
+
+def _trim_trailing_dot(text: str, start: int, end: int) -> int:
+    n = len(text)
+    while end > start and text[end - 1] == "." and (end == n or text[end].isspace()):
+        end -= 1
+    return end
+
+
+def _skip_slash_eq_prefix(text: str, pos: int) -> tuple[int, bool, bool]:
+    n = len(text)
+    if pos + 1 >= n or text[pos] != "/" or text[pos + 1] != "/":
+        return pos, False, False
+    scan = pos
+    while scan < n and text[scan] == "/":
+        scan += 1
+    while scan < n and text[scan] in (" ", "\t"):
+        scan += 1
+    saw_eq = False
+    if scan < n and text[scan] == "=":
+        saw_eq = True
+        scan += 1
+        while scan < n and text[scan] in (" ", "\t"):
+            scan += 1
+    return scan, True, saw_eq
 
 
 def _consume_smuggled_end(
@@ -2119,6 +2238,7 @@ def _consume_smuggled_end(
     allow_slash_prefix: bool = True,
     from_marker_end: int | None = None,
     initial_is_smug: bool = False,
+    trim_trailing_dot: bool = False,
 ) -> int | None:
     """Scan forward over chained [REDACTED]/[[REDACTED]]/'//' smuggling and return end index or None."""
     n = len(text)
@@ -2134,21 +2254,34 @@ def _consume_smuggled_end(
     if from_marker_end is not None:
         marker_count = 1
         scan = from_marker_end
-        last_end = from_marker_end
+        tok_end = _find_token_end_skip_redacted(text, scan, stop_re)
+        if trim_trailing_dot:
+            tok_end = _trim_trailing_dot(text, scan, tok_end)
+        if tok_end > scan:
+            saw_suffix = True
+            scan = tok_end
+        last_end = scan
     else:
-        if allow_slash_prefix and scan + 1 < n and text[scan] == "/" and text[scan + 1] == "/":
-            saw_slash = True
-            while scan < n and text[scan] == "/":
-                scan += 1
-            while scan < n and text[scan] in (" ", "\t"):
-                scan += 1
-            last_end = scan
+        saw_eq = False
+        if allow_slash_prefix:
+            scan, saw_slash, saw_eq = _skip_slash_eq_prefix(text, scan)
+            if saw_slash:
+                last_end = scan
         marker = _scan_redacted_marker(text, scan)
         if marker is None:
             if not saw_slash:
                 return None
-            # Bare '// <tok>' or '/// <tok>' without a [REDACTED] marker: let caller handle unless spaces followed '//'.
-            if scan == start or text[scan - 1] not in (" ", "\t"):
+            # Consume '// <tok>', '//=<tok>', or '//= <tok>'; let caller handle bare '//tok' without space/'='.
+            if saw_eq or (scan > start and text[scan - 1] in (" ", "\t")):
+                tok_end = _find_token_end_skip_redacted(text, scan, stop_re)
+                if trim_trailing_dot:
+                    tok_end = _trim_trailing_dot(text, scan, tok_end)
+                if tok_end > scan:
+                    scan = tok_end
+                    last_end = tok_end
+                else:
+                    return None
+            else:
                 return None
         else:
             m_end, m_nested = marker
@@ -2158,6 +2291,8 @@ def _consume_smuggled_end(
             scan = m_end
             last_end = m_end
             tok_end = _find_token_end_skip_redacted(text, scan, stop_re)
+            if trim_trailing_dot:
+                tok_end = _trim_trailing_dot(text, scan, tok_end)
             if tok_end > scan:
                 saw_suffix = True
                 scan = tok_end
@@ -2172,12 +2307,8 @@ def _consume_smuggled_end(
                 ws += 1
             sl = ws
             saw_chain_slash = False
-            if allow_slash_prefix and sl + 1 < n and text[sl] == "/" and text[sl + 1] == "/":
-                saw_chain_slash = True
-                while sl < n and text[sl] == "/":
-                    sl += 1
-                while sl < n and text[sl] in (" ", "\t"):
-                    sl += 1
+            if allow_slash_prefix:
+                sl, saw_chain_slash, _ = _skip_slash_eq_prefix(text, sl)
             nxt_marker = _scan_redacted_marker(text, sl)
             if nxt_marker is not None:
                 m_end, m_nested = nxt_marker
@@ -2189,6 +2320,8 @@ def _consume_smuggled_end(
                 scan = m_end
                 last_end = m_end
                 tok_end = _find_token_end_skip_redacted(text, scan, stop_re)
+                if trim_trailing_dot:
+                    tok_end = _trim_trailing_dot(text, scan, tok_end)
                 if tok_end > scan:
                     saw_suffix = True
                     scan = tok_end
@@ -2197,6 +2330,8 @@ def _consume_smuggled_end(
             if saw_chain_slash and sl < n:
                 saw_slash = True
                 tok_end = _find_token_end_skip_redacted(text, sl, stop_re)
+                if trim_trailing_dot:
+                    tok_end = _trim_trailing_dot(text, sl, tok_end)
                 if tok_end > sl:
                     scan = tok_end
                     last_end = tok_end
@@ -2211,6 +2346,8 @@ def _consume_smuggled_end(
             break
         is_smug_state = saw_slash or saw_nested or marker_count >= 2
         tok_end = _find_token_end_skip_redacted(text, ws, stop_re)
+        if trim_trailing_dot:
+            tok_end = _trim_trailing_dot(text, ws, tok_end)
         if tok_end <= ws:
             break
         tok = text[ws:tok_end]
@@ -2237,11 +2374,8 @@ def _consume_smuggled_end(
         if peek == scan or peek >= n:
             break
         p_sl = peek
-        if allow_slash_prefix and p_sl + 1 < n and text[p_sl] == "/" and text[p_sl + 1] == "/":
-            while p_sl < n and text[p_sl] == "/":
-                p_sl += 1
-            while p_sl < n and text[p_sl] in (" ", "\t"):
-                p_sl += 1
+        if allow_slash_prefix:
+            p_sl, _, _ = _skip_slash_eq_prefix(text, p_sl)
         if _scan_redacted_marker(text, p_sl) is None:
             break
 
@@ -2397,6 +2531,7 @@ def _redact_params(text: str) -> str:
                     skip_urls_and_flags=True,
                     skip_param_assign=True,
                     allow_secret_single_red_tail=True,
+                    trim_trailing_dot=(stop_re is _PARAM_STOP_RAW_RE),
                 )
                 if smug_end is not None and smug_end > scan_start:
                     out.append(text[cursor:val_start])
@@ -2406,9 +2541,37 @@ def _redact_params(text: str) -> str:
                     continue
 
         val_end = _find_token_end_skip_redacted(text, val_start, stop_re)
+        if stop_re is _PARAM_STOP_RAW_RE:
+            val_end = _trim_trailing_dot(text, val_start, val_end)
         if val_end == val_start:
             pos = op_end
             continue
+        if op_text == "=":
+            val_slice = text[val_start:val_end]
+            has_inline_marker = "[" in val_slice or "//" in val_slice
+            peek = val_end
+            while peek < n and text[peek] in (" ", "\t"):
+                peek += 1
+            if peek > val_end and peek < n:
+                has_slash_marker_after = False
+                if not has_inline_marker and text.startswith("//", peek):
+                    p_after, p_slash, _ = _skip_slash_eq_prefix(text, peek)
+                    has_slash_marker_after = p_slash and _scan_redacted_marker(text, p_after) is not None
+                if has_inline_marker or has_slash_marker_after:
+                    chain_end = _consume_smuggled_end(
+                        text,
+                        peek,
+                        stop_re,
+                        allow_single_red_tail=False,
+                        skip_urls_and_flags=True,
+                        skip_param_assign=True,
+                        allow_secret_single_red_tail=True,
+                        from_marker_end=val_end,
+                        initial_is_smug=("//" in val_slice or "[[" in val_slice or has_slash_marker_after),
+                        trim_trailing_dot=(stop_re is _PARAM_STOP_RAW_RE),
+                    )
+                    if chain_end is not None and chain_end > val_end:
+                        val_end = chain_end
         out.append(text[cursor:val_start])
         out.append(_REDACTED)
         cursor = val_end
@@ -2514,6 +2677,7 @@ def _redact_cli_always_secret(text: str) -> str:
         if val_end <= val_start:
             pos = val_start
             continue
+        val_end = _extend_cli_val_end(text, val_end)
         out.append(text[cursor:val_start])
         out.append(_REDACTED)
         cursor = val_end
@@ -2523,13 +2687,37 @@ def _redact_cli_always_secret(text: str) -> str:
     return "".join(out)
 
 
+def _extend_cli_val_end(text: str, val_end: int) -> int:
+    n = len(text)
+    peek = val_end
+    while peek < n and text[peek] in (" ", "\t"):
+        peek += 1
+    if peek > val_end and peek < n and text[peek] not in ("-", '"', "'"):
+        chain_end = _consume_smuggled_end(
+            text,
+            peek,
+            _CLI_STOP_RE,
+            allow_single_red_tail=False,
+            skip_urls_and_flags=True,
+            skip_param_assign=True,
+            allow_secret_single_red_tail=True,
+            from_marker_end=val_end,
+        )
+        if chain_end is not None and chain_end > val_end:
+            return chain_end
+    return val_end
+
+
 def _redact_cli_u_unquoted_smug(segment: str) -> str:
     n = len(segment)
     out: list[str] = []
     cursor = 0
     pos = 0
+    has_marker_or_slash = "[" in segment or "//" in segment
+    search_prefix = _CLI_U_UNQUOTED_PREFIX_RE.search
+    stop_search = _CLI_STOP_RE.search
     while pos < n:
-        match = _CLI_U_UNQUOTED_PREFIX_RE.search(segment, pos)
+        match = search_prefix(segment, pos)
         if match is None:
             break
         val_start = match.end()
@@ -2568,19 +2756,28 @@ def _redact_cli_u_unquoted_smug(segment: str) -> str:
                 continue
             pos = val_start
             continue
-        smug_end = _consume_smuggled_end(
-            segment,
-            val_start,
-            _CLI_STOP_RE,
-            allow_single_red_tail=False,
-            skip_urls_and_flags=True,
-            skip_param_assign=True,
-            allow_secret_single_red_tail=True,
-        )
+        smug_end: int | None = None
+        if has_marker_or_slash and ch in ("[", "/"):
+            smug_end = _consume_smuggled_end(
+                segment,
+                val_start,
+                _CLI_STOP_RE,
+                allow_single_red_tail=False,
+                skip_urls_and_flags=True,
+                skip_param_assign=True,
+                allow_secret_single_red_tail=True,
+            )
         if smug_end is not None and smug_end > val_start:
             val_end = smug_end
-        else:
+        elif has_marker_or_slash:
             val_end = _find_token_end_skip_redacted(segment, val_start, _CLI_STOP_RE)
+            if val_end > val_start:
+                val_end = _extend_cli_val_end(segment, val_end)
+        else:
+            stop_match = stop_search(segment, val_start)
+            val_end = stop_match.start() if stop_match is not None else n
+            if val_end > val_start:
+                val_end = _extend_cli_val_end(segment, val_end)
         if val_end <= val_start:
             pos = val_start
             continue
@@ -2598,11 +2795,15 @@ def _redact_cli_u_segment(segment: str) -> str:
         return segment
     cmd = _command_name_for_segment(segment)
     if cmd in _CRED_U_COMMANDS:
-        if "[" in segment or "//" in segment:
-            return _redact_cli_u_unquoted_smug(segment)
-        if '"' not in segment and "'" not in segment:
+        if (
+            "[" not in segment
+            and "//" not in segment
+            and '"' not in segment
+            and "'" not in segment
+            and _CLI_U_SPACED_CANDIDATE_RE.search(segment) is None
+        ):
             return _CLI_U_UNQUOTED_VAL_RE.sub(r"\1\2" + _REDACTED, segment)
-        return _CLI_U_VAL_RE.sub(_format_cli_val_replacement, segment)
+        return _redact_cli_u_unquoted_smug(segment)
     if ":" in segment:
         return _CLI_U_COLON_VAL_RE.sub(_format_cli_val_replacement, segment)
     return segment
@@ -2666,6 +2867,9 @@ def _redact_cli_flags(text: str) -> str:
                     skip_param_assign=True,
                     allow_secret_single_red_tail=True,
                 )
+                if smug_end is None or smug_end <= match.end():
+                    ext_end = _extend_cli_val_end(text, match.end())
+                    smug_end = ext_end if ext_end > match.end() else None
                 if smug_end is not None and smug_end > match.end():
                     out.append(text[cursor:val_start])
                     out.append(_REDACTED)
@@ -2950,7 +3154,7 @@ def _redact_standalone_auth(text: str) -> str:
 
 def _redact_nocolon_api_key_headers(text: str) -> str:
     low = text.lower()
-    if "api" not in low or "key" not in low:
+    if not (("api" in low and "key" in low) or "token" in low):
         return text
     n = len(text)
     out: list[str] = []
@@ -3013,7 +3217,7 @@ def _redact_smuggled_redacted(text: str) -> str:
         and "REDACTED]]" not in text
         and "//" not in text
         and "]/" not in text
-        and "]@/" not in text
+        and "]@" not in text
         and "]:/" not in text
         and "]%2f" not in text.lower()
         and _SMUG_ADJ_RE.search(text) is None
@@ -3083,7 +3287,7 @@ def _redact_smuggled_redacted(text: str) -> str:
                 search_from = end_pos
                 continue
 
-        # Case B: [REDACTED]@/<S>, [REDACTED]:/<S>, [REDACTED]//<S>, [REDACTED]%2F<S>, [REDACTED]/<S>.
+        # Case B: [REDACTED]@/<S>, [REDACTED]@<S>, [REDACTED]:/<S>, [REDACTED]//<S>, [REDACTED]%2F<S>, [REDACTED]/<S>.
         scan = right
         while scan < n:
             if text.startswith("@/", scan):
@@ -3094,6 +3298,26 @@ def _redact_smuggled_redacted(text: str) -> str:
                 if tok_end > cont_start:
                     scan = tok_end
                     continue
+                break
+            if text[scan] == "@" and not (left >= 3 and text[left - 3 : left] == "://"):
+                tok_start = scan + 1
+                while tok_start < n and text[tok_start] in (" ", "\t"):
+                    tok_start += 1
+                tok_end = _find_token_end_skip_redacted(text, tok_start, _SMUG_SLASH_STOP_RE)
+                tok = text[tok_start:tok_end]
+                if tok:
+                    if tok.startswith(":") and tok_end > tok_start + 1:
+                        scan = tok_end
+                        continue
+                    if "." not in tok:
+                        host_check = tok
+                        if ":" in tok:
+                            maybe_host, maybe_port = tok.rsplit(":", 1)
+                            if maybe_port.isdigit():
+                                host_check = maybe_host
+                        if host_check and _looks_like_secret_token(host_check):
+                            scan = tok_end
+                            continue
                 break
             if text.startswith(":/", scan):
                 cont_start = scan + 2
