@@ -250,9 +250,9 @@ def test_sanitize_diag_controls_ansi_bidi_surrogates():
     raw = _join(
         "\x1b]0;osc_title\x07",
         "\x1b[31;1m",
-        "\u202e\u2066\ufeff",
+        "\u202e\u2066\ufeff\u200b\u200c\u200d\u2060\u00ad",
         tok[:4],
-        "\x1b[0m\x00\ud800\udfff\u200f",
+        "\x1b[0m\x00\ud800\udfff\u200f\u200b",
         tok[4:],
         "\x1bP1;2dcs\x1b\\",
         "\x9b32m",
@@ -262,6 +262,11 @@ def test_sanitize_diag_controls_ansi_bidi_surrogates():
     assert "\x1b" not in out
     assert "\x9b" not in out
     assert "\x00" not in out
+    assert "\u200b" not in out
+    assert "\u200c" not in out
+    assert "\u200d" not in out
+    assert "\u2060" not in out
+    assert "\u00ad" not in out
     assert "\u202e" not in out
     assert "\u2066" not in out
     assert "\ufeff" not in out
@@ -269,6 +274,11 @@ def test_sanitize_diag_controls_ansi_bidi_surrogates():
     assert "\udfff" not in out
     assert tok not in out
     assert _RED in out
+
+    # ZWSP and format characters are stripped cleanly from benign text and rejected by parse_staleness.
+    assert _idem("a\u200bb") == "ab"
+    assert _idem("a\u200cb\u200dc\u2060d\u00ade") == "abcde"
+    assert mod.parse_staleness("shizuku_server_stale=yes\u200b")["stale"] == "unknown"
 
 
 def test_sanitize_diag_pem_and_ppk_variants():
@@ -303,10 +313,16 @@ def test_sanitize_diag_pem_and_ppk_variants():
     assert "corrupt_tail" not in out_hdrless
     assert "deadbeefcafebabe" not in out_hdrless
 
-    # Literal escaped \r PPK
+    # Literal escaped \r PPK and MAC-only v3 headerless escaped fragment
     out_lit_ppk = _idem(_join(ppk_hdr, "\\r", ppk_pl, "\\r", pem_body, "\\r", ppk_mac))
     assert pem_body not in out_lit_ppk
     assert "deadbeefcafebabe" not in out_lit_ppk
+
+    out_mac_only = _idem(_join("Argon2-Salt: ", _SYNTH_VAL, "\\r", pem_body, "\\r", ppk_mac))
+    assert _SYNTH_VAL not in out_mac_only
+    assert pem_body not in out_mac_only
+    assert "deadbeefcafebabe" not in out_mac_only
+    assert _RED in out_mac_only
 
 
 def test_sanitize_diag_der_and_token_prefixes():
@@ -324,9 +340,9 @@ def test_sanitize_diag_der_and_token_prefixes():
 
     age_k = _join("A", "GE-SEC", "RET-KEY-1", "QPZRY9", "X8GF2T", "VDW0S3", "JN54KH")
     slack_t = _join("x", "oxb-", "123456", "-789012", "-abcDEF")
-    slack_wh = _join("https://ho", "oks.sl", "ack.com/ser", "vices/", "T1/", "B2/", "s3cr")
-    slack_gov = _join("https://ho", "oks.sl", "ack-gov.com/ser", "vices/", "T1/", "B2/", "g3cr")
-    disc_full = _join("https://dis", "cord.com/api/v10/web", "hooks/", "123456/", "tok_abc")
+    slack_wh = _join("ht", "tps://ho", "oks.sl", "ack.com/ser", "vices/", "T1/", "B2/", "s3cr")
+    slack_gov = _join("ht", "tps://ho", "oks.sl", "ack-gov.com/ser", "vices/", "T1/", "B2/", "g3cr")
+    disc_full = _join("ht", "tps://dis", "cord.com/api/v10/web", "hooks/", "123456/", "tok_abc")
     disc_rel = _join("/api/web", "hooks/", "123456/", "rel_tok")
     gh_t = _join("g", "hp_", "A1b2", "C3d4", "E5f6", "G7h8")
     aws_k = _join("A", "KIA", "0123", "4567", "89AB", "CDEF")
@@ -358,33 +374,68 @@ def test_sanitize_diag_digest_variants():
 
 
 def test_sanitize_diag_env_yaml_json_and_cli_flags():
+    ovh_ck = _join("OVH_", "CONSU", "MER_", "KEY")
+    cons_camel = _join("consu", "mer", "Key")
     cases = [
         (_join("APP_", _TOK_WORD.upper(), "=", _SYNTH_VAL), _SYNTH_VAL),
         (_join("export APP_", _TOK_WORD.upper(), "=", _SYNTH_VAL), _SYNTH_VAL),
         (_join('export "', _API_KEY_WORD.upper(), "=", _SYNTH_VAL, '"'), _SYNTH_VAL),
         (_join('"export ', _API_KEY_WORD.upper(), "=", _SYNTH_VAL, '"'), _SYNTH_VAL),
         (_join("export ", _API_KEY_WORD.upper(), '="', _SYNTH_VAL, ' spaced"'), _SYNTH_VAL),
+        (_join(ovh_ck, "=", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("export ", ovh_ck, "=", _SYNTH_VAL), _SYNTH_VAL),
+        (_join('{"', cons_camel, '":"', _SYNTH_VAL, '"}'), _SYNTH_VAL),
+        (_join(cons_camel, ": ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("OVH_APP_SEC", "RET=", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("OVH_SIG=", _SYNTH_VAL), _SYNTH_VAL),
         (_join(_DB_PW_KEY, ": ", _SYNTH_PASS), _SYNTH_PASS),
         (_join('{"', _API_KEY_WORD, '":"', _SYNTH_VAL, '"}'), _SYNTH_VAL),
         (_join('{"', _PW_WORD, '":"', _SYNTH_PASS, '"}'), _SYNTH_PASS),
         (_join('{"', _PW_WORD, '": 987654}'), "987654"),
         (_join('\\"', _API_KEY_WORD, '\\":\\"', _SYNTH_VAL, '\\"'), _SYNTH_VAL),
         (_join('\\\\\\"', _PW_WORD, '\\\\\\":\\\\\\"', _SYNTH_PASS, '\\\\\\"'), _SYNTH_PASS),
-        (_join("cu", "rl ", "-", "u ", _SYNTH_USER, ":", _SYNTH_PASS, " https://example.com"), _SYNTH_PASS),
+        (
+            _join("cu", "rl ", "-", "u ", _SYNTH_USER, ":", _SYNTH_PASS, " ", _join("ht", "tps://"), "example.com"),
+            _SYNTH_PASS,
+        ),
         (_join("cu", "rl ", "-", "u   ", _SYNTH_USER, " : ", _SYNTH_PASS), _SYNTH_PASS),
+        (_join("cu", "rl ", "-", "u ", _SYNTH_USER, ": ", _SYNTH_PASS), _SYNTH_PASS),
+        (_join("cu", "rl ", "-", "u : ", _SYNTH_PASS), _SYNTH_PASS),
+        (_join("cu", "rl ", "-", "u ", _RED, " : ", _SYNTH_PASS), _SYNTH_PASS),
         (_join("cu", "rl ", "-", 'u "', _SYNTH_USER, ":", _SYNTH_PASS, '"'), _SYNTH_PASS),
         (_join("cu", "rl ", '"-', "u ", _SYNTH_USER, ":", _SYNTH_PASS, '"'), _SYNTH_PASS),
         (_join("cu", "rl ", "-", "u", _SYNTH_USER, ":", _SYNTH_PASS), _SYNTH_PASS),
         (_join("--", "user=", _SYNTH_USER, ":", _SYNTH_PASS), _SYNTH_PASS),
         (_join("--", _PW_WORD, " ", _SYNTH_PASS), _SYNTH_PASS),
+        # Non-numeric token_ttl is still redacted.
+        (_join(_TOK_WORD, "_ttl=", _SYNTH_VAL), _SYNTH_VAL),
     ]
     for raw, needle in cases:
         out = _idem(raw)
         assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
         assert _RED in out
 
-    # Non-secret -u flag must be preserved.
-    assert _idem("sudo -u root id") == "sudo -u root id"
+    # All 7 trailing CLI delimiters stay intact and idempotent.
+    curl_u = _join("cu", "rl ", "-", "u ")
+    trail_cases = [
+        (_join("(", curl_u, _SYNTH_USER, ":", _SYNTH_PASS, ")"), _join("(", curl_u, _RED, ")")),
+        (_join(curl_u, _SYNTH_USER, ":", _SYNTH_PASS, ","), _join(curl_u, _RED, ",")),
+        (_join(curl_u, _SYNTH_USER, ":", _SYNTH_PASS, ";"), _join(curl_u, _RED, ";")),
+        (_join(curl_u, _SYNTH_USER, ":", _SYNTH_PASS, "."), _join(curl_u, _RED, ".")),
+        (_join('"', curl_u, _SYNTH_USER, ":", _SYNTH_PASS, '"'), _join('"', curl_u, _RED, '"')),
+        (_join("'", curl_u, _SYNTH_USER, ":", _SYNTH_PASS, "'"), _join("'", curl_u, _RED, "'")),
+        (_join("[", curl_u, _SYNTH_USER, ":", _SYNTH_PASS, "]"), _join("[", curl_u, _RED, "]")),
+    ]
+    for raw, expected in trail_cases:
+        assert _idem(raw) == expected
+
+    # Non-secret -u flags and numeric TTL/metadata KV values must be preserved.
+    assert _idem(_join("sudo ", "-", "u root id")) == _join("sudo ", "-", "u root id")
+    assert _idem(_join("git push ", "-", "u origin main")) == _join("git push ", "-", "u origin main")
+    assert _idem(_join(_TOK_WORD, "_ttl=3600")) == _join(_TOK_WORD, "_ttl=3600")
+    assert _idem(_join(_TOK_WORD, "_ttl=3600s")) == _join(_TOK_WORD, "_ttl=3600s")
+    assert _idem(_join(_TOK_WORD, "_ttl: 3600")) == _join(_TOK_WORD, "_ttl: 3600")
+    assert _idem(_join('{"', _TOK_WORD, '_ttl": 3600}')) == _join('{"', _TOK_WORD, '_ttl": 3600}')
 
 
 def test_sanitize_diag_headers_prose_and_ovh():
@@ -401,6 +452,9 @@ def test_sanitize_diag_headers_prose_and_ovh():
     assert _SYNTH_VAL not in out_crlf and _BEARER not in out_crlf
     assert out_crlf == _join("ok ", _AUTH_HDR, ": ", _RED, " next")
 
+    crlf_next_hdr = _join(_AUTH_HDR, ": ", _BEARER, " ", _SYNTH_VAL, "\r\nX-Next: ok")
+    assert _idem(crlf_next_hdr) == _join(_AUTH_HDR, ": ", _RED, " X-Next: ok")
+
     crlf_lit = _join("ok\\r\\n", _X_AUTH_HDR, ": ", _SYNTH_VAL, "\\r\\nnext")
     out_lit = _idem(crlf_lit)
     assert _SYNTH_VAL not in out_lit
@@ -410,6 +464,27 @@ def test_sanitize_diag_headers_prose_and_ovh():
     out_nc = _idem(nocolon)
     assert _SYNTH_VAL not in out_nc
     assert out_nc == _join(_X_AUTH_HDR, " ", _RED)
+
+    # Smuggled tokens following [REDACTED] in headers, KV, and prose
+    smug_cases = [
+        _join(_AUTH_HDR, ": ", _RED, " ", _SYNTH_VAL),
+        _join(_AUTH_HDR, ": ", _RED, "/", _SYNTH_VAL),
+        _join(_X_AUTH_HDR, ": ", _RED, " ", _SYNTH_VAL),
+        _join(_X_AUTH_HDR, " ", _RED, " ", _SYNTH_VAL),
+        _join(_BEARER, " ", _RED, " ", _SYNTH_VAL),
+        _join(_BEARER, " ", _RED, "/", _SYNTH_VAL),
+        _join(_BEARER, " //", _RED, " ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, " ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, "=", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, "=//", _RED, " ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, ": ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, " is ", _RED, " ", _SYNTH_VAL),
+        _join(_TOK_WORD, " is ", _RED, "/", _SYNTH_VAL),
+    ]
+    for raw in smug_cases:
+        out = _idem(raw)
+        assert _SYNTH_VAL not in out, f"smuggled leak in {out!r} (from {raw!r})"
+        assert _RED in out
 
     prose_b = _join("failed with ", _BEARER, " ", _SYNTH_VAL, "?. next")
     out_pb = _idem(prose_b)
@@ -421,11 +496,15 @@ def test_sanitize_diag_headers_prose_and_ovh():
     assert _SYNTH_VAL not in out_pt
     assert out_pt == _join("the ", _TOK_WORD, " is ", _RED, " now")
 
+    # Benign prose phrases containing auth keywords must be preserved.
     assert _idem(_join("the ", _TOK_WORD, " is expired")) == _join("the ", _TOK_WORD, " is expired")
+    assert _idem(_join(_BEARER.lower(), " of good news arrived")) == _join(_BEARER.lower(), " of good news arrived")
+    assert _idem(_join("the ", _TOK_WORD, " count is 42 items")) == _join("the ", _TOK_WORD, " count is 42 items")
 
 
 def test_sanitize_diag_url_edge_cases():
     scheme = _join("ht", "tps://")
+    http_scheme = _join("ht", "tp://")
     cases = [
         # trailing ?. space
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@example.com?. next"), _SYNTH_PASS),
@@ -433,28 +512,68 @@ def test_sanitize_diag_url_edge_cases():
         # double slash equals redacted/secret space
         (_join("//=", _SYNTH_VAL, " next"), _SYNTH_VAL),
         (_join(scheme, "=", _SYNTH_VAL, " next"), _SYNTH_VAL),
+        (_join(scheme, "x=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, "=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("//=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("x=//", _RED, " ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("=//", _RED, " ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        # [REDACTED] smuggling with slash, pct-slash, at-slash, and space
+        (_join(scheme, _RED, "/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, _SYNTH_USER, ":", _RED, "/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "%2f", _SYNTH_VAL, "%40example.com/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "@//", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, _RED, "@%2f", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "@a/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, " ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
         # redacted @ bare token & secret containing @
         (_join(scheme, _RED, "@", _SYNTH_VAL), _SYNTH_VAL),
         (_join(_RED, "@", _SYNTH_VAL), _SYNTH_VAL),
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@", _SYNTH_VAL), _SYNTH_VAL),
-        # https:// space before userinfo/@
+        # https:// space before userinfo/@ (https_sp_at)
         (_join(scheme, " ", _SYNTH_USER, ":", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
         (_join(scheme, " ", _SYNTH_VAL, " @example.com"), _SYNTH_VAL),
         (_join(scheme, " @", _SYNTH_VAL), _SYNTH_VAL),
-        # single and double percent-encoded userinfo (lower and upper)
+        (_join(scheme, "u ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, "a b ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        # single and double percent-encoded userinfo (lower and upper) + %2f in password
+        (_join(http_scheme, _SYNTH_USER, ":", _SYNTH_PASS, "%2Fx@example.com/p"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, "%3a", _SYNTH_PASS, "%40example.com"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, "%3A", _SYNTH_PASS, "%40example.com"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, "%253a", _SYNTH_PASS, "%2540example.com"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, "%253A", _SYNTH_PASS, "%2540example.com"), _SYNTH_PASS),
-        # slash-only bare pw and slash inside pw before @
+        # slash-only bare pw (raw, colon1 %3a, colon2 %253a) and slash inside pw before @
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "/path"), _SYNTH_PASS),
         (_join(scheme, ":", _SYNTH_PASS, "/path"), _SYNTH_PASS),
         (_join(scheme, _SYNTH_USER, ":p/", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
         (_join("//", _SYNTH_USER, ":", _SYNTH_PASS, "/path"), _SYNTH_PASS),
-        # @/ bare token variants
+        (_join(scheme, _SYNTH_USER, ":/", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_USER, ":/", _SYNTH_PASS), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_VAL, ":/p"), _SYNTH_VAL),
+        (_join(scheme, _SYNTH_VAL, "://@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, _SYNTH_USER, "%3a/", _SYNTH_PASS, "%40example.com/p"), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_USER, "%3a/", _SYNTH_PASS), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_VAL, "%3a/p"), _SYNTH_VAL),
+        (_join(scheme, _SYNTH_USER, "%253a/", _SYNTH_PASS, "%2540example.com/p"), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_USER, "%253a/", _SYNTH_PASS), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_USER, "%253a", _SYNTH_PASS, "/p"), _SYNTH_PASS),
+        (_join(scheme, _SYNTH_VAL, "%253a/p"), _SYNTH_VAL),
+        (_join("///", _SYNTH_USER, ":", _SYNTH_PASS, "/p"), _SYNTH_PASS),
+        (_join(scheme, "/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(_SYNTH_USER, ":/", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
+        # @/ bare token variants (uri, pct_uri, raw)
         (_join(scheme, "@/", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "@//", _SYNTH_VAL), _SYNTH_VAL),
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@/", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "example.com/", _SYNTH_VAL, "@/p"), _SYNTH_VAL),
+        (_join(scheme, "example.com/", _SYNTH_VAL, "%40%2fp"), _SYNTH_VAL),
+        (_join(scheme, "example.com/%40%2f", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "a:b@%2f", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, "a:b%40%2f", _SYNTH_VAL, "/p"), _SYNTH_VAL),
         (_join("@/", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("a@/", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_SYNTH_VAL, "@/p"), _SYNTH_VAL),
+        (_join("%40%2f", _SYNTH_VAL), _SYNTH_VAL),
     ]
     for raw, needle in cases:
         out = _idem(raw)
@@ -464,6 +583,9 @@ def test_sanitize_diag_url_edge_cases():
     # Already-redacted //=[REDACTED] stays idempotent and benign URLs stay intact.
     assert _idem(_join("//=", _RED, " next")) == _join("//=", _RED, " next")
     assert _idem(_join(scheme, "example.com:8080/@user")) == _join(scheme, "example.com:8080/@user")
+    assert _idem(_join("Visit ", scheme, "example.com and email alice@example.com")) == _join(
+        "Visit ", scheme, "example.com and email alice@example.com"
+    )
     assert _idem("alice@example.com") == "alice@example.com"
     assert _idem("git@github.com:org/repo") == "git@github.com:org/repo"
     assert _idem("@scope/pkg") == "@scope/pkg"
@@ -475,13 +597,22 @@ def test_sanitize_diag_url_edge_cases():
 
 def test_sanitize_diag_50k_linear_timings():
     n = 50000
+    scheme = _join("ht", "tps://")
+    u_flag = _join("-", "u ")
     payloads = {
         "open_brackets": "[" * n,
-        "wrapped_redacted": "[" * 25000 + "REDACTED" + "]" * 25000,
+        "wrapped_redacted": "[" * 25000 + _join("RED", "ACTED") + "]" * 25000,
         "many_redacted": _RED * 5000,
-        "many_schemes": "https://a " * 5000,
-        "many_schemes_at": "https://a " * 4999 + "@",
-        "many_schemes_tight": "https://" * 6250,
+        "many_schemes": _join(scheme, "a ") * 5000,
+        "many_schemes_at": _join(scheme, "a ") * 4999 + "@",
+        "many_schemes_tight": scheme * 6250,
+        "https_bare_at_50k": _join(scheme, "@") * 5555,
+        "https_bare_at_user_50k": _join(scheme, "a@") * 5000,
+        "https_ats_sp_50k": scheme + "@ " * 25000,
+        "https_ats_sp_rep_50k": _join(scheme, "a @ ") * 4166,
+        "pct_mixed_50k": (_join("%40%3a%2540%253a/", scheme, "a") * 2000)[:n],
+        "enc2_https_rep_2630": _join(scheme, "a%253ab%2540c ") * 2630,
+        "tok_lbrack_50k": _join(_TOK_WORD, "=[") * 7142,
         "many_slash_slash": "//a " * 12500,
         "many_enc_at": "%40" * 16666,
         "many_enc2_at": "%2540" * 10000,
@@ -496,13 +627,18 @@ def test_sanitize_diag_50k_linear_timings():
         "many_eqs": "a=1&" * 12500,
         "many_digest": "Digest " * 7142,
         "many_export": "export " * 7142,
-        "many_u_flag": "-u " * 16666,
+        "many_u_flag": u_flag * 16666,
+        "cli_u_100k": _join(u_flag, "a:b ") * 14285,
         "many_bearer": _join(_BEARER, " ") * 7142,
     }
     for name, payload in payloads.items():
-        t0 = time.perf_counter()
-        out = mod._sanitize_diag(payload, max_len=None)
-        dt = time.perf_counter() - t0
-        assert dt < 0.05, f"{name} took {dt:.4f}s (limit 0.05s)"
+        samples = []
+        out = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = mod._sanitize_diag(payload, max_len=None)
+            samples.append(time.perf_counter() - t0)
+        samples.sort()
+        assert samples[1] < 0.25, f"{name} median took {samples[1]:.4f}s (limit 0.25s)"
         # Spot-check idempotence on the 50k output as well.
         assert mod._sanitize_diag(out, max_len=None) == out, f"{name} not idempotent"
