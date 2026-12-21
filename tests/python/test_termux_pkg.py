@@ -238,6 +238,7 @@ def test_validate_home_rejects_invalid(bad_home):
         float("inf"),
         float("-inf"),
         3600.1,
+        10**400,
         "5",
         None,
         _SubInt(5),
@@ -285,6 +286,9 @@ def test_build_subprocess_env_allowlists_and_validates():
     for dropped in ("BASH_ENV", "IFS", "PYTHONPATH", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN"):
         assert dropped not in env
 
+    empty_seg_env = mod._build_subprocess_env("/tmp/usr", {"HOME": "/tmp/h", "PATH": ":/usr/bin::/bin:"})
+    assert empty_seg_env["PATH"] == "/tmp/usr/bin:/usr/bin:/bin"
+
     with pytest.raises(ValueError):
         mod._build_subprocess_env("/tmp/usr", {})
     with pytest.raises(ValueError):
@@ -295,6 +299,9 @@ def test_build_subprocess_env_allowlists_and_validates():
         mod._build_subprocess_env("/tmp/usr", {"HOME": "/tmp/h", "TMPDIR": "relative"})
     with pytest.raises(ValueError):
         mod._build_subprocess_env("/tmp/usr", {"HOME": "/tmp/h", "LANG": "C\x00UTF-8"})
+    for bad_path in ("relative/bin", "/usr/bin:.", "/usr/bin:./bin", "/usr/bin:/usr/../bin"):
+        with pytest.raises(ValueError):
+            mod._build_subprocess_env("/tmp/usr", {"HOME": "/tmp/h", "PATH": bad_path})
 
 
 @pytest.mark.parametrize("bad_pid", [0, 1, -1, -50, True, False, "42", None, _SubInt(42)])
@@ -452,6 +459,25 @@ def test_shell_quotes_prefix_with_spaces(mocker, tmp_path):
     assert '"$PATH"' in out
 
 
+def test_shell_sanitizes_before_truncating_mocked_output(tmp_path):
+    secret_prefix = _join("gh", "p_", "0123456789")
+    secret_suffix = _join("abcdefghij", "KLMNOPQRST")
+    secret = secret_prefix + secret_suffix
+    mod_stub = SimpleNamespace(
+        params={"_termux_prefix": str(tmp_path), "force_confold": True},
+        run_command=lambda cmd, **kw: (1, "x" * 10 + " " + secret + " " + "z" * 20, "y" * 10 + " " + secret),
+    )
+    rc, out, err = mod._shell(mod_stub, "pkg update", max_output_bytes=22)
+    assert rc == 1
+    assert secret_prefix not in out
+    assert secret_prefix not in err
+    assert "ghp_" not in out
+    assert "ghp_" not in err
+    assert "[REDACTED]" in out
+    assert "[REDACTED]" in err
+    assert "stdout truncated" in out
+
+
 def test_main_rejects_bad_args_before_running_commands(mocker, monkeypatch):
     monkeypatch.setenv("HOME", "/tmp/valid-home")
     for args in (
@@ -544,6 +570,8 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
     hf = _join("h", "f_", "AbCdEfGh", "IjKlMnOp", "QrStUvWx")
     npm = _join("np", "m_", "AbCdEfGh", "12345678", "IjKlMnOp")
     disc = _join("M", "TIzNDU2Nzg5MDEyMzQ1Njc4OTAxMg", ".", "AbCdEf", ".", "0123456789abcdefghijklmnopq")
+    disc_p1_26_o = _join("O", "TIzNDU2Nzg5MDEyMzQ1Njc4O", ".", "AbCdEf", ".", "0123456789abcdefghijklmnopq")
+    disc_p1_19 = _join("M", "TIzNDU2Nzg5MDEyMzQ1", ".", "AbCdEf", ".", "0123456789abcdefghijklmnopq")
     xoxb = _join("xo", "xb-", "12345678", "9012-abc", "defghijk")
     akia = _join("AK", "IA", "IOSFODNN", "7EXAMPL", "E")
     asia = _join("AS", "IA", "Q2W3E4R5", "T6Y7U8I", "9")
@@ -559,6 +587,8 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
     )
     hawk_val = _join('Hawk id="', tok, '", ts="1353832234", nonce="n1", mac="', pw, '"')
     basic_b64 = _join("dXNl", "cjpw", "YXNz", "d29y", "ZA==")
+    basic_mixed = _join("AbCd", "EfGh", "IjKl")
+    basic_digit = _join("AAAA", "BBBB", "1234")
     return [
         ("ansi_csi", "\x1b[31merr " + tok + "\x1b[0m", "\x1b"),
         ("ansi_osc", "\x1b]0;title\x07ok", "\x1b"),
@@ -568,6 +598,8 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
         ("pem_unterm", "oops\n" + pem_unterm, _join("b3Bl", "bnNo")),
         ("hdr_bearer", "Authorization: Bearer " + tok, tok),
         ("hdr_basic", "Authorization: Basic " + basic_b64, basic_b64),
+        ("basic_mixed", "Basic " + basic_mixed, basic_mixed),
+        ("basic_digit", "Basic " + basic_digit, basic_digit),
         ("hdr_digest", 'Authorization: Digest username="alice", response="' + tok + '"', tok),
         ("hdr_hawk", "Authorization: " + hawk_val, tok),
         ("st_hawk", hawk_val, tok),
@@ -577,6 +609,10 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
         ("hdr_cookie", "Cookie: session=" + tok + "; pref=dark", tok),
         ("hdr_set_cookie", "Set-Cookie: sid=" + tok + "; HttpOnly", tok),
         ("hdr_x_api_key", "X-API-Key: " + tok, tok),
+        ("hdr_api_key_sp", "API Key: " + tok, tok),
+        ("hdr_x_api_key_sp", "X-API Key: " + tok, tok),
+        ("hdr_api_key_json_sp", '{"api-key" : "' + tok + '"}', tok),
+        ("hdr_api_key_sp_json", '{"API Key": "' + tok + '"}', tok),
         ("hdr_x_auth_token", "X-Auth-Token: " + tok, tok),
         ("hdr_private_token", "private-token: " + tok, tok),
         ("hdr_amz_sec", "x-amz-security-token: " + tok, tok),
@@ -588,11 +624,21 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
         ("json_pw", '{"password": "' + pw + '"}', pw),
         ("q_key", "https://example.com/api?key=" + tok + "&v=1", tok),
         ("q_code", "https://example.com/cb?code=" + tok, tok),
+        ("q_code_num", "https://example.com/cb?code=123", "123"),
+        ("exit_code_smug", "exit code=0 token=" + tok, tok),
+        ("uri_q_auth_code", "https://example.com/cb?auth_code=" + tok + "&ok=1", tok),
+        ("uri_q_auth_code_dash", "https://example.com/cb?auth-code=" + tok, tok),
+        ("uri_q_auth_code_pct", "https://example.com/go?next=https%3A%2F%2Fapp%2F%3Fauth_code%3D" + tok, tok),
+        ("uri_q_hmac", "https://example.com/hook?hmac=" + tok + "&v=1", tok),
+        ("uri_q_hmac_sig", "https://example.com/hook?hmac_signature=" + tok, tok),
+        ("uri_q_hmac_pct", "https://example.com/go?next=https%3A%2F%2Fapp%2F%3Fhmac%3D" + tok, tok),
+        ("uri_q_hub_sig", "https://example.com/hook?x-hub-signature-256=" + tok, tok),
         ("uri_q_sig", "https://example.com/obj?sig=" + tok + "&exp=99", tok),
         ("q_next_pct1", "https://example.com/go?next=https%3A%2F%2Fapp%2F%3Ftoken%3D" + tok, tok),
         ("q_next_pct2", "https://example.com/go?next=https%253A%252F%252Fapp%252F%253Ftoken%253D" + tok, tok),
         ("bare_q_enc_1", "token%3D" + tok + "%26x%3D1", tok),
         ("bare_q_acc_pct", "access%5Ftoken%3D" + tok, tok),
+        ("uri_user_only_at", "https://" + tok + "@example.com/path", tok),
         ("slash_only_pw", "https://alice/" + tok + "@example.com/repo", tok),
         ("empty_user_slash_pw", "https:///" + tok + "@example.com/repo", tok),
         ("slash_in_pw", "https://alice:ab/" + tok + "@example.com/repo", tok),
@@ -619,6 +665,8 @@ def _sanitizer_vectors() -> list[tuple[str, str, str]]:
         ("pfx_hf", "err " + hf, hf),
         ("pfx_npm", "err " + npm, npm),
         ("pfx_discord", "err " + disc, disc),
+        ("pfx_discord_p1_26_o", "err " + disc_p1_26_o, disc_p1_26_o),
+        ("pfx_discord_p1_19", "err " + disc_p1_19, disc_p1_19),
         ("pfx_xoxb", "err " + xoxb, xoxb),
         ("pfx_akia", "err " + akia, akia),
         ("pfx_asia", "err " + asia, asia),
@@ -660,7 +708,12 @@ def test_sanitizer_redacts_and_is_idempotent(name: str, raw: str, forbidden: str
 def test_sanitizer_preserves_benign_inputs():
     benign = [
         ("git_ssh", "git@github.com:org/repo.git"),
+        ("ssh_git_uri", "ssh://git@github.com/org/repo.git"),
         ("https_clean", "https://packages-cf.termux.dev/apt/termux-main"),
+        ("https_profile_at", "https://example.com/@alice/post"),
+        ("https_redacted_at", "https://[REDACTED]@example.com/path"),
+        ("exit_code", "exit code=0 status=ok"),
+        ("return_code", "return code=127"),
         ("apt_setting_up", "Setting up openssh (10.2p1-1) ..."),
         ("upper_redacted", "Authorization: [REDACTED]"),
         ("standalone_redacted", "error: [REDACTED] occurred"),
@@ -668,9 +721,18 @@ def test_sanitizer_preserves_benign_inputs():
         ("cli_benign", "ssh -p 8022 host && sudo -u nobody id"),
         ("hdr_benign", "Content-Type: application/json\nHost: example.com"),
         ("basic_prose", "Basic check passed for packages"),
+        ("basic_lower", "Basic authentication failed"),
+        ("basic_upper_only", "Basic AAAAAAAAAA"),
     ]
     for label, text in benign:
         assert mod._sanitize_diagnostic(text, max_len=None) == text, label
+
+    tok = _join("S3c", "Ret", "Tok", "987654", "XyZ")
+    assert mod._sanitize_diagnostic('{"api-key" : "' + tok + '"}', max_len=None) == '{"api-key" : "[REDACTED]"}'
+    assert mod._sanitize_diagnostic("https://" + tok + "@example.com/path", max_len=None) == (
+        "https://[REDACTED]@example.com/path"
+    )
+    assert mod._sanitize_diagnostic("exit code=0&token=" + tok, max_len=None) == "exit code=0&token=[REDACTED]"
 
 
 def test_sanitizer_linear_time_on_large_probes():
@@ -688,6 +750,14 @@ def test_sanitizer_linear_time_on_large_probes():
         ("auth_sp_50k", "Authorization: " + " " * 50_000 + "x"),
         ("bearer_100k", "Authorization: Bearer " + "a" * 100_000),
         ("bearer_nl_50k", "Bearer\n" + " \n" * 25_000 + "tok"),
+        ("basic_upper_8k", "Basic " + "A" * 8_000),
+        ("basic_upper_50k", "Basic " + "A" * 50_000),
+        ("basic_upper_100k", "Basic " + "A" * 100_000),
+        ("basic_lower_50k", "Basic " + "a" * 50_000),
+        ("basic_lower_100k", "Basic " + "a" * 100_000),
+        ("basic_repeat_8k", "Basic " * 8_000),
+        ("api_sp_50k", "api " * 12_500 + "key:"),
+        ("x_sp_api_50k", "x " * 12_500 + "api key:"),
         ("pct23_100k", "%23" * 33_000),
         ("pct2523_100k", "%2523" * 20_000),
         ("ansi_csi_60k", "\x1b[" + "1;" * 30_000 + "m"),
@@ -706,4 +776,5 @@ def test_sanitizer_linear_time_on_large_probes():
         t0 = time.perf_counter()
         mod._sanitize_diagnostic(payload, max_len=None)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.06, f"{label} took {elapsed:.4f}s (limit 0.06s)"
+        limit = 0.04 if label.startswith("basic_") else 0.06
+        assert elapsed < limit, f"{label} took {elapsed:.4f}s (limit {limit:.2f}s)"

@@ -162,7 +162,7 @@ _KNOWN_TOKEN_RE = re.compile(
     r"|AIza[0-9A-Za-z_-]{30,}"
     r"|sk-[A-Za-z0-9]{32,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|[MN][A-Za-z0-9_-]{23,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"
+    r"|[MNO][A-Za-z0-9_-]{18,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])"
     r")"
 )
@@ -175,7 +175,7 @@ _SLACK_WEBHOOK_RE = re.compile(
 _SENSITIVE_HEADERS = (
     r"proxy-authorization|authorization|set-cookie|cookie"
     r"|x-amz-security-token|x-amz-signature|x-amz-credential"
-    r"|x-goog-api-key|x-api-key|x-apikey|api-key|apikey"
+    r"|x-goog-api[ \t_-]*key|x[ \t_-]+api[ \t_-]*key|api[ \t_-]*key"
     r"|x-auth-token|x-access-token|x-secret-token|x-csrf-token|x-xsrf-token"
     r"|x-session-token|x-vault-token|x-gitlab-token|x-github-token"
     r"|private-token|job-token|deploy-token"
@@ -189,6 +189,7 @@ _AUTH_SCHEME_RE = re.compile(
     r"(?<![A-Za-z0-9_])(Bearer|Basic|Digest|Hawk|AWS4-HMAC-SHA256)(?=[ \t\n\"'\\]|$)",
     re.IGNORECASE,
 )
+_AUTH_TOK_STOP_RE = re.compile(r"[ \t\n\"'\\,;)}]")
 _SIGV4_STANDALONE_RE = re.compile(
     r"(?<![A-Za-z0-9_])(Credential|Signature)=([^,\s\"'\\]+)",
     re.IGNORECASE,
@@ -197,7 +198,9 @@ _DIGEST_HAWK_KEY_RE = re.compile(
     r"(?:id|ts|nonce|mac|ext|hash|app|dlg|username|realm|uri|response|cnonce|opaque|qop|nc|algorithm)\s*=",
     re.IGNORECASE,
 )
-_BASIC_SECRET_RE = re.compile(r"(?:[0-9+/=:_.-]|[A-Z].*[a-z]|[a-z].*[A-Z])")
+_BASIC_PUNCT_RE = re.compile(r"[0-9+/=:_.-]")
+_ASCII_UPPER_RE = re.compile(r"[A-Z]")
+_ASCII_LOWER_RE = re.compile(r"[a-z]")
 _SCHEME_BEFORE_SLASH_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,31}\Z")
 _NON_CRED_SCHEMES = frozenset({"mailto", "xmpp", "sip", "sips", "tel"})
 
@@ -232,10 +235,21 @@ _SENSITIVE_PARAM_NAMES = frozenset(
         "pass",
         "passphrase",
         "code",
+        "auth_code",
+        "authcode",
+        "authorization_code",
+        "oauth_code",
         "auth",
         "authorization",
         "sig",
         "signature",
+        "hmac",
+        "hmac_sig",
+        "hmac_signature",
+        "hmac_sha256",
+        "x_hmac_signature",
+        "x_hub_signature",
+        "x_hub_signature_256",
         "x_amz_signature",
         "x_amz_security_token",
         "x_amz_credential",
@@ -488,7 +502,7 @@ def _redact_headers(text: str) -> str:
         key_closed_before_colon = False
         colon_idx = text.find(":", match.end(1), hend)
         between = text[match.end(1) : colon_idx] if colon_idx != -1 else ""
-        if between in ('\\"', '"', "'"):
+        if between.rstrip(" \t") in ('\\"', '"', "'"):
             key_closed_before_colon = True
 
         # Check standalone line header (only whitespace before header name on line).
@@ -618,6 +632,13 @@ def _consume_attr_list(text: str, start: int) -> int:
     return pos if matched_any else start
 
 
+def _looks_like_basic_secret(raw_tok: str) -> bool:
+    """Return True if raw_tok contains basic-auth credential chars in linear O(N) time."""
+    if _BASIC_PUNCT_RE.search(raw_tok) is not None:
+        return True
+    return _ASCII_UPPER_RE.search(raw_tok) is not None and _ASCII_LOWER_RE.search(raw_tok) is not None
+
+
 def _redact_auth_schemes(text: str) -> str:
     out: list[str] = []
     pos = 0
@@ -683,17 +704,8 @@ def _redact_auth_schemes(text: str) -> str:
                     out.append(_REDACTED)
                 pos = end_pos
                 continue
-            tok_end = tok_start
-            while (
-                tok_end < n
-                and text[tok_end] not in " \t\n\"'\\,;)}"
-                and text[tok_end : tok_end + 2]
-                not in (
-                    "\\n",
-                    "\\r",
-                )
-            ):
-                tok_end += 1
+            m_tok = _AUTH_TOK_STOP_RE.search(text, tok_start)
+            tok_end = n if m_tok is None else m_tok.start()
             raw_tok = text[tok_start:tok_end]
             if not raw_tok or raw_tok == _REDACTED:
                 out.append(text[pos:tok_end])
@@ -736,19 +748,10 @@ def _redact_auth_schemes(text: str) -> str:
                     out.append(_REDACTED)
                 pos = end_pos
                 continue
-            tok_end = tok_start
-            while (
-                tok_end < n
-                and text[tok_end] not in " \t\n\"'\\,;)}"
-                and text[tok_end : tok_end + 2]
-                not in (
-                    "\\n",
-                    "\\r",
-                )
-            ):
-                tok_end += 1
+            m_tok = _AUTH_TOK_STOP_RE.search(text, tok_start)
+            tok_end = n if m_tok is None else m_tok.start()
             raw_tok = text[tok_start:tok_end]
-            if raw_tok != _REDACTED and len(raw_tok) >= 8 and _BASIC_SECRET_RE.search(raw_tok) is not None:
+            if raw_tok != _REDACTED and len(raw_tok) >= 8 and _looks_like_basic_secret(raw_tok):
                 out.append(text[pos:ws_start])
                 out.append(" ")
                 out.append(_REDACTED)
@@ -960,7 +963,7 @@ def _should_redact_authority(text: str, auth_start: int, at_pos: int, has_scheme
         return True
     if has_scheme and userinfo.lower() == "git":
         return False
-    return False
+    return has_scheme
 
 
 _URI_HARD_STOP_RE = re.compile(r"[ \t\n\"'<>\\)\]\}?]|://")
@@ -983,7 +986,8 @@ def _scan_authority_spans(text: str) -> list[tuple[int, int]]:
             while s_start > 0 and (text[s_start - 1].isalnum() or text[s_start - 1] in "+.-"):
                 s_start -= 1
             if s_start < s_end and _SCHEME_BEFORE_SLASH_RE.match(text[s_start:s_end]) is not None:
-                has_scheme = True
+                if text[s_start:s_end].lower() not in _NON_CRED_SCHEMES:
+                    has_scheme = True
         elif slash_idx > 0 and (text[slash_idx - 1].isalnum() or text[slash_idx - 1] == "_"):
             i = slash_idx + 2
             continue
@@ -1082,6 +1086,7 @@ def _scan_bare_userinfo_spans(text: str, covered: list[tuple[int, int]]) -> list
                 not inside_u
                 and user
                 and pw
+                and not pw.startswith("//")
                 and user.lower() not in _NON_CRED_SCHEMES
                 and not (user == _REDACTED and pw == "")
                 and "//" not in user
@@ -1101,6 +1106,7 @@ _PARAM_TRIGGERS = (
     "code",
     "auth",
     "sig",
+    "hmac",
     "sas",
     "jwt",
     "sess",
@@ -1180,6 +1186,19 @@ def _scan_param_spans(text: str, literal_hash_set: set[int] | None) -> list[tupl
                     vend = n
                     break
                 vend = m_stop.start()
+        if norm_key == "code" and vend > vstart:
+            raw_val = text[vstart:vend]
+            if raw_val.isascii() and raw_val.isdigit() and len(raw_val) <= 3:
+                ws_b = kstart
+                while ws_b > 0 and text[ws_b - 1] in (" ", "\t"):
+                    ws_b -= 1
+                if ws_b < kstart:
+                    w_b = ws_b
+                    while w_b > 0 and (text[w_b - 1].isalpha() or text[w_b - 1] == "_"):
+                        w_b -= 1
+                    if text[w_b:ws_b].lower() in ("exit", "return"):
+                        pos = vend + 1
+                        continue
         if vend > vstart and text[vstart:vend] != red:
             out.append((vstart, vend))
         pos = vend + 1 if vend >= vstart else vstart + 1
@@ -1580,7 +1599,10 @@ def _validate_prefix(value: Any) -> str:
 def _validate_timeout(timeout: Any) -> float:
     if type(timeout) not in (int, float):
         raise ValueError("timeout must be an exact int or float")
-    val = float(timeout)
+    try:
+        val = float(timeout)
+    except OverflowError as exc:
+        raise ValueError("timeout must be finite and within (0, %s]" % _MAX_CMD_TIMEOUT_S) from exc
     if not math.isfinite(val) or val <= 0.0 or val > _MAX_CMD_TIMEOUT_S:
         raise ValueError("timeout must be finite and within (0, %s]" % _MAX_CMD_TIMEOUT_S)
     return val
@@ -1630,7 +1652,15 @@ def _build_subprocess_env(prefix: str, source_env: dict[str, str] | None = None)
                 _validate_abs_path(entry, key)
             env[key] = ":".join(entries)
         elif key == "PATH":
-            env[key] = raw
+            if raw:
+                entries = [e for e in raw.split(":") if e]
+                for entry in entries:
+                    _validate_abs_path(entry, key)
+                    if any(part == "." for part in entry.split("/")):
+                        raise ValueError("environment variable PATH must not contain '.' path segments")
+                env[key] = ":".join(entries)
+            else:
+                env[key] = ""
         else:
             env[key] = raw
     base_path = env.get("PATH", "/usr/bin:/bin")
@@ -1820,25 +1850,27 @@ def _shell(
 
     if isinstance(module, AnsibleModule) and AnsibleModule.run_command is _ORIG_RUN_COMMAND:
         rc, out, err = _run_bounded_command(argv, env=env, timeout=timeout_s, max_output_bytes=cap)
-    else:
-        raw_rc, raw_out, raw_err = module.run_command(argv, use_unsafe_shell=False)
-        rc = raw_rc if type(raw_rc) is int else 1
-        out = (
-            raw_out
-            if type(raw_out) is str
-            else (raw_out.decode("utf-8", errors="replace") if type(raw_out) is bytes else str(raw_out or ""))
-        )
-        err = (
-            raw_err
-            if type(raw_err) is str
-            else (raw_err.decode("utf-8", errors="replace") if type(raw_err) is bytes else str(raw_err or ""))
-        )
-        if len(out) > cap:
-            out = out[:cap] + "\n...[stdout truncated]"
-        if len(err) > cap:
-            err = err[:cap] + "\n...[stderr truncated]"
+        return rc, _sanitize_diagnostic(out, max_len=None), _sanitize_diagnostic(err, max_len=None)
 
-    return rc, _sanitize_diagnostic(out, max_len=None), _sanitize_diagnostic(err, max_len=None)
+    raw_rc, raw_out, raw_err = module.run_command(argv, use_unsafe_shell=False)
+    rc = raw_rc if type(raw_rc) is int else 1
+    out = (
+        raw_out
+        if type(raw_out) is str
+        else (raw_out.decode("utf-8", errors="replace") if type(raw_out) is bytes else str(raw_out or ""))
+    )
+    err = (
+        raw_err
+        if type(raw_err) is str
+        else (raw_err.decode("utf-8", errors="replace") if type(raw_err) is bytes else str(raw_err or ""))
+    )
+    out = _sanitize_diagnostic(out, max_len=None)
+    err = _sanitize_diagnostic(err, max_len=None)
+    if len(out) > cap:
+        out = out[:cap] + "\n...[stdout truncated]"
+    if len(err) > cap:
+        err = err[:cap] + "\n...[stderr truncated]"
+    return rc, out, err
 
 
 def _pkg_list(module: Any, names: Any) -> list[str]:
