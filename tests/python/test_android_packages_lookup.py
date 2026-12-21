@@ -737,13 +737,136 @@ def test_sanitize_linear_time_under_adversarial_inputs() -> None:
         ("many_pem_begin", _join("-----", "BEGIN RSA PRIVATE KEY-----") * 2_000),
         ("many_esc_csi", "\x1b[" * 50_000),
         ("many_redacted", "[REDACTED] " * 10_000),
+        ("colon_dbl_open_50k", _join("tok", "en:") + "[" * 50_000),
+        ("eq_dbl_open_50k", _join("tok", "en=") + "[" * 50_000),
+        ("brack_8k_at", "[" * 8_000 + "@example.com"),
+        ("https_ats_sp_50k", _join("htt", "ps://") + "@ " * 25_000 + "example.com"),
+        ("pct_mixed_50k", _join("htt", "ps://") + "%252f%2540" * 5_000 + "example.com"),
+        ("enc2_https_rep_2630", _join("htt", "ps://%253a%2540") * 2_630),
     ]
     for name, payload in payloads:
         t0 = time.perf_counter()
-        out = mod._sanitize_diagnostic(payload)
+        out = mod._sanitize_diagnostic(payload, max_len=None)
         elapsed = time.perf_counter() - t0
         assert elapsed <= 0.50, f"{name}: took {elapsed:.4f}s"
         assert isinstance(out, str)
+
+
+def test_sanitize_wave2_core_extra_ovh_crlf_and_surrogate_guards() -> None:
+    s1 = _join("S3cr3t", "WaveTwo", "99")
+    gh_tok = _join("gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
+    gh_fine = _join("github", "_pat_", "11ABCDEFG0123456789_xyzABC123456789")
+    aws_k1 = _join("AK", "IA", "IOSFODNN7EXAMPL1")
+    aws_k2 = _join("AS", "IA", "0123456789ABCDEF")
+    slack_t = _join("xo", "xb-", "1234567890-abcdef")
+    gl_t = _join("gl", "pat-", "AbCdEf1234567890")
+    jwt_t = _join("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.", "abc123def456")
+
+    probes: list[tuple[str, str, list[str]]] = [
+        ("gh_pat_classic", _join("err ", gh_tok, " end"), [gh_tok]),
+        ("gh_pat_fine", _join("err ", gh_fine, " end"), [gh_fine]),
+        ("gh_pat_eq", _join("foo=", gh_tok), [gh_tok]),
+        ("gh_pat_cli_u", _join("curl -u ", gh_tok, ":x-oauth-basic ", "htt", "ps://api.github.com"), [gh_tok]),
+        ("aws_akia", _join("err ", aws_k1, " end"), [aws_k1]),
+        ("aws_akia_eq", _join("foo=", aws_k1), [aws_k1]),
+        ("aws_asia", _join("err ", aws_k2, " end"), [aws_k2]),
+        ("slack_prefix", _join("err ", slack_t, " end"), [slack_t]),
+        ("gitlab_prefix", _join("err ", gl_t, " end"), [gl_t]),
+        ("jwt_prefix", _join("err ", jwt_t, " end"), [jwt_t]),
+        ("ovh_app_key", _join("X-Ovh-", "App", "lication: ", s1), [s1]),
+        ("ovh_app_sec", _join("X-Ovh-", "Con", "sumer: ", s1), [s1]),
+        ("ovh_sig", _join("X-Ovh-", "Sig", "nature: $1$", s1), [s1]),
+        ("ovh_nocolon_app", _join("X-Ovh-", "App", "lication ", s1), [s1]),
+        ("ovh_nocolon_con", _join("X-Ovh-", "Con", "sumer ", s1), [s1]),
+        ("ovh_json", _join('{"x_ovh_', "app", 'lication": "', s1, '", "x_ovh_', "con", 'sumer": "', s1, '"}'), [s1]),
+        ("ovh_kv", _join("x_ovh_", "app", "lication=", s1, "&x_ovh_", "con", "sumer=", s1), [s1]),
+        ("dbl_digest_quoted_tag", _join("Auth", "orization: Dig", 'est "[[REDACTED]]" ', s1), [s1, "[["]),
+        ("dbl_digest_triple", _join("Auth", "orization: Dig", "est [[[REDACTED]]] ", s1), [s1, "[["]),
+        ("dbl_digest_quoted_val", _join("Auth", "orization: Dig", 'est [[REDACTED]] "', s1, '"'), [s1, "[["]),
+        ("dbl_digest_attached_eq", _join("Auth", "orization: Dig", "est [[REDACTED]]=", s1), [s1, "[["]),
+        ("dbl_digest_attached_sl", _join("Auth", "orization: Dig", "est [[REDACTED]]/", s1), [s1, "[["]),
+        ("dbl_digest_param_tag", _join("Auth", "orization: Dig", 'est response="[[REDACTED]]" ', s1), [s1, "[["]),
+        ("dbl_digest_eq", _join("Dig", "est=[[REDACTED]] ", s1), [s1, "[["]),
+        ("red_smug_at_slash_kv", _join("tok", "en=[REDACTED]@/", s1), [s1]),
+        ("red_smug_at_slash_bearer", _join("Bea", "rer [REDACTED]@/", s1), [s1]),
+        ("red_smug_at_slash_sl", _join("// [REDACTED]@/", s1), [s1]),
+        ("red_smug_at_slash_sp", _join("tok", "en=[REDACTED] @/", s1), [s1]),
+        ("red_smug_at_slash_uri_sp", _join("htt", "ps://[REDACTED] ", s1, " @/sock"), [s1]),
+        ("red_smug_colon_slash_uri", _join("htt", "ps://[REDACTED]:/", s1, "@host/p"), [s1]),
+        ("red_smug_colon_slash_kv", _join("tok", "en=[REDACTED]:/", s1), [s1]),
+        ("red_smug_colon_slash_sp", _join("htt", "ps://[REDACTED]:// ", s1, "@host/p"), [s1]),
+        ("red_smug_slash_uri", _join("htt", "ps://[REDACTED]/", s1, "@host/p"), [s1]),
+        ("red_smug_slash_bare", _join("[REDACTED]/", s1, "@host"), [s1]),
+        ("red_smug_slash_kv", _join("tok", "en=[REDACTED]/", s1), [s1]),
+        ("red_smug_slash_kv_sp", _join("tok", "en=[REDACTED] / ", s1), [s1]),
+        ("red_smug_slash_kv_eq", _join("tok", "en=[REDACTED]=", s1), [s1]),
+        ("red_smug_pct_slash_uri", _join("htt", "ps://[REDACTED]%2f", s1, "@host/p"), [s1]),
+        ("red_smug_pct2_slash_uri", _join("htt", "ps://[REDACTED]%252f", s1, "@host/p"), [s1]),
+        ("red_smug_pct_slash_kv", _join("tok", "en=[REDACTED]%2f", s1), [s1]),
+        ("red_smug_pct2_slash_kv", _join("tok", "en=[REDACTED]%252f", s1), [s1]),
+        ("slash_only_pw_bare_2", "alice://@host", ["alice"]),
+        ("slash_only_pw_bare_pct1", "alice://%40host", ["alice"]),
+        ("slash_only_pw_bare_enc1", "alice%3a%2f%2f%40host", ["alice"]),
+        ("slash_only_pw_bare_enc2", "alice%253a%252f%252f%2540host", ["alice"]),
+        ("at_slash_bare_uri_sub", _join("htt", "ps://", s1, "/sub@/sock"), [s1]),
+        ("at_slash_bare_uri_pw_sl", _join("htt", "ps://alice:", s1, "/x@host"), [s1]),
+        ("at_slash_bare_uri_esc_sl", _join("htt", "ps://", s1, "@\\/sock"), [s1]),
+        ("at_slash_bare_uri_dbl_at", _join("htt", "ps://u:", s1, "@@/sock"), [s1]),
+        ("at_slash_bare_uri_port", _join("htt", "ps://u:", s1, "@:8080/p"), [s1]),
+        ("at_slash_bare_uri_eof", _join("htt", "ps://u:", s1, "@"), [s1]),
+        ("at_slash_bare_uri_red_host", _join("htt", "ps://alice:", s1, "@[REDACTED]"), [s1]),
+        ("at_slash_bare_pct_uri_path", _join("htt", "ps://example.com/path/", s1, "%40%2Fp"), [s1]),
+        (
+            "at_slash_bare_pct_uri_nested",
+            _join("htt", "ps%3A%2F%2Fexample.com%3Fnext%3Dhtt", "ps%3A%2F%2F", s1, "%40%2Fsock"),
+            [s1],
+        ),
+        ("at_slash_bare_pct2_raw_scheme", _join("htt", "ps://alice%253a", s1, "%2540example.com/p"), [s1]),
+        ("at_slash_bare_raw_pct1", _join(s1, "%40%2fsock"), [s1]),
+        ("at_slash_bare_raw_pct2", _join(s1, "%2540%252fsock"), [s1]),
+        ("at_slash_bare_raw_mixed", _join(s1, "%40/foo"), [s1]),
+        ("red_at_bare_tok_chain", _join("[REDACTED]@", s1, "@host"), [s1]),
+        ("red_at_bare_tok_uri_chain", _join("htt", "ps://[REDACTED]@", s1, "@host"), [s1]),
+        ("red_at_bare_tok_pct1_chain", _join("[REDACTED]%40", s1, "%40host"), [s1]),
+        ("red_at_bare_tok_sp_at", _join("[REDACTED] ", s1, " @host"), [s1]),
+        ("red_at_bare_tok_alice_red_sl", _join("htt", "ps://alice:[REDACTED]/", s1, "@host"), [s1]),
+        ("https_sp_at_lead", _join("htt", "ps:// ", s1, "@example.com"), [s1]),
+        ("https_sp_at_colon", _join("htt", "ps://alice: ", s1, "@example.com"), [s1]),
+        ("https_sp_at_pre", _join("htt", "ps://alice:", s1, " @example.com"), [s1]),
+        ("https_sp_at_both", _join("htt", "ps://  ", s1, "  @example.com"), [s1]),
+        ("https_sp_at_slash", _join("htt", "ps://", s1, " @/sock"), [s1]),
+        ("https_sp_at_after_sp", _join("htt", "ps://", s1, "@ /sock"), [s1]),
+        ("crlf_hdr_raw", _join("ok Auth", "orization: ", s1, "\r\nend"), [s1]),
+        ("crlf_hdr_bearer", _join("ok Auth", "orization: Bea", "rer ", s1, "\r\nend"), [s1]),
+        ("lone_surrogate_hi", _join("tok", "\ud800", "en=", s1), [s1, "\ud800"]),
+        ("lone_surrogate_lo", _join("a", "\udfff", "b"), ["\udfff"]),
+    ]
+    for name, raw, forbidden in probes:
+        cleaned = mod._sanitize_diagnostic(raw)
+        for bad in forbidden:
+            assert bad not in cleaned, f"{name}: found {bad!r} in {cleaned!r}"
+        again = mod._sanitize_diagnostic(cleaned)
+        assert again == cleaned, f"{name}: not idempotent: {cleaned!r} != {again!r}"
+
+    # Verify lone surrogates are rejected by input validation too.
+    with pytest.raises(AnsibleError):
+        mod._validate_device_spec(_join("dev", "\ud800"))
+
+    # Verify additional preservation cases remain untouched and idempotent.
+    extra_preserved = [
+        _join("htt", "ps://example.com:8443/user@example.com"),
+        _join("htt", "ps://example.com/?email=alice%40example.com"),
+        _join("htt", "ps://example.com/[REDACTED]/path"),
+        _join("htt", "ps://[REDACTED]@example.com/p"),
+        "[REDACTED]@host.example",
+        "From: alice@example.com",
+        _join("htt", "ps://example.com @foo"),
+    ]
+    for raw in extra_preserved:
+        assert mod._sanitize_diagnostic(raw) == raw
+    crlf_out = mod._sanitize_diagnostic(_join("ok Auth", "orization: ", s1, "\r\nend"))
+    assert crlf_out.endswith(" end")
+    assert mod._sanitize_diagnostic(crlf_out) == crlf_out
 
 
 def test_module_file_mode_and_hygiene() -> None:
