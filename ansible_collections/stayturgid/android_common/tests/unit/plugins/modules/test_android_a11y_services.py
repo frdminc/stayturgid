@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -185,6 +186,7 @@ def test_accepts_valid_device_targets(mocker: Any, device: str) -> None:
         "dev\t",
         "dev\x9b",
         "dev\u2028",
+        "dev\u202e",
         "dev;id",
         "$(id)",
         "dev|cat",
@@ -251,6 +253,8 @@ def test_connect_is_best_effort_and_uses_safe_kwargs(mocker: Any) -> None:
         lambda sec: OSError(f"boom {_join('Bea', 'rer ')} {sec}"),
         lambda sec: ValueError(f"bad {_join('ht', 'tps:', '//u:', sec, '@host.example/p')}"),
         lambda sec: TypeError(f"oops {_join('to', 'ken=', sec)}"),
+        lambda sec: subprocess.TimeoutExpired(["adb", "-s", "dev", _join("to", "ken=", sec)], 30),
+        lambda sec: subprocess.CalledProcessError(2, ["adb", _join("Bea", "rer ") + sec]),
     ],
 )
 def test_run_command_exceptions_fail_sanitized(mocker: Any, exc_factory: Any) -> None:
@@ -297,6 +301,15 @@ def test_nonzero_rc_and_timeout_fail_sanitized(mocker: Any) -> None:
     assert out_fail["rc"] == 1
     assert secret not in out_fail["msg"]
 
+    out_stdout_fallback = run_module(
+        mocker,
+        dict(device="dev", connect=False),
+        cmd_results=[("settings get", (2, _join("pass", "word: ", secret), ""))],
+    )
+    assert out_stdout_fallback["failed"] is True
+    assert out_stdout_fallback["rc"] == 2
+    assert secret not in out_stdout_fallback["msg"]
+
     out_timeout = run_module(
         mocker,
         dict(device="dev", connect=False),
@@ -316,6 +329,8 @@ def test_bytes_stdout_and_service_component_filtering(mocker: Any) -> None:
     )
     assert out["failed"] is False
     assert "\x1b" not in out["services"]
+    # `services` intentionally keeps the sanitized raw string for diagnostics/compat.
+    assert "com.evil/.Svc;id" in out["services"]
     assert out["services_list"] == ["com.valid.one/.Svc", "com.valid.two/com.valid.two.Main"]
     assert out["services_count"] == 2
 
@@ -560,12 +575,118 @@ def test_sanitizer_preserves_benign_urls_and_prose() -> None:
         assert mod._sanitize_diagnostic(text) == text
 
 
+def test_sanitizer_wave2_regressions() -> None:
+    sec = "Zz9xQ7mK4pR2vW8nT5yH3jL6bC1dF0g"
+    der_rsa = _join("MI", "IEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ", "D" * 30)
+    der_ec = _join("MI", "GHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg", "E" * 30)
+    der_ed = _join("MC", "4CAQAwBQYDK2VwBCIEI", "F" * 40)
+
+    # Core leaks: YAML key-values and DER base64 PKCS#8 keys.
+    _assert_sanitized(_join("pass", "word: ", sec), must_hide=(sec,))
+    _assert_sanitized(_join("  pass", "word: '", sec, "'"), must_hide=(sec,))
+    _assert_sanitized(_join("pass", 'word: "', sec, '"'), must_hide=(sec,))
+    _assert_sanitized(_join("pass", "word: [RED", "ACTED] ", sec), must_hide=(sec,))
+    _assert_sanitized(_join("auth_", "token: ", sec), must_hide=(sec,))
+    _assert_sanitized(_join("signing_", "key: ", sec), must_hide=(sec,))
+    _assert_sanitized(_join("k", "ey=", der_rsa), must_hide=(der_rsa,))
+    _assert_sanitized(der_rsa, must_hide=(der_rsa,))
+    _assert_sanitized(_join("k", "ey=", der_ec), must_hide=(der_ec,))
+    _assert_sanitized(_join("k", "ey=", der_ed), must_hide=(der_ed,))
+    _assert_sanitized(_join("k", "ey=", sec), must_hide=(sec,))
+    _assert_sanitized(_join("k", "ey=", "0123456789abcdef0123456789abcdef"), must_hide=("0123456789abcdef",))
+
+    # All 12 extra leak families (multi-arg _join only).
+    uri_cases = (
+        _join("ht", "tps:", "//[RED", "ACTED]@/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//user:[RED", "ACTED]/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//user:[RED", "ACTED] /", sec, "@example.com/a"),
+        _join("ht", "tps:", "//[RED", "ACTED]/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//[RED", "ACTED]%2F", sec, "@example.com/a"),
+        _join("ht", "tps:", "//[RED", "ACTED]%252F", sec, "@example.com/a"),
+        _join("ht", "tps%3A%2F%2F%5BRED", "ACTED%5D%2F", sec, "%40example.com%2Fa"),
+        _join("ht", "tps:", "//user:/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//user:", sec, "/@example.com/a"),
+        _join("ht", "tps:", "//user:/", sec, "/@example.com/a"),
+        _join("user:/", sec, "@example.com"),
+        _join(sec, "://@example.com/a"),
+        _join(sec, ":///@example.com/a"),
+        _join("ht", "tps:", "//:/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//:", sec, "/@example.com/a"),
+        _join(":/", sec, "@example.com"),
+        _join(":///", sec, "@example.com"),
+        _join("://", sec, "@example.com/a"),
+        _join("ht", "tps:", "///", sec, "@example.com/a"),
+        _join("ht", "tps:", "/////", sec, "@example.com/a"),
+        _join("ht", "tps%3A%2F%2F%2F", sec, "%40example.com%2Fa"),
+        _join("ht", "tps:", "//@/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//u@/", sec, "@example.com/a"),
+        _join("ht", "tps:", "//@%2F", sec, "@example.com/a"),
+        _join("ht", "tps%3A%2F%2F%40%2F", sec, "%40example.com%2Fa"),
+        _join("ht", "tps:", "//%2540%252F", sec, "%2540example.com/a"),
+        _join("@/", sec, "@example.com/a"),
+        _join("[RED", "ACTED]@/", sec, "@example.com/a"),
+        _join("%40%2F", sec, "%40example.com/a"),
+        _join("%2540%252F", sec, "%2540example.com/a"),
+        _join("[RED", "ACTED]/", sec, "@example.com/a"),
+    )
+    for case in uri_cases:
+        _assert_sanitized(case, must_hide=(sec,), must_keep=("example.com",))
+
+    # No-colon apikey header variants.
+    for hdr in ("apikey ", "APIKEY ", "api_key ", "x_api_key "):
+        _assert_sanitized(_join(hdr, sec), must_hide=(sec,))
+
+    # Escaped JSON key-values (1x, 2x, single-quoted, inner escaped quote, unclosed).
+    _assert_sanitized(_join(r"{\"to", r"ken\": \"", sec, r"\"}"), must_hide=(sec,))
+    _assert_sanitized(_join(r"{\"to", r"ken\": \"pre\\\"", sec, r"\"}"), must_hide=(sec,))
+    _assert_sanitized(_join(r"{\"to", r"ken\": \"", sec), must_hide=(sec,))
+    _assert_sanitized(_join('{\\"to', 'ken\\": \\"', sec, '\\"}'), must_hide=(sec,))
+    _assert_sanitized(_join("{\\'to", "ken\\': \\'", sec, "\\'}"), must_hide=(sec,))
+    _assert_sanitized(
+        _join('{\\"to', 'ken\\": \\"', sec, '\\", \\"status\\": \\"ok\\"}'),
+        must_hide=(sec,),
+        must_keep=('\\"status\\": \\"ok\\"',),
+    )
+
+    # Unicode bidi controls and BOM stripped cleanly.
+    _assert_sanitized("\u202ehi\u202d\u2067\u2069\ufeff", must_hide=("\u202e", "\u202d", "\u2067", "\ufeff"))
+
+    # Preservation of benign YAML/key/header/URI prose.
+    benign = (
+        _join("pass", "word: is required"),
+        _join("pass", 'word: ""'),
+        "apikey missing from header",
+        "key=enabled_accessibility_services",
+        "key=com.example.foo",
+        "file:///srv/app/@foo",
+        "C:/data/alice@example.com",
+        _join("ht", "tps:", "//[RED", "ACTED]/path/to/page"),
+        '{\\"status\\": \\"ok\\", \\"count\\": 3}',
+    )
+    for text in benign:
+        assert mod._sanitize_diagnostic(text) == text
+
+
 def test_sanitizer_truncation_is_idempotent_and_hides_tail_secret() -> None:
     out1 = mod._sanitize_diagnostic("a " * 1050 + _join("to", "ken=secret123"))
     out2 = mod._sanitize_diagnostic(out1)
     assert out1 == out2
     assert "secret123" not in out1
     assert out1.endswith("...[truncated]")
+
+    # No space in [cut - 64, cut]: [REDACTED] straddling cut must not be split.
+    for offset in range(1, 10):
+        prefix = "x" * (2033 - offset)
+        text = prefix + mod._REDACTED + "y" * 50
+        trunc = mod._sanitize_diagnostic(text, max_len=2048)
+        assert mod._sanitize_diagnostic(trunc, max_len=2048) == trunc
+        assert len(trunc) <= 2048
+        assert trunc.endswith("...[truncated]")
+        body = trunc[: -len("...[truncated]")].rstrip()
+        assert body == prefix
+
+    # When marker starts at index 0 and straddles cut, omit leading space.
+    assert mod._sanitize_diagnostic(mod._REDACTED + "y" * 40, max_len=20) == "...[truncated]"
 
 
 def test_sanitizer_is_linear_time() -> None:
@@ -583,6 +704,12 @@ def test_sanitizer_is_linear_time() -> None:
         _join("to", "ken= [RED", "ACTED] ") * (size // 18),
         _join("// [RED", "ACTED] ") * (size // 14),
         _join("ht", "tps:", "//") + "a:" * (size // 2) + "@host",
+        _join("to", "ken:") + "[[" * (size // 2),
+        _join("to", "ken=") + "[" * size,
+        _join(r"{\"to", r"ken\": ") + "\\" * (size // 2),
+        _join(r"{\"to", r"ken\": \"a\", ") * 2500,
+        _join("ht", "tps:", "//") + "a:/" * (size // 6),
+        _join("ht", "tps:", "//") + "/@" * (size // 4),
     )
     for payload in payloads:
         t0 = time.perf_counter()
