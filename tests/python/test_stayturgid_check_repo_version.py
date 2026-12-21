@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -334,6 +335,7 @@ def test_main_cli_semantics_and_keyboard_interrupt(tmp_path: Path):
     assert "stayturgid 9.9 on GitHub" in calls1
     assert "--proto =https" in calls1
     assert "--proto-redir =https" in calls1
+    assert "--max-redirs 5" in calls1
 
     # Same version does not re-notify.
     log.write_text("", encoding="utf-8")
@@ -517,6 +519,89 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str]]]:
         ("dbl_bracket_bare_at", _j("[[", gh, "]]@", tok), [gh, tok, "[["]),
         ("dbl_bracket_double_at", _j("[[[REDACTED]]]", "@", "foo", "@example.com"), ["foo", "[["]),
         ("dbl_bracket_redacted", "[[[REDACTED]]]", ["[["]),
+        ("age_secret_41", _j("AGE-SECRET-", "KEY-1", "A" * 41), [_j("AGE-SECRET-", "KEY-1", "A" * 41)]),
+        ("age_secret_59", _j("AGE-SECRET-", "KEY-1", "B" * 59), [_j("AGE-SECRET-", "KEY-1", "B" * 59)]),
+        (
+            "digest_hdr",
+            _j(hdr_auth, ": ", "Di", "gest ", 'username="', u, '", realm="a", response="', tok, '", opaque="', pw, '"'),
+            [tok, pw],
+        ),
+        (
+            "digest_hdr_inline",
+            _j("err ", hdr_auth, ": ", "Di", "gest ", 'username="', u, '", response="', tok, '"'),
+            [tok],
+        ),
+        (
+            "digest_standalone",
+            _j("Di", "gest ", 'username="', u, '", realm="a", nonce="', pw, '", response="', tok, '"'),
+            [tok, pw],
+        ),
+        (
+            "digest_standalone_unq",
+            _j("Di", "gest ", "username=", u, ", response=", tok, ", cnonce=", pw),
+            [tok, pw],
+        ),
+        (
+            "digest_brackets",
+            _j("[[", "Di", "gest ", 'username="', u, '", response="', tok, '"]]'),
+            [tok],
+        ),
+        ("dbl_bracket_digest_tok", _j("[[", tok, "]]@sha256:abcdef"), [tok, "[["]),
+        ("dbl_bracket_digest_upw", _j("[[", u, ":", pw, "]]@sha256:abcdef"), [pw, "[["]),
+        ("discord_rel", _j("/api/v9/", "web", "hooks/", "123456789012345678/", tok), [tok, "123456789012345678"]),
+        ("discord_rel_short", _j("/api/", "web", "hooks/", "1234567890/", tok), [tok, "1234567890"]),
+        (
+            "ppk_partial_hdrless",
+            _j("Private-", "Lines: 1\\r", ppk_body, "\\r", ppk_mac),
+            [ppk_body, "deadbeef01234567"],
+        ),
+        (
+            "ppk_v2_n_bad_tail_hdrless",
+            _j("Private-", "Lines: 1\\n", ppk_body, "\\nPrivate-", "Hash: deadbeef01234567"),
+            [ppk_body, "deadbeef01234567"],
+        ),
+        ("ppk_v3_r_only_hdrless", _j("Private-", "Lines: 1\\r", ppk_body), [ppk_body]),
+        ("ppk_pub_hdrless", _j("Public-", "Lines: 1\\r", ppk_body, "\\r", ppk_mac), [ppk_body, "deadbeef01234567"]),
+        ("ppk_v3_r_only_mac_real", _j(ppk_body, "\r", ppk_mac), [ppk_body, "deadbeef01234567"]),
+        ("ppk_v3_r_only_mac_esc", _j(ppk_body, "\\r", ppk_mac), [ppk_body, "deadbeef01234567"]),
+        ("red_smug_tok_sp", _j("https", "://[REDACTED] ", tok), [tok]),
+        ("red_smug_tok_sp_pct20", _j("https", "://[REDACTED]%20", tok), [tok]),
+        ("red_smug_tok_sp_uri", _j("https", "://[REDACTED] ", tok, "@example.com/p"), [tok]),
+        ("red_smug_tok_sp_uri_sp", _j("https", "://[REDACTED] ", tok, " @example.com/p"), [tok]),
+        ("red_smug_tok_sp_uri_dbl", _j("https", "://[REDACTED] [REDACTED] ", tok, "@example.com/p"), [tok]),
+        ("red_smug_pct_slash", _j("https", "://[REDACTED]%2f", tok, "%40example.com/p"), [tok, "[RE[REDACTED]"]),
+        ("dbl_slash_eq_red_sp", _j("https", "://=[REDACTED] ", tok), [tok]),
+        ("dbl_slash_eq_red_sp_at", _j("https", "://=[REDACTED] ", tok, "@example.com/p"), [tok]),
+        ("eq_dbl_slash_red_red_sp", _j("url=//=[REDACTED] [REDACTED] ", tok), [tok]),
+        ("slash_only_pw_bare_colon1", _j("https", ":///:12345"), ["12345"]),
+        ("slash_only_pw_bare_colon2", _j("https", "://:12345"), ["12345"]),
+        ("slash_only_pw_bare_3slash", _j("https", ":///", tok), [tok]),
+        ("slash_only_pw_bare_3slash_port", _j("https", "://///", tok, ":1234"), [tok, "1234"]),
+        ("slash_only_pw_bare_spaced", _j("https", ":///: ", tok), [tok]),
+        ("slash_only_pw_bare_schemeless", _j("///:", tok), [tok]),
+        ("slash_red_colon_s", _j("https", "://[REDACTED]/:", tok), [tok]),
+        ("slash_only_ipv6_nonport", _j("https", "://[::1]:", tok), [tok]),
+        ("at_slash_bare_raw_pct", _j(u, "@%2f", tok), [tok]),
+        ("at_slash_bare_raw_2pct", _j(u, "@%252f", tok), [tok]),
+        ("at_slash_bare_raw_enc_at", _j(u, "%40/", tok), [tok]),
+        ("at_slash_bare_raw_sp", _j(u, "@ /", tok), [tok]),
+        ("at_slash_bare_raw_bs", _j(u, "@\\", tok), [tok]),
+        ("cli_u_spaced_colon_l", _j("cu", "rl ", "-", "u ", u, " :", pw), [pw]),
+        ("cli_u_spaced_colon_r", _j("cu", "rl ", "-", "u ", u, ": ", pw), [pw]),
+        ("cli_u_spaced_colon_both", _j("cu", "rl ", "-", "u ", u, " : ", pw), [pw]),
+        ("cli_u_spaced_empty_u", _j("cu", "rl ", "-", "u : ", pw), [pw]),
+        ("cli_u_spaced_red_colon", _j("cu", "rl ", "-", "u [REDACTED] : ", pw), [pw]),
+        ("https_sp_at_mid", _j("https", "://", u, ": ", pw, "@example.com/p"), [pw]),
+        ("https_sp_at_both", _j("https", ":// ", u, " : ", pw, " @example.com/p"), [pw]),
+        ("crlf_hdr_start_real", _j(hdr_auth, ": ", s_br, " ", tok, "\r\nX-Next: ok"), [tok]),
+        ("crlf_hdr_start_lit", _j(hdr_auth, ": ", s_br, " ", tok, "\\r\\nX-Next: ok"), [tok]),
+        ("crlf_hdr_start_pct", _j(hdr_auth, ": ", s_br, " ", tok, "%0d%0aX-Next: ok"), [tok]),
+        (
+            "crlf_hdr_start_secret_next",
+            _j(hdr_auth, ": ", s_br, " ", tok, "\r\n", hdr_xauth, ": ", pw),
+            [tok, pw],
+        ),
+        ("trail_brack", _j("[cu", "rl ", "-", "u ", u, ":", pw, "]"), [pw]),
     ]
 
 
@@ -540,9 +625,25 @@ def test_sanitizer_redacts_all_classes_and_is_idempotent() -> None:
     assert crv.sanitize_diagnostic(benign) == benign
     prose = "token expired while checking Basic auth setup"
     assert crv.sanitize_diagnostic(prose) == prose
-    # Safe hostnames after [REDACTED]@ stay intact.
+    assert crv.sanitize_diagnostic("the token length is 42 items") == "the token length is 42 items"
+    assert crv.sanitize_diagnostic("SHA-256 digest mismatch on archive") == "SHA-256 digest mismatch on archive"
+    assert crv.sanitize_diagnostic("git push -u origin main") == "git push -u origin main"
+    assert crv.sanitize_diagnostic("git -C /repo push -u upstream main") == "git -C /repo push -u upstream main"
+    mixed_cmd = _j("git push -u origin main; cu", "rl ", "-", "u ", "al", "ice", ":", "Sec", "99tok")
+    assert crv.sanitize_diagnostic(mixed_cmd) == _j("git push -u origin main; cu", "rl ", "-", "u [REDACTED]")
+    # Safe hostnames, ports, brackets, and non-secret headers stay intact.
     assert crv.sanitize_diagnostic("https://[REDACTED]@example.com/api") == "https://[REDACTED]@example.com/api"
     assert crv.sanitize_diagnostic("https://[REDACTED]@localhost:8080/api") == "https://[REDACTED]@localhost:8080/api"
+    assert crv.sanitize_diagnostic("https://example.com:8443/api") == "https://example.com:8443/api"
+    assert crv.sanitize_diagnostic("https://[::1]:8080/api") == "https://[::1]:8080/api"
+    assert crv.sanitize_diagnostic("https://example.com contact mail@example.com") == (
+        "https://example.com contact mail@example.com"
+    )
+    assert crv.sanitize_diagnostic("https://example.com: see docs") == "https://example.com: see docs"
+    assert crv.sanitize_diagnostic("ubuntu@sha256:abcdef0123456789") == "ubuntu@sha256:abcdef0123456789"
+    hdr_line = _j("Auth", "orization: [REDACTED] X-Next: ok")
+    assert crv.sanitize_diagnostic(hdr_line) == hdr_line
+    assert crv.sanitize_diagnostic(_j("[cu", "rl ", "-", "u [REDACTED]]")) == _j("[cu", "rl ", "-", "u [REDACTED]]")
     assert crv.sanitize_diagnostic("[[REDACTED]]") == "[REDACTED]"
 
 
@@ -554,7 +655,10 @@ def test_sanitizer_50k_timings_under_budget() -> None:
         "at": "@" * n,
         "pct40": "%40" * (n // 3),
         "pct2540": "%2540" * (n // 5),
+        "pct_mixed_50k": "https://" + ("%252f%2540" * 5000) + "example.com",
         "https_rep": "https://" * (n // 8),
+        "https_ats_sp_50k": "https://" + ("a@ " * (n // 3)),
+        "https_bare_at_50k": "https://" + ("@" * n),
         "https_long_no_at": "https://a:" + ("a" * n),
         "mii_rep": "MII" * (n // 3),
         "a_under": "a_" * (n // 2),
@@ -563,24 +667,36 @@ def test_sanitizer_50k_timings_under_budget() -> None:
         "ansi_csi": "\x1b[" * (n // 2),
         "ansi_osc": "\x1b]" * (n // 2),
         "ppk_rep": _j("PuTTY-User-Key-", "File-2:") * (n // 22),
+        "ppk_hdrless_mac_rep": _j("Private-", "Lines: 1\\rPrivate-", "MAC: x\\r") * 1400,
         "pem_rep": _j("-----", "BEGIN OPENSSH ", "PRIVATE KEY", "-----") * (n // 34),
+        "digest_unclosed": _j("Di", "gest ", 'username="', "a" * n),
+        "digest_chain": _j("Di", "gest ", "username=a, " * 4000, "response=b"),
         "bearer_rep": _j("Bea", "rer ") * (n // 7),
         "tok_rep": _j("to", "ken ") * (n // 6),
         "cli_u_rep": "-u " * (n // 3),
+        "git_push_u_50k": "git push " + ("-u " * 16_000),
         "dbl_slash_eq": "//=" * (n // 3),
+        "eq_red_rep": "//=" + ("[REDACTED] " * 4000) + "next",
+        "dbl_slash_colon": "//:" * (n // 3),
         "at_slash": "@/" * (n // 2),
+        "at_pct_slash": "@%2f" * (n // 4),
         "x_auth_rep": _j("X-Auth-", "Token ") * (n // 13),
         "slack_rep": _j("hooks.slack.com/", "services/") * (n // 25),
-        "discord_rep": _j("discord.com/", "api/webhooks/") * (n // 25),
+        "discord_rep": _j("discord.com/", "api/web", "hooks/") * (n // 25),
+        "webhooks_rep": _j("/api/v9/web", "hooks/") * 2900,
         "userinfo_rep": _j("a", ":", "b", "@") * (n // 4),
         "https_userinfo_rep": _j("https://", "a", ":", "b", "@") * (n // 12),
         "kv_rep": "k=v " * (n // 4),
     }
     slow: list[str] = []
     for name, payload in vectors.items():
-        t0 = time.perf_counter()
-        out = crv.sanitize_diagnostic(payload)
-        dt = time.perf_counter() - t0
+        samples: list[float] = []
+        out = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = crv.sanitize_diagnostic(payload)
+            samples.append(time.perf_counter() - t0)
+        dt = statistics.median(samples)
         assert isinstance(out, str)
         if dt >= 0.05:
             slow.append(f"{name}={dt:.4f}s")
