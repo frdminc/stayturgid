@@ -582,10 +582,199 @@ def test_sanitize_50k_linear_time():
         ("pem_open", b_hdr * 1800),
         ("esc_kv_open", esc_k + "a" * 50000),
         ("discord_run", wh * 4200),
+        ("https_ats_sp", "https://" + "a@ " * 4500),
+        ("https_bare_at", "https://a@" * 5000),
+        ("pct_mixed", "%40%3A%2F%2540%253A%252F" * 2083),
+        ("enc2_https_rep", "https%253A%252F%252F" * 2630),
+        ("jwt_rep", _j("ey", "Jaaaa.") * 8000),
+        ("smug_slash_rep", "https://[REDACTED]" + "/a" * 20000 + "@h"),
+        ("smug_red_slash_rep", "https://[REDACTED]" + "/[REDACTED]" * 4500 + "@h"),
+        ("eq_dbl_red_rep", "=//[REDACTED] " * 3500 + "s@h"),
+        ("tok_sp_red_rep", "token=" + "[REDACTED] " * 4500),
+        ("tok_sp_kv_rep", "token=[REDACTED] " * 2900),
+        ("bearer_red_rep", _j("Bea", "rer [REDACTED] ") * 2800),
+        ("iso2022_rep", "a\x1b(B" * 12500),
     ]
+
+    def _median3(fn_payload):
+        samples = []
+        out = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = at._sanitize_diagnostic(fn_payload)
+            samples.append(time.perf_counter() - t0)
+        samples.sort()
+        return samples[1], out
+
     for name, payload in payloads:
-        t0 = time.perf_counter()
-        res = at._sanitize_diagnostic(payload)
-        elapsed = time.perf_counter() - t0
+        elapsed, res = _median3(payload)
         assert elapsed < 0.30, "%s took %.4fs" % (name, elapsed)
         assert at._sanitize_diagnostic(res) == res, "%s not idempotent" % name
+
+    # Verify linear O(N) scaling across 1x vs 4x sizes for hot userinfo paths.
+    for name, unit, n_small, n_large in (
+        ("https_ats_sp_scale", "a@ ", 1000, 4000),
+        ("https_bare_at_scale", "https://a@", 1000, 4000),
+        ("pct_mixed_scale", "%40%3A%2F%2540%253A%252F", 250, 1000),
+        ("enc2_https_scale", "https%253A%252F%252F", 500, 2000),
+    ):
+        prefix = "https://" if name == "https_ats_sp_scale" else ""
+        t_small, _ = _median3(prefix + unit * n_small)
+        t_large, _ = _median3(prefix + unit * n_large)
+        assert t_large < max(t_small * 8.0, 0.05), "%s super-linear: %.4fs -> %.4fs" % (name, t_small, t_large)
+
+
+def test_sanitize_wave2_core_tokens_and_iso2022():
+    sk_legacy = _j("s", "k-", "AbCdEf1234567890wxyz")
+    sk_proj = _j("s", "k-pr", "oj-", "ZyXwVu9876543210abcd")
+    aiza_39 = _j("AI", "za", "0" * 35)
+    glpat = _j("gl", "pat-", "Ab12Cd34Ef56Gh78Ij90")
+    glpat_routed = _j("gl", "pat-", "Ab12Cd34Ef56Gh78.01.99xyz")
+    glpat_routed_short = _j("gl", "pat-", "Ab12Cd34Ef56.01.99xyz")
+    hf_tok = _j("h", "f_", "AbCdEf1234567890GhIjKlMnOpQrSt")
+    jwt_hdr = _j("ey", "JhbGciOiJIUzI1NiJ9")
+    jwt_pay = _j("ey", "JzdWIiOiIxMjM0NTY3ODkwIn0")
+    jwt_sig = _j("SflKxwRJSMeKKF2QT4", "fwpMeJf36POk6yJV_adQssw5c")
+    jwt_tok = _j(jwt_hdr, ".", jwt_pay, ".", jwt_sig)
+    jwt_2part = _j(jwt_hdr, ".", jwt_pay)
+    for sample in (
+        sk_legacy,
+        sk_proj,
+        aiza_39,
+        glpat,
+        glpat_routed,
+        glpat_routed_short,
+        hf_tok,
+        jwt_tok,
+        jwt_2part,
+    ):
+        out = _assert_idempotent("err " + sample + " end")
+        assert sample not in out, (sample, out)
+        assert out == "err [REDACTED] end", (sample, out)
+
+    # Trailing sentence period stays outside routed GitLab token and JWT.
+    assert _assert_idempotent(glpat_routed + ".") == "[REDACTED]."
+    assert _assert_idempotent(jwt_tok + ".") == "[REDACTED]."
+    # Benign lookalikes stay untouched.
+    assert _assert_idempotent("task-1234567890abcdef") == "task-1234567890abcdef"
+    assert _assert_idempotent("hf_download_file_helper") == "hf_download_file_helper"
+    assert _assert_idempotent("hf_downloadfilehelper_v2") == "hf_downloadfilehelper_v2"
+
+    # ISO-2022 charset designators stripped cleanly, including mid-token smuggling.
+    for seq in ("\x1b(B", "\x1b)0", "\x1b$(C", "\x1b*A", "\x1b+B", "\x1b-A", "\x1b$B", "\x1b%G"):
+        assert _assert_idempotent("a" + seq + "b") == "ab"
+    smug_tok = _j("s", "k-\x1b(B", "AbCdEf1234567890wxyz")
+    assert _assert_idempotent(smug_tok) == "[REDACTED]"
+
+
+def test_sanitize_wave2_ovh_keys():
+    sec = _j("ov", "hSec", "9876")
+    cases = [
+        _j("OVH_CON", "SUMER_KEY=", sec),
+        _j("export OVH_CON", "SUMER_KEY=", sec),
+        _j("OVH_APP", "LICATION_KEY=", sec),
+        _j('{"con', 'sumerKey": "', sec, '"}'),
+        _j('{"con', 'sumer_key": "', sec, '"}'),
+        _j('{"con', 'sumerkey": "', sec, '"}'),
+        _j('{"app', 'licationKey": "', sec, '"}'),
+        _j('{"X-O', "vh-Con", 'sumer": "', sec, '"}'),
+        _j("con", "sumerKey='", sec, "'"),
+    ]
+    for sample in cases:
+        out = _assert_idempotent(sample)
+        assert sec not in out, (sample, out)
+        assert "[REDACTED]" in out
+
+    # Preserve non-secret OVH config and hyphenated metadata keys.
+    for keep in ("ovh_region=eu", "token-ttl=3600", "token_ttl=3600"):
+        assert _assert_idempotent(keep) == keep
+
+
+def test_sanitize_wave2_extra_smuggling_and_idempotency():
+    sec = _j("z", "z88", "qq")
+    tok_lbl = _j("to", "ken")
+    b_lbl = _j("Bea", "rer")
+    cases = [
+        # red_smug_slash (multi-segment and repeated [REDACTED])
+        (_j("ht", "tps://[REDACTED]/", sec, "/x@example.invalid/p"), "https://[REDACTED]@example.invalid/p"),
+        (_j("ht", "tps://[REDACTED]/", sec, "/[REDACTED]@example.invalid/p"), "https://[REDACTED]@example.invalid/p"),
+        (_j("ht", "tps://[REDACTED]//", sec, "/y@example.invalid/p"), "https://[REDACTED]@example.invalid/p"),
+        # eq_dbl_slash_red_red_sp
+        (_j("=//[REDACTED] [REDACTED] ", sec, "@example.invalid/p"), "=//[REDACTED]@example.invalid/p"),
+        (_j("=//[REDACTED] [REDACTED]@example.invalid/p"), "=//[REDACTED]@example.invalid/p"),
+        (_j("ht", "tps://=[REDACTED] [REDACTED] ", sec, "@example.invalid/p"), "https://[REDACTED]@example.invalid/p"),
+        (_j("url=//[REDACTED] [REDACTED] ", sec, "@example.invalid/p"), "url=//[REDACTED]@example.invalid/p"),
+        (_j("=//[REDACTED] [REDACTED]/", sec, "@example.invalid/p"), "=//[REDACTED]@example.invalid/p"),
+        # red_smug_tok_sp & red_smug_tok_sp_uri
+        (_j(tok_lbl, "=[REDACTED] ", sec), "token=[REDACTED]"),
+        (_j(tok_lbl, "=[REDACTED] [REDACTED] ", sec), "token=[REDACTED]"),
+        (_j(tok_lbl, "=[REDACTED]", sec), "token=[REDACTED]"),
+        (
+            _j("https://example.invalid/p?", tok_lbl, "=[REDACTED]%20", sec),
+            "https://example.invalid/p?token=[REDACTED]",
+        ),
+        (_j(tok_lbl, "=[REDACTED] ", sec, " end"), "token=[REDACTED] end"),
+        (_j(tok_lbl, "=[REDACTED] ", sec, "."), "token=[REDACTED]."),
+        (_j(tok_lbl, "=[REDACTED] ", sec, "@example.invalid/p"), "token=[REDACTED]"),
+        (_j(tok_lbl, "=[REDACTED] ", sec, "%40example.invalid/p"), "token=[REDACTED]"),
+        (_j(tok_lbl, "=[REDACTED] /", sec, "@example.invalid/p"), "token=[REDACTED]"),
+        (_j(tok_lbl, "=[REDACTED] ", sec, "&next=1"), "token=[REDACTED]&next=1"),
+        (_j(tok_lbl, "=[REDACTED] ", sec, "?a=1"), "token=[REDACTED]?a=1"),
+        (
+            _j(tok_lbl, "=[REDACTED] ", sec, " https://example.invalid/p"),
+            "token=[REDACTED] https://example.invalid/p",
+        ),
+        (
+            _j("ht", "tps://[REDACTED] ", sec, "@example.invalid/p"),
+            "https://[REDACTED]@example.invalid/p",
+        ),
+        (_j(b_lbl, " //[REDACTED] [REDACTED] ", sec), "Bearer [REDACTED]"),
+        (_j("curl --oauth2-", b_lbl.lower(), " //[REDACTED] [REDACTED] ", sec), "curl --oauth2-bearer [REDACTED]"),
+        # at_slash_bare_pct_uri & bare-host pass-2 idempotency
+        (_j("u1:", sec, "%40%2fpath"), "[REDACTED]%40%2fpath"),
+        (_j("u1:", sec, "%2540%252fpath"), "[REDACTED]%2540%252fpath"),
+        (_j("/", sec, "%40%2fpath"), "/[REDACTED]%40%2fpath"),
+        (_j("ht", "tps://u1:", sec, "%40%2fpath"), "https://[REDACTED]%40%2fpath"),
+        (_j("[REDACTED]@", sec, "%2fmore"), "[REDACTED]@[REDACTED]"),
+        (_j("u1:", sec, "@barehost"), "[REDACTED]@[REDACTED]"),
+    ]
+    for sample, expected in cases:
+        out = _assert_idempotent(sample)
+        assert out == expected, (sample, out, expected)
+
+    # Preserve benign words, flags, headers, URLs, and subsequent assignments.
+    for keep in (
+        _j(tok_lbl, "=[REDACTED] expired"),
+        _j(tok_lbl, "=[REDACTED] next=1"),
+        _j(tok_lbl, "=[REDACTED] --verbose"),
+        _j(tok_lbl, "=[REDACTED] https://example.invalid/p"),
+        _j(tok_lbl, "=[REDACTED] X-Next: ok"),
+        _j(b_lbl, " [REDACTED] expired"),
+        "visit https://localhost and email person@example.invalid",
+    ):
+        assert _assert_idempotent(keep) == keep
+
+
+def test_sanitize_wave2_trail_cli_all_seven():
+    fl = _j("-", "u")
+    id_part = _j("al", "ice")
+    pw_part = _j("s3", "cr", "3t")
+    cases = [
+        (_j("c", "url ", fl, " ", id_part, ":", pw_part, ", next"), "curl -u [REDACTED], next"),
+        (_j("c", "url ", fl, " ", id_part, ":", pw_part, "; next"), "curl -u [REDACTED]; next"),
+        (_j("c", "url ", fl, " ", id_part, ":", pw_part, ". next"), "curl -u [REDACTED]. next"),
+        (_j("(", "c", "url ", fl, " ", id_part, ":", pw_part, ")"), "(curl -u [REDACTED])"),
+        (_j("[", "c", "url ", fl, " ", id_part, ":", pw_part, "]"), "[curl -u [REDACTED]]"),
+        (_j('cmd="c', "url ", fl, " ", id_part, ":", pw_part, '"'), 'cmd="curl -u [REDACTED]"'),
+        (_j("cmd='c", "url ", fl, " ", id_part, ":", pw_part, "'"), "cmd='curl -u [REDACTED]'"),
+        (_j("c", "url ", fl, ' "', id_part, '":"', pw_part, '" done'), 'curl -u "[REDACTED]" done'),
+        (_j("c", "url ", fl, " '", id_part, "':'", pw_part, "' done"), "curl -u '[REDACTED]' done"),
+        (_j("c", "url ", fl, " ", id_part, ':"', pw_part, '" done'), "curl -u [REDACTED] done"),
+        (_j("c", "url ", fl, " ", id_part, ":'", pw_part, "' done"), "curl -u [REDACTED] done"),
+        (_j("c", "url ", fl, " ", id_part, ' : "', pw_part, '" done'), "curl -u [REDACTED] done"),
+        (_j('cmd="c', "url ", fl, " ", id_part, " : ", pw_part, '"'), 'cmd="curl -u [REDACTED]"'),
+        (_j("c", "url ", fl, " [REDACTED]:", pw_part), "curl -u [REDACTED]"),
+    ]
+    for sample, expected in cases:
+        out = _assert_idempotent(sample)
+        assert out == expected, (sample, out, expected)
