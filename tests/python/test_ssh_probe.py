@@ -642,6 +642,79 @@ def _build_sanitizer_cases():
         ("hdr_auth_nl_only_tok", "Authorization: Bearer\n  " + tok, [tok]),
         ("raw_hash_after_q", scheme_https + "example.com/?token=foo#access_token=" + tok, [tok, "foo"]),
         ("next_bare_u_p", scheme_https + "example.com/?next=alice:" + pw + "@evil.com", [pw]),
+        # Regressions: double-bracket smuggling, proxy-user flags, OTP params, spaced API key headers, code=0, Discord
+        ("dbl_bracket_red", _join("token=[[REDACTED]]", tok), [tok, "[[REDACTED]]"]),
+        ("dbl_bracket_red_q", _join("token=[[REDACTED]]", tok, "&ok=1"), [tok, "[[REDACTED]]"]),
+        ("dbl_bracket_red_triple", _join("token=[[REDACTED]]]", tok), [tok, "[[REDACTED]]"]),
+        ("dbl_bracket_red_outer", _join("[token=[[REDACTED]]", tok, "]"), [tok, "[[REDACTED]]"]),
+        ("dbl_bracket_red_pair", _join("token=[[REDACTED]][[", pw, "]]"), [pw, "[[REDACTED]]"]),
+        ("dbl_bracket_red_bearer", _join("Bearer [[REDACTED]]", tok), [tok, "[[REDACTED]]"]),
+        ("dbl_bracket_red_colon", _join("token: [[REDACTED]]", tok, ", next: ok"), [tok, "[[REDACTED]]"]),
+        (
+            "cli_proxy_user_pw",
+            _join("curl ", "--proxy-user ", "alice", ":", pw, " ", scheme_https, "example.com"),
+            [pw],
+        ),
+        (
+            "cli_proxy_user_eq",
+            _join("curl ", "--proxy-user=", "alice", ":", pw, " ", scheme_https, "example.com"),
+            [pw],
+        ),
+        ("cli_proxy_user_quoted", _join('"--proxy-user ', "alice", ":", pw, '"'), [pw]),
+        ("cli_U_pw", _join("curl ", "-U ", "alice", ":", pw, " ", scheme_https, "example.com"), [pw]),
+        ("cli_U_attached_pw", _join("curl ", "-U", "alice", ":", pw, " ", scheme_https, "example.com"), [pw]),
+        ("uri_q_otp", _join(scheme_https, "example.com/verify?otp=", "847", "291", "&ok=1"), [_join("847", "291")]),
+        ("uri_q_totp", _join(scheme_https, "example.com/verify?totp=", "918", "273", "&ok=1"), [_join("918", "273")]),
+        ("uri_q_hotp", _join(scheme_https, "example.com/verify?hotp=", "564", "738"), [_join("564", "738")]),
+        ("uri_q_otp_code", _join(scheme_https, "example.com/verify?otp_code=", "135", "791"), [_join("135", "791")]),
+        ("uri_q_passcode", _join(scheme_https, "example.com/verify?passcode=", "246", "802"), [_join("246", "802")]),
+        ("uri_q_mfa_code", _join(scheme_https, "example.com/verify?mfa_code=", "357", "913"), [_join("357", "913")]),
+        (
+            "eq_uri_q_otp",
+            _join("next=", scheme_https, "example.com/verify?otp=", "741", "852", "&ok=1"),
+            [_join("741", "852")],
+        ),
+        (
+            "eq_uri_q_otp_pct",
+            _join("next=", enc_https_1, "example.com%2Fverify%3Fotp%3D", "852", "963"),
+            [_join("852", "963")],
+        ),
+        ("eq_uri_q_otp_nested", _join("url=otp=", "963", "147"), [_join("963", "147")]),
+        ("colon_otp", _join("otp: ", "321", "654"), [_join("321", "654")]),
+        ("hdr_api_key_sp_name", _join("API Key: ", key), [key]),
+        ("hdr_api_key_sp_x", _join("X-API Key: ", key), [key]),
+        ("hdr_api_key_sp_x_both", _join("X API Key: ", key), [key]),
+        ("hdr_api_key_sp_json", _join('{"API Key": "', key, '"}'), [key]),
+        ("hdr_api_key_sp_json_esc", _join('{\\"API Key\\": \\"', key, '\\"}'), [key]),
+        ("hdr_api_key_sp_curl", _join("curl ", "-H ", '"API Key: ', key, '"'), [key]),
+        ("hdr_api_key_sp_eq", _join("API Key = ", key), [key]),
+        ("hdr_api_key_sp_scheme", _join("ApiKey ", key), [key]),
+        ("hdr_api_key_sp_scheme_dash", _join("X-API-Key ", key), [key]),
+        ("hdr_api_key_sp_scheme_api_dash", _join("API-Key ", key), [key]),
+        ("hdr_api_key_sp_scheme_words", _join("API Key ", key), [key]),
+        ("hdr_api_key_sp_smug", _join("API Key: [REDACTED] ", key), [key]),
+        ("code_q_zero", _join(scheme_https, "example.com/cb?code=0&state=ok"), ["=0&"]),
+        ("code_amp_zero", _join(scheme_https, "example.com/cb?state=ok&code=0"), ["=0"]),
+        ("code_pct_zero", "code%3D0", ["%3D0"]),
+        ("code_six_digit_bare", _join("code=", "123", "456"), [_join("123", "456")]),
+        ("code_six_digit_exit", _join("exit code=", "123", "456"), [_join("123", "456")]),
+        (
+            "pfx_discord_p1_26_m",
+            "err "
+            + _join("MTIzNDU2Nzg5", "MDEyMzQ1", "Njc4OT", ".", "AbCdEf", ".", "1234567890", "abcdefghij", "KLMNOPQ"),
+            [_join("MTIzNDU2Nzg5", "MDEyMzQ1", "Njc4OT", ".", "AbCdEf", ".", "1234567890", "abcdefghij", "KLMNOPQ")],
+        ),
+        (
+            "pfx_discord_p1_26_o",
+            "err "
+            + _join("OTg3NjU0MzIx", "MDk4NzY1", "NDMyMT", ".", "XyZ123", ".", "0987654321", "jihgfedcba", "QRSTUVW"),
+            [_join("OTg3NjU0MzIx", "MDk4NzY1", "NDMyMT", ".", "XyZ123", ".", "0987654321", "jihgfedcba", "QRSTUVW")],
+        ),
+        (
+            "pfx_discord_p1_19",
+            "err " + _join("MTIzNDU2Nzg5", "MDEyMzQ", ".", "AbCdEf", ".", "1234567890", "abcdefghij", "KLMNOPQRSTUV"),
+            [_join("MTIzNDU2Nzg5", "MDEyMzQ", ".", "AbCdEf", ".", "1234567890", "abcdefghij", "KLMNOPQRSTUV")],
+        ),
     ]
 
 
@@ -668,6 +741,15 @@ def test_diagnostic_sanitizer_preserves_clean_strings_and_redacted_tag():
         "ssh_banner": "SSH-2.0-OpenSSH_10.6",
         "ssh_cli_port": "ssh -p 8022 -o BatchMode=yes termux@192.0.2.11",
         "clean_json": '{"status": "ok", "code": 0, "attempts": 2}',
+        "exit_code_zero": "exit code=0 status=ok",
+        "exit_code_with_pct": "url=%2Ffoo exit code=0 status=ok",
+        "return_code": "return code=1",
+        "status_code": "status code=200",
+        "ssh_exit_code": "ssh exit code=255",
+        "api_key_prose": "API key missing",
+        "x_api_key_prose": "X-API-Key header missing",
+        "redacted_api_key_sp": "API Key: [REDACTED]",
+        "redacted_api_key_scheme": "ApiKey [REDACTED]",
     }
     for name, text in clean_cases.items():
         assert sp._sanitize_diag(text) == text, f"{name}: altered clean string"
@@ -705,6 +787,11 @@ def test_diagnostic_sanitizer_is_linear_on_large_adversarial_probes():
         ("adv_100k_key_rep", "notakey=" * 12500),
         ("adv_100k_real_tok_rep", "token=" * 16000),
         ("adv_100k_pct_eq_with_hint", "%3D" * 33000 + "token%3Dabc"),
+        ("bearer_dbl_open_100k", "Bearer [[ " * 10000),
+        ("eq_dbl_red_100k", _join("token=[[REDACTED]]", "x", " ") * 5000),
+        ("api_key_sp_hdr_100k", "API Key: " * 10000),
+        ("api_key_scheme_100k", "api key " * 12000),
+        ("x_api_key_sp_hdr_100k", "X-API Key: " * 9000),
     ]
     for name, payload in probes:
         start = time.monotonic()
@@ -712,3 +799,21 @@ def test_diagnostic_sanitizer_is_linear_on_large_adversarial_probes():
         elapsed = time.monotonic() - start
         assert elapsed < 0.06, f"{name}: took {elapsed:.4f}s (limit 0.06s)"
         assert isinstance(res, str)
+
+    scaling_probes = [
+        ("eq_dbl_open", "token=[[ " * 5555, "token=[[ " * 11111),
+        ("colon_dbl_open", "token: [[ " * 5000, "token: [[ " * 10000),
+    ]
+    for name, payload_50k, payload_100k in scaling_probes:
+        t0 = time.monotonic()
+        res_50k = sp._sanitize_diag(payload_50k)
+        elapsed_50k = time.monotonic() - t0
+        t1 = time.monotonic()
+        res_100k = sp._sanitize_diag(payload_100k)
+        elapsed_100k = time.monotonic() - t1
+        assert elapsed_50k < 0.06, f"{name}_50k: took {elapsed_50k:.4f}s (limit 0.06s)"
+        assert elapsed_100k < 0.12, f"{name}_100k: took {elapsed_100k:.4f}s (limit 0.12s)"
+        assert elapsed_100k <= max(elapsed_50k * 3.0, 0.02), (
+            f"{name}: super-linear scaling {elapsed_50k:.4f}s -> {elapsed_100k:.4f}s"
+        )
+        assert isinstance(res_50k, str) and isinstance(res_100k, str)

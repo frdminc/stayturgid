@@ -163,6 +163,16 @@ _KV_COLON_KEYS = frozenset(
         "signature",
         "sig",
         "sas",
+        "otp",
+        "totp",
+        "hotp",
+        "otpcode",
+        "totpcode",
+        "hotpcode",
+        "passcode",
+        "mfacode",
+        "onetimepassword",
+        "onetimecode",
     )
 )
 _KV_EQ_KEYS = _KV_COLON_KEYS | frozenset(
@@ -170,6 +180,9 @@ _KV_EQ_KEYS = _KV_COLON_KEYS | frozenset(
         "authorizationcode",
         "authcode",
         "code",
+        "otptoken",
+        "totptoken",
+        "mfatoken",
         "proxyauthorization",
         "authorization",
         "auth",
@@ -200,6 +213,7 @@ _STANDALONE_SCHEME_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(Bearer)([ \t]+|[ \t]*\n[ \t]+|[ \t]*\\n[ \t]*|[ \t]*[:=][ \t]*)")
 _BASIC_RE = re.compile(r"(?<![A-Za-z0-9_])(Basic|basic)([ \t]+|[ \t]*\n[ \t]+|[ \t]*\\n[ \t]*|[ \t]*[:=][ \t]*)")
+_API_KEY_SCHEME_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])((?:x[-_ \t]{1,2})?api[-_ \t]{0,2}key)([ \t]+)")
 _B64_LIKELY_RE = re.compile(r"^[A-Za-z0-9+/=_-]{6,}\Z")
 
 _SLACK_HOOK_RE = re.compile(
@@ -277,7 +291,7 @@ _PREFIX_TOKEN_RE = re.compile(
     + r"[A-Za-z0-9+/=_-]{28,}"
     + r")"
 )
-_DISCORD_RE = re.compile(r"(?<![A-Za-z0-9._-])[MN][A-Za-z0-9_-]{20,30}\.[A-Za-z0-9_-]{5,8}\.[A-Za-z0-9_-]{25,45}")
+_DISCORD_RE = re.compile(r"(?<![A-Za-z0-9._-])[MNO][A-Za-z0-9_-]{18,30}\.[A-Za-z0-9_-]{5,8}\.[A-Za-z0-9_-]{25,45}")
 
 _DBL_SLASH_RED_SP_RE = re.compile(r"//[ \t]*\[REDACTED\](?:[ \t]+[^\s@\"'<>]{1,64}){1,3}@")
 _URI_TOKEN_RE = re.compile(r"[^\s\"'<>()]+")
@@ -292,11 +306,12 @@ _CLI_SECRET_FLAGS = (
     r"|password|passwd|pwd|passphrase|pass|auth[-_]header|authorization"
 )
 _CLI_FLAG_RE = re.compile(r"(?i)(--(?:" + _CLI_SECRET_FLAGS + r"))(?:(=)|([ \t]+))")
-_CLI_USER_RE = re.compile(r"(?i)(--user(?:=|[ \t]+)|-u[ \t]*)")
+_CLI_USER_RE = re.compile(r"(?i)(--(?:proxy[-_])?user(?:=|[ \t]+)|-u[ \t]*)")
 
 _KV_SEP_EQ_RE = re.compile(r"=|%(?:25)?3d", re.IGNORECASE)
 _KEY_COLON_SCAN_RE = re.compile(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{3,})(\\"|["\'])?[ \t]*:')
 _KEY_HDR_SCAN_RE = re.compile(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{3,})(\\"|["\'])?[ \t]*([:=])')
+_KEY_HDR_SP_SCAN_RE = re.compile(r'(?i)(?<![A-Za-z0-9_-])((?:x[-_ \t]{1,2})?api[ \t]{1,2}key)(\\"|["\'])?[ \t]*([:=])')
 _KEY_EQ_RAW_SCAN_RE = re.compile(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{3,})(\\"|["\'])?[ \t]*=')
 _HDR_STOP_PLAIN_RE = re.compile(r"[\n\\]")
 _HDR_STOP_DQ_RE = re.compile(r'[\n"\\]')
@@ -305,13 +320,15 @@ _TOK_STOP_RE = re.compile(r"[ \t\n\"'<>,;)}\\]")
 _EQ_STOP_RE = re.compile(r"[&; \t\n\r\"'<>),}\\]|%(?:25)?(?:26|3b|20|0a|0d|22|27|3e|29)", re.IGNORECASE)
 
 _HEADER_HINTS = ("auth", "cookie", "key", "token", "sig", "cred")
-_KV_COLON_HINTS = ("pass", "pwd", "secret", "key", "token", "cred", "sess", "sig", "sas")
+_KV_COLON_HINTS = ("pass", "pwd", "secret", "key", "token", "cred", "sess", "sig", "sas", "otp")
 _KV_EQ_HINTS = _KV_COLON_HINTS + ("code", "auth", "bearer", "cookie", "sid", "csrf", "xsrf", "jwt", "hmac")
 
 _EQ_STOP_CHARS = frozenset(("&", ";", " ", "\t", "\n", "\r", '"', "'", "<", ">", ")", ",", "}"))
 _EQ_STOP_PCT1 = frozenset(("%26", "%3b", "%20", "%0a", "%0d", "%22", "%27", "%3e", "%29"))
 _EQ_STOP_PCT2 = frozenset(("%2526", "%253b", "%2520", "%250a", "%250d", "%2522", "%2527", "%253e", "%2529"))
-_BOUNDARY_CHARS = frozenset(("\n", "\r", " ", "\t", '"', "'", "(", "[", "{", "?", "&", ";", "#", ",", "|", "/", ":"))
+_BOUNDARY_CHARS = frozenset(
+    ("\n", "\r", " ", "\t", '"', "'", "(", "[", "{", "?", "&", ";", "#", ",", "|", "/", ":", "=")
+)
 _BOUNDARY_PCT1 = frozenset(("%3f", "%26", "%3b", "%23", "%2f", "%3a", "%20", "%0a", "%0d", "%22", "%27", "%3d"))
 _BOUNDARY_PCT2 = frozenset(
     ("%253f", "%2526", "%253b", "%2523", "%252f", "%253a", "%2520", "%250a", "%250d", "%2522", "%2527", "%253d")
@@ -319,6 +336,9 @@ _BOUNDARY_PCT2 = frozenset(
 _KEY_ENC_PCT1 = frozenset(("%2d", "%5f"))
 _KEY_ENC_PCT2 = frozenset(("%252d", "%255f"))
 _YAML_SKIP_VALUES = frozenset(("null", "true", "false", "~"))
+_BENIGN_CODE_PREFIX_WORDS = frozenset(
+    ("exit", "return", "ret", "status", "result", "error", "err", "rc", "http", "ssh")
+)
 _JSON_ESC_END_FOLLOWERS = frozenset(("", ",", "}", "]", "\n", '"', "\\"))
 
 
@@ -538,18 +558,13 @@ def _has_header_boundary(text, start):
     return False
 
 
-def _redact_headers(text):
-    if ":" not in text and "=" not in text:
-        return text
-    low = text.lower()
-    if not any(hint in low for hint in _HEADER_HINTS):
-        return text
+def _apply_header_scan(text, scan_re):
     n = len(text)
     out = []
     pos = 0
     scan = 0
     while scan < n:
-        match = _KEY_HDR_SCAN_RE.search(text, scan)
+        match = scan_re.search(text, scan)
         if match is None:
             break
         raw_key = match.group(1)
@@ -559,7 +574,9 @@ def _redact_headers(text):
         scan = match.end()
         if sep_idx < pos:
             continue
-        norm_key = raw_key.lower().replace("-", "").replace("_", "")
+        norm_key = raw_key.lower()
+        if not norm_key.isalnum():
+            norm_key = norm_key.replace("-", "").replace("_", "").replace(" ", "").replace("\t", "")
         if norm_key not in _SENSITIVE_HEADER_KEYS:
             continue
         key_start = match.start(1)
@@ -661,6 +678,19 @@ def _redact_headers(text):
     return "".join(out)
 
 
+def _redact_headers(text):
+    if ":" not in text and "=" not in text:
+        return text
+    low = text.lower()
+    if not any(hint in low for hint in _HEADER_HINTS):
+        return text
+    text = _apply_header_scan(text, _KEY_HDR_SCAN_RE)
+    low = text.lower()
+    if ("api " in low or "api\t" in low) and "key" in low:
+        text = _apply_header_scan(text, _KEY_HDR_SP_SCAN_RE)
+    return text
+
+
 def _scan_auth_param_list(text, start):
     """Consume comma-separated key=value auth params (Digest / Hawk) linearly."""
     n = len(text)
@@ -705,7 +735,70 @@ def _scan_auth_param_list(text, start):
     return i
 
 
-def _scan_secret_token(text, start):
+def _find_dbl_bracket_close(text, start, cache=None):
+    """Find ``]]`` after ``start`` without a newline, cached monotonically in O(N)."""
+    search_from = start + 2
+    if cache is None:
+        close = text.find("]]", search_from)
+        if close == -1 or text.find("\n", search_from, close) != -1:
+            return -1
+        return close
+    next_rb = cache[0]
+    if next_rb != -2 and next_rb < search_from:
+        next_rb = text.find("]]", search_from)
+        cache[0] = -2 if next_rb == -1 else next_rb
+    if cache[0] == -2:
+        return -1
+    next_nl = cache[1]
+    if next_nl != -2 and next_nl < search_from:
+        next_nl = text.find("\n", search_from)
+        cache[1] = -2 if next_nl == -1 else next_nl
+    if cache[1] != -2 and cache[1] < cache[0]:
+        return -1
+    return cache[0]
+
+
+def _trim_unmatched_rbrackets(text, start, end):
+    if end <= start or text[end - 1] != "]":
+        return end
+    # Preserve trailing `]` that balance a `[` within text[start:end].
+    balance = text.count("[", start, end) - text.count("]", start, end)
+    while end > start and text[end - 1] == "]" and balance < 0:
+        end -= 1
+        balance += 1
+    return end
+
+
+def _scan_to_stop(text, start, stop_re):
+    n = len(text)
+    j = start
+    while j < n:
+        m = stop_re.search(text, j)
+        if m is None:
+            return n
+        idx = m.start()
+        if text[idx] == "\\":
+            if idx + 1 < n and text[idx + 1] in ("r", "n"):
+                return idx
+            j = idx + 1
+            continue
+        return idx
+    return n
+
+
+def _is_secret_like_token(raw_tok, allow_len_only=False):
+    if raw_tok[:1] in ('"', "'", "[") or raw_tok.startswith('\\"'):
+        return True
+    if not _B64_LIKELY_RE.match(raw_tok):
+        return False
+    if any(ch.isdigit() or ch in ("=", "+", "/", "_") for ch in raw_tok):
+        return True
+    if any(ch.isupper() for ch in raw_tok) and any(ch.islower() for ch in raw_tok):
+        return True
+    return allow_len_only and len(raw_tok) >= 12
+
+
+def _scan_secret_token(text, start, rb_cache=None):
     """Consume a single secret token (quoted, JSON-escaped, double-bracketed, or bare).
 
     Returns ``(new_end, replacement, skip_if_exact_redacted)``.
@@ -742,11 +835,13 @@ def _scan_secret_token(text, start):
             if inner == _REDACTED:
                 return j + 1, text[start : j + 1], True
             return j + 1, q + _REDACTED + q, False
-    # Double-bracketed token: [[...]]
+    # Double-bracketed token: [[...]] (including contiguous smuggled suffix after `]]`)
     if text[start : start + 2] == "[[":
-        close = text.find("]]", start + 2)
-        if close != -1 and text.find("\n", start + 2, close) == -1:
-            return close + 2, _REDACTED, False
+        close = _find_dbl_bracket_close(text, start, rb_cache)
+        if close != -1:
+            after = close + 2
+            end = _trim_unmatched_rbrackets(text, after, _scan_to_stop(text, after, _TOK_STOP_RE))
+            return end, _REDACTED, False
     # Exact standalone [REDACTED] followed by a delimiter
     if text.startswith(_REDACTED, start):
         after = start + len(_REDACTED)
@@ -756,23 +851,7 @@ def _scan_secret_token(text, start):
             if after == n or text[after] != "\\":
                 return after, _REDACTED, True
     # Bare token (including [REDACTED]extra smuggling!)
-    j = start
-    while j < n:
-        m = _TOK_STOP_RE.search(text, j)
-        if m is None:
-            j = n
-            break
-        idx = m.start()
-        if text[idx] == "\\":
-            if idx + 1 < n and text[idx + 1] in ("r", "n"):
-                j = idx
-                break
-            j = idx + 1
-            continue
-        j = idx
-        break
-    while j > start and text[j - 1] == "]" and not text.startswith("[", start):
-        j -= 1
+    j = _trim_unmatched_rbrackets(text, start, _scan_to_stop(text, start, _TOK_STOP_RE))
     if j == start:
         return start, "", False
     return j, _REDACTED, False
@@ -809,12 +888,13 @@ def _redact_standalone_auth_and_sigv4(text):
     if "bearer" in low:
         out = []
         pos = 0
+        rb_cache = [-1, -1]
         for match in _BEARER_RE.finditer(text):
             if match.start() < pos:
                 continue
             sep = match.group(2)
             tok_start = match.end()
-            end, repl, kept = _scan_secret_token(text, tok_start)
+            end, repl, kept = _scan_secret_token(text, tok_start, rb_cache)
             if end <= tok_start:
                 continue
             if kept and "\n" not in sep and "\\n" not in sep:
@@ -831,27 +911,21 @@ def _redact_standalone_auth_and_sigv4(text):
     if "basic" in low:
         out = []
         pos = 0
+        rb_cache = [-1, -1]
         for match in _BASIC_RE.finditer(text):
             if match.start() < pos:
                 continue
             scheme = match.group(1)
             sep = match.group(2)
             tok_start = match.end()
-            end, repl, kept = _scan_secret_token(text, tok_start)
+            end, repl, kept = _scan_secret_token(text, tok_start, rb_cache)
             if end <= tok_start:
                 continue
             raw_tok = text[tok_start:end]
             if kept:
                 continue
-            is_quoted_or_bracket = raw_tok[:1] in ('"', "'", "[") or raw_tok.startswith('\\"')
-            is_b64_like = bool(_B64_LIKELY_RE.match(raw_tok)) and (
-                any(ch.isdigit() or ch in ("=", "+", "/", "_") for ch in raw_tok)
-                or (any(ch.isupper() for ch in raw_tok) and any(ch.islower() for ch in raw_tok))
-                or len(raw_tok) >= 12
-            )
             if not (
-                is_quoted_or_bracket
-                or is_b64_like
+                _is_secret_like_token(raw_tok, allow_len_only=True)
                 or ":" in sep
                 or "=" in sep
                 or (scheme == "Basic" and len(raw_tok) >= 6)
@@ -859,6 +933,28 @@ def _redact_standalone_auth_and_sigv4(text):
                 continue
             out.append(text[pos : match.end(1)])
             out.append(" " if ("\n" in sep or "\\n" in sep) else sep)
+            out.append(repl)
+            pos = end
+        if pos:
+            out.append(text[pos:])
+            text = "".join(out)
+            low = text.lower()
+
+    if "api" in low and "key" in low:
+        out = []
+        pos = 0
+        rb_cache = [-1, -1]
+        for match in _API_KEY_SCHEME_RE.finditer(text):
+            if match.start() < pos:
+                continue
+            tok_start = match.end()
+            end, repl, kept = _scan_secret_token(text, tok_start, rb_cache)
+            if end <= tok_start or kept:
+                continue
+            raw_tok = text[tok_start:end]
+            if not _is_secret_like_token(raw_tok, allow_len_only=False):
+                continue
+            out.append(text[pos : match.end()])
             out.append(repl)
             pos = end
         if pos:
@@ -1129,17 +1225,19 @@ def _redact_uris(text):
 
 
 def _redact_cli_flags(text):
-    if "--" not in text and "-u" not in text.lower():
+    low = text.lower()
+    if "--" not in text and "-u" not in low:
         return text
     out = []
     pos = 0
+    rb_cache = [-1, -1]
     for match in _CLI_FLAG_RE.finditer(text):
         start = match.start()
         if start < pos:
             continue
         if start > 0 and text[start - 1] not in (" ", "\t", "\n", '"', "'", "(", "[", "{", ",", ";"):
             continue
-        end, repl, kept = _scan_secret_token(text, match.end())
+        end, repl, kept = _scan_secret_token(text, match.end(), rb_cache)
         if end <= match.end() or kept:
             continue
         out.append(text[pos : match.end()])
@@ -1148,17 +1246,19 @@ def _redact_cli_flags(text):
     if pos:
         out.append(text[pos:])
         text = "".join(out)
+        low = text.lower()
 
-    if "-u" in text.lower() or "--user" in text.lower():
+    if "-u" in low or "--user" in low or "--proxy-user" in low or "--proxy_user" in low:
         out = []
         pos = 0
+        rb_cache = [-1, -1]
         for match in _CLI_USER_RE.finditer(text):
             start = match.start()
             if start < pos:
                 continue
-            if start > 0 and text[start - 1] not in (" ", "\t", "\n", "(", "[", "{", ",", ";"):
+            if start > 0 and text[start - 1] not in (" ", "\t", "\n", '"', "'", "(", "[", "{", ",", ";"):
                 continue
-            end, repl, kept = _scan_secret_token(text, match.end())
+            end, repl, kept = _scan_secret_token(text, match.end(), rb_cache)
             if end <= match.end() or kept:
                 continue
             raw_val = text[match.end() : end]
@@ -1194,15 +1294,17 @@ def _has_kv_boundary(text, pos):
     return False
 
 
-def _scan_eq_value(text, start):
+def _scan_eq_value(text, start, rb_cache=None):
     """Consume a query/fragment/matrix/KV ``=`` value linearly (raw or encoded)."""
     n = len(text)
     if start >= n:
         return start, "", False
     if text[start : start + 2] == "[[":
-        close = text.find("]]", start + 2)
-        if close != -1 and text.find("\n", start + 2, close) == -1:
-            return close + 2, _REDACTED, False
+        close = _find_dbl_bracket_close(text, start, rb_cache)
+        if close != -1:
+            after = close + 2
+            end = _trim_unmatched_rbrackets(text, after, _scan_to_stop(text, after, _EQ_STOP_RE))
+            return end, _REDACTED, False
     if text[start] in ('"', "'"):
         q = text[start]
         stop_re = _HDR_STOP_DQ_RE if q == '"' else _HDR_STOP_SQ_RE
@@ -1233,26 +1335,28 @@ def _scan_eq_value(text, start):
             return after, _REDACTED, True
         if after + 2 <= n and text[after : after + 2] in ("\\r", "\\n"):
             return after, _REDACTED, True
-    j = start
-    while j < n:
-        m = _EQ_STOP_RE.search(text, j)
-        if m is None:
-            j = n
-            break
-        idx = m.start()
-        if text[idx] == "\\":
-            if idx + 1 < n and text[idx + 1] in ("r", "n"):
-                j = idx
-                break
-            j = idx + 1
-            continue
-        j = idx
-        break
-    while j > start and text[j - 1] == "]" and not text.startswith("[", start):
-        j -= 1
+    j = _trim_unmatched_rbrackets(text, start, _scan_to_stop(text, start, _EQ_STOP_RE))
     if j == start:
         return start, "", False
     return j, _REDACTED, False
+
+
+def _is_benign_code_eq(text, key_start, sep_idx, val_start, end, norm_key):
+    """Preserve short numeric exit/status codes like ``exit code=0`` while redacting ``?code=``."""
+    if norm_key != "code" or text[sep_idx] != "=":
+        return False
+    val = text[val_start:end]
+    if not (1 <= len(val) <= 3 and val.isascii() and val.isdigit()):
+        return False
+    if key_start == 0 or text[key_start - 1] not in (" ", "\t"):
+        return False
+    j = key_start - 1
+    while j > 0 and text[j - 1] in (" ", "\t"):
+        j -= 1
+    w_end = j
+    while j > 0 and (text[j - 1].isalpha() or text[j - 1] in ("_", "-")):
+        j -= 1
+    return text[j:w_end].lower() in _BENIGN_CODE_PREFIX_WORDS
 
 
 def _line_indent(text, pos):
@@ -1293,6 +1397,7 @@ def _redact_kv_and_query(text):
         out = []
         pos = 0
         scan = 0
+        rb_cache = [-1, -1]
         while scan < n:
             match = _KEY_COLON_SCAN_RE.search(text, scan)
             if match is None:
@@ -1303,7 +1408,9 @@ def _redact_kv_and_query(text):
             scan = match.end()
             if sep_idx < pos:
                 continue
-            norm_key = raw_key.lower().replace("-", "").replace("_", "")
+            norm_key = raw_key.lower()
+            if not norm_key.isalnum():
+                norm_key = norm_key.replace("-", "").replace("_", "")
             if norm_key not in _KV_COLON_KEYS:
                 continue
             key_start = match.start(1)
@@ -1346,7 +1453,7 @@ def _redact_kv_and_query(text):
                     scan = block_end
                     continue
             if text[val_start] in ('"', "'"):
-                end, repl, kept = _scan_secret_token(text, val_start)
+                end, repl, kept = _scan_secret_token(text, val_start, rb_cache)
                 if end > val_start and not kept:
                     inner = text[val_start + 1 : end - 1]
                     if inner != "" and inner != _REDACTED:
@@ -1357,7 +1464,7 @@ def _redact_kv_and_query(text):
                 continue
             if text[val_start] == "\n":
                 continue
-            end, repl, kept = _scan_secret_token(text, val_start)
+            end, repl, kept = _scan_secret_token(text, val_start, rb_cache)
             if end <= val_start or kept:
                 continue
             raw_val = text[val_start:end]
@@ -1378,6 +1485,7 @@ def _redact_kv_and_query(text):
     if (has_raw_eq or (has_pct and ("%3d" in low or "%253d" in low))) and any(hint in low for hint in _KV_EQ_HINTS):
         out = []
         pos = 0
+        rb_cache = [-1, -1]
         if has_pct:
             for match in _KV_SEP_EQ_RE.finditer(text):
                 sep_idx = match.start()
@@ -1393,8 +1501,10 @@ def _redact_kv_and_query(text):
                 if norm_key not in _KV_EQ_KEYS or not _has_kv_boundary(text, key_start):
                     continue
                 val_start = match.end()
-                end, repl, kept = _scan_eq_value(text, val_start)
+                end, repl, kept = _scan_eq_value(text, val_start, rb_cache)
                 if end <= val_start or kept:
+                    continue
+                if _is_benign_code_eq(text, key_start, sep_idx, val_start, end, norm_key):
                     continue
                 out.append(text[pos:val_start])
                 out.append(repl)
@@ -1405,7 +1515,9 @@ def _redact_kv_and_query(text):
                 if val_start - 1 < pos:
                     continue
                 raw_key = match.group(1)
-                norm_key = raw_key.lower().replace("-", "").replace("_", "")
+                norm_key = raw_key.lower()
+                if not norm_key.isalnum():
+                    norm_key = norm_key.replace("-", "").replace("_", "")
                 if norm_key not in _KV_EQ_KEYS:
                     continue
                 quote_kind = match.group(2) or ""
@@ -1420,8 +1532,10 @@ def _redact_kv_and_query(text):
                     key_start -= 1
                 if not _has_kv_boundary(text, key_start):
                     continue
-                end, repl, kept = _scan_eq_value(text, val_start)
+                end, repl, kept = _scan_eq_value(text, val_start, rb_cache)
                 if end <= val_start or kept:
+                    continue
+                if _is_benign_code_eq(text, key_start, val_start - 1, val_start, end, norm_key):
                     continue
                 out.append(text[pos:val_start])
                 out.append(repl)
