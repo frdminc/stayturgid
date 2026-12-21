@@ -274,6 +274,7 @@ _HDR_NAME_RE = re.compile(
     )
 )
 _HDR_BREAK_RE = re.compile(r"(?i)\n|\\r\\n|\\n|\\r|%0d%0a|%0a|%0d")
+_HDR_CRLF_NEXT_HDR_RE = re.compile(r"^[ \t]+[A-Za-z][A-Za-z0-9-]*:(?:[ \t]|$)")
 
 _SLACK_WH_RE = re.compile(
     _join(
@@ -305,13 +306,13 @@ _DISCORD_WH_RE = re.compile(
     _join(
         r"(?i)(?:https?://)?(?:(?:ptb|canary)\.)?",
         r"discord(?:app)?\.com/api(?:/v\d+)?/web",
-        r"hooks/\d{8,22}/[A-Za-z0-9._-]{12,}",
+        r"hooks/\d{1,22}/[A-Za-z0-9._-]{12,}",
     )
 )
 _DISCORD_REL_WH_RE = re.compile(
     _join(
         r"(?i)(?:^|(?<=[\s\"'(=:]))(?:/api(?:/v\d+)?/web",
-        r"hooks/\d{8,22}/[A-Za-z0-9._-]{12,})",
+        r"hooks/\d{1,22}/[A-Za-z0-9._-]{12,})",
     )
 )
 _DISCORD_BOT_RE = re.compile(r"(?<![A-Za-z0-9_-])[MN][A-Za-z0-9_-]{23,34}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}")
@@ -433,7 +434,7 @@ _PROTOCOL_TOKENS = frozenset(
     ("HTTP", "HTTPS", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "GRPC", "WS", "WSS")
 )
 _DBL_SLASH_EQ_RE = re.compile(r"(//=[ \t]*)([^\s@/?#<>'\"();,]+)")
-_AT_SLASH_BARE_RE = re.compile(r"(@/+)([^\s@/?#<>'\"();,]+)")
+_AT_SLASH_PREFIX_RE = re.compile(r"(?i)(?:@|%40|%2540)(?:/|%2f|%252f)+")
 _RED_AT_BARE_RE = re.compile(
     r"\[REDACTED\](@|%40|%2540)((?:(?!%2f|%252f)[^\s/@?#<>'\"();,])*)",
     re.IGNORECASE,
@@ -664,6 +665,36 @@ def _split_trailing_punct(tok: str) -> tuple[str, str]:
     return tok[:end], tok[end:]
 
 
+def _split_cli_u_trailing_punct(tok: str) -> tuple[str, str]:
+    end = len(tok)
+    while end > 0 and tok[end - 1] in ",;.):":
+        end -= 1
+    return tok[:end], tok[end:]
+
+
+def _is_git_push_u(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 160) : start]
+    for sep in (";", "&&", "||", "|", "\n"):
+        idx = prefix.rfind(sep)
+        if idx != -1:
+            prefix = prefix[idx + len(sep) :]
+    tokens = prefix.split()
+    if not tokens:
+        return False
+    cmd_idx = -1
+    for i, tok in enumerate(tokens):
+        if tok == "git" or tok.endswith("/git"):
+            cmd_idx = i
+            break
+    if cmd_idx == -1:
+        return False
+    sub = tokens[cmd_idx + 1 :]
+    if "push" not in sub:
+        return False
+    push_idx = sub.index("push")
+    return all(t.startswith("-") for t in sub[push_idx + 1 :])
+
+
 def _redact_pem_blocks(text: str) -> str:
     if _PEM_BEGIN not in text:
         return text
@@ -806,10 +837,18 @@ def _redact_crlf_headers(text: str) -> str:
         val_end = brk.start() if brk is not None else n
         val = text[val_start:val_end]
         out.append(text[pos:val_start])
-        if not val.strip() or _is_already_redacted(val):
+        lstripped = val.lstrip(" \t")
+        if not lstripped or _is_already_redacted(val):
             out.append(val)
-        else:
-            out.append(_RED)
+            pos = val_end
+            continue
+        if lstripped.startswith(_RED) and _HDR_CRLF_NEXT_HDR_RE.match(lstripped[_RED_LEN:]):
+            lead_len = len(val) - len(lstripped)
+            red_end = val_start + lead_len + _RED_LEN
+            out.append(text[val_start:red_end])
+            pos = red_end
+            continue
+        out.append(_RED)
         pos = val_end
     return "".join(out)
 
@@ -1296,7 +1335,15 @@ def _redact_bare_at_slash(text: str) -> str:
                 slash_end = p25 + 5
             if slash_end != -1:
                 has_leading_slash = True
-                if not has_colon and not chained_at and smug_redacted_start == -1:
+                is_enc_scheme = (slash_end >= 9 and lower[slash_end - 9 : slash_end] == "%3a%2f%2f") or (
+                    slash_end >= 15 and lower[slash_end - 15 : slash_end] == "%253a%252f%252f"
+                )
+                if (not has_colon or is_enc_scheme) and not chained_at and smug_redacted_start == -1:
+                    if is_enc_scheme:
+                        has_colon = (has_raw_colon and text.find(":", slash_end, last_marker_pos) != -1) or (
+                            (has_p3a and lower.find("%3a", slash_end, last_marker_pos) != -1)
+                            or (has_p253a and lower.find("%253a", slash_end, last_marker_pos) != -1)
+                        )
                     tok_start = slash_end
                     tok = text[tok_start:last_marker_pos]
 
@@ -1329,6 +1376,20 @@ def _redact_bare_at_slash(text: str) -> str:
         if should_redact and (tok != _RED or smug_redacted_start != -1):
             if smug_redacted_start != -1:
                 replace_start = smug_redacted_start
+                if replace_start > floor and text[replace_start - 1] not in _UI_STOP_CHARS:
+                    scan_uri = replace_start
+                    while scan_uri > floor and text[scan_uri - 1] not in _UI_STOP_SLASH_CHARS:
+                        if has_pct and scan_uri >= floor + 3 and lower[scan_uri - 3 : scan_uri] == "%2f":
+                            break
+                        if has_pct and scan_uri >= floor + 5 and lower[scan_uri - 5 : scan_uri] == "%252f":
+                            break
+                        scan_uri -= 1
+                    if (
+                        (scan_uri >= 3 and text[scan_uri - 3 : scan_uri] in ("://", "=//"))
+                        or (has_pct and scan_uri >= 9 and lower[scan_uri - 9 : scan_uri] == "%3a%2f%2f")
+                        or (has_pct and scan_uri >= 15 and lower[scan_uri - 15 : scan_uri] == "%253a%252f%252f")
+                    ):
+                        replace_start = scan_uri
             elif tok_prefix_redacted and tok_start >= _RED_LEN:
                 replace_start = tok_start - _RED_LEN
             else:
@@ -1350,29 +1411,68 @@ def _redact_bare_at_slash(text: str) -> str:
     return "".join(out)
 
 
+def _redact_at_slash_bare(text: str, *, has_pct: bool, low: str) -> str:
+    """Linear O(N) redactor for raw and percent-encoded @/ URI tails."""
+    n = len(text)
+    out: list[str] = []
+    last = 0
+    pos = 0
+    changed = False
+    while pos < n:
+        m = _AT_SLASH_PREFIX_RE.search(text, pos)
+        if m is None:
+            break
+        vstart = m.end()
+        vend = vstart
+        while vend < n and text[vend] not in " \t\r\n@/?#<>'\"();,":
+            if has_pct and text[vend] == "%":
+                if (
+                    low.startswith("%2f", vend)
+                    or low.startswith("%252f", vend)
+                    or low.startswith("%40", vend)
+                    or low.startswith("%2540", vend)
+                    or low.startswith("%3f", vend)
+                    or low.startswith("%23", vend)
+                ):
+                    break
+            vend += 1
+        val = text[vstart:vend]
+        if (
+            not val
+            or _is_already_redacted(val)
+            or (
+                m.start() >= _RED_LEN
+                and text[m.start() - _RED_LEN : m.start()] == _RED
+                and val.isalpha()
+                and val.islower()
+                and len(val) < 12
+            )
+        ):
+            pos = vend if vend > vstart else m.end()
+            continue
+        changed = True
+        out.append(text[last:vstart])
+        out.append(_RED)
+        last = vend
+        pos = vend
+    if not changed:
+        return text
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _redact_uri_tails(text: str) -> str:
     if "//=" in text:
         text = _DBL_SLASH_EQ_RE.sub(
             lambda m: m.group(1) + (m.group(2) if _is_already_redacted(m.group(2)) else _RED),
             text,
         )
-    if "@/" in text:
-
-        def _repl_at_slash(m: re.Match[str]) -> str:
-            val = m.group(2)
-            if _is_already_redacted(val):
-                return m.group(0)
-            if (
-                m.start() >= _RED_LEN
-                and text[m.start() - _RED_LEN : m.start()] == _RED
-                and val.isalpha()
-                and val.islower()
-                and len(val) < 12
-            ):
-                return m.group(0)
-            return m.group(1) + _RED
-
-        text = _AT_SLASH_BARE_RE.sub(_repl_at_slash, text)
+    has_pct = "%" in text
+    low = text.lower() if has_pct else ""
+    if "@/" in text or (
+        ("@" in text or "%40" in low or "%2540" in low) and ("/" in text or "%2f" in low or "%252f" in low)
+    ):
+        text = _redact_at_slash_bare(text, has_pct=has_pct, low=low)
     return text
 
 
@@ -1416,11 +1516,15 @@ def _is_safe_host_after_red_at(host: str, *, followed_by_slash: bool = False) ->
 
 def _redact_red_at_bare(text: str) -> str:
     n = len(text)
+    has_pct = "%" in text
+    low = text.lower() if has_pct else ""
 
     def _repl(m: re.Match[str]) -> str:
         sep, host = m.group(1), m.group(2)
         end = m.end(2)
-        followed_by_slash = end < n and text[end] == "/"
+        followed_by_slash = end < n and (
+            text[end] == "/" or (has_pct and (low.startswith("%2f", end) or low.startswith("%252f", end)))
+        )
         if _is_safe_host_after_red_at(host, followed_by_slash=followed_by_slash):
             return m.group(0)
         return _RED + sep + _RED
@@ -1460,19 +1564,24 @@ def _redact_cli_flags(text: str) -> str:
                     return m.group(0)
                 return flag + sep + _RED + colon_sep
             trail = ""
-            if q is None and val.endswith(":"):
-                val = val[:-1]
-                trail = ":"
+            if q is None:
+                val, trail = _split_cli_u_trailing_punct(val)
             if _is_already_redacted(user) and (
-                _is_already_redacted(val)
+                not val
+                or _is_already_redacted(val)
                 or (q is None and colon_sep.endswith((" ", "\t")) and val.isalpha() and val.islower() and len(val) < 10)
             ):
                 return m.group(0)
+            if not val:
+                return flag + sep + _RED + colon_sep + trail
             return flag + sep + _RED + trail
         raw = m.group(12) or ""
-        if not raw or (raw.startswith("-") and ":" not in raw) or _is_already_redacted(raw):
+        core, trail = _split_cli_u_trailing_punct(raw)
+        if not core or (core.startswith("-") and ":" not in core) or _is_already_redacted(core):
             return m.group(0)
-        return flag + sep + _RED
+        if flag == "-u" and sep and ":" not in core and "@" not in core and _is_git_push_u(m.string, m.start()):
+            return m.group(0)
+        return flag + sep + _RED + trail
 
     def _repl_long(m: re.Match[str]) -> str:
         flag, sep, raw = m.group(1), m.group(2), m.group(3)
@@ -1581,19 +1690,33 @@ def _redact_kv(text: str) -> str:
 
     def _repl_inline_auth(m: re.Match[str]) -> str:
         val = m.group(2)
+        brk = _HDR_BREAK_RE.search(val)
+        tail_keep = ""
+        if brk is not None:
+            tail_keep = val[brk.start() :]
+            val = val[: brk.start()]
+        if not val.strip():
+            return m.group(0)
         parts = val.split()
         tail = parts[-1] if parts else val
         if _is_already_redacted(val) or _is_already_redacted(tail):
             return m.group(0)
         if tail.startswith(_RED) and tail[_RED_LEN:].strip("]") == "":
             return m.group(0)
-        return m.group(1) + _RED
+        return m.group(1) + _RED + tail_keep
 
     def _repl_env_yaml(m: re.Match[str]) -> str:
         k = m.group("k")
         if not _is_secret_key(k):
             return m.group(0)
         val = m.group("v")
+        brk = _HDR_BREAK_RE.search(val)
+        tail_keep = ""
+        if brk is not None:
+            tail_keep = val[brk.start() :]
+            val = val[: brk.start()]
+        if not val.strip():
+            return m.group(0)
         if k.lower() in (_join("auth", "orization"), _join("proxy-auth", "orization")) and val.lower() == "digest":
             p = m.end()
             s_len = len(m.string)
@@ -1601,7 +1724,7 @@ def _redact_kv(text: str) -> str:
                 p += 1
             if m.string.startswith(_RED, p):
                 return m.group(0)
-        return _replace_kv_val(m.group("prefix"), val)
+        return _replace_kv_val(m.group("prefix"), val) + tail_keep
 
     def _repl_nocolon(m: re.Match[str]) -> str:
         val = m.group(3)
@@ -1642,10 +1765,12 @@ def _redact_prose(text: str) -> str:
     low = text.lower()
 
     def _repl_bearer(m: re.Match[str]) -> str:
-        q, val = m.group(3), m.group(4)
+        sep, q, val = m.group(2), m.group(3), m.group(4)
         if _is_already_redacted(val):
             return m.group(0)
-        return m.group(1) + m.group(2) + q + _RED + q
+        if not q and ":" not in sep and "=" not in sep and val.lower().strip("?.!") in _PROSE_STOPWORDS:
+            return m.group(0)
+        return m.group(1) + sep + q + _RED + q
 
     def _repl_basic(m: re.Match[str]) -> str:
         val = m.group(3)

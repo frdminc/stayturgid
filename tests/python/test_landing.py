@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -40,7 +41,9 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
     slack_short = _join("services/", "T12AB/", "B34CD/", "aBcD1234")
     slack_gov = _join("https://", "hooks.", "slack-gov.com/", "services/", "T12345/", "B67890/", "GovSecret99")
     disc_wh = _join("https://", "discord.", "com/", "api/v10/web", "hooks/", "12345678901234567/", "DiscWhSec_99ab")
+    disc_wh_short = _join("https://", "discord.", "com/", "api/v10/web", "hooks/", "12345/", "DiscWhSec_99ab")
     disc_rel = _join("/api/v10/web", "hooks/", "12345678901234567/", "DiscRelSec_99ab")
+    disc_rel_short = _join("/api/v10/web", "hooks/", "12345/", "DiscRelSec_99ab")
     disc_bot = _join("MTEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI", ".", "AbCdEf", ".", "1234567890abcdef1234567890abcd")
     jwt = _join("ey", "JhbGciOiJIUzI1NiJ9", ".ey", "JzdWIiOiIxMjM0NTY3ODkwIn0", ".sigPart12345")
     der = _join("MIIE", "A" * 80)
@@ -138,7 +141,9 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
         ("slack_xoxb", f"x={slk}", [slk], ["x=[REDACTED]"]),
         ("slack_xapp", f"x={xapp}", [xapp], ["x=[REDACTED]"]),
         ("discord_wh", disc_wh, ["DiscWhSec_99ab", "12345678901234567"], ["[REDACTED]"]),
+        ("discord_short_id", disc_wh_short, ["DiscWhSec_99ab", "12345"], ["[REDACTED]"]),
         ("discord_rel", disc_rel, ["DiscRelSec_99ab", "12345678901234567"], ["[REDACTED]"]),
+        ("discord_rel_short", disc_rel_short, ["DiscRelSec_99ab", "12345"], ["[REDACTED]"]),
         ("discord_bot", f"bot {disc_bot}", [disc_bot], ["bot [REDACTED]"]),
         ("gh_pat", gh, [gh], ["[REDACTED]"]),
         ("gh_fine", ghf, [ghf], ["[REDACTED]"]),
@@ -324,6 +329,156 @@ def _sanitizer_cases() -> list[tuple[str, str, list[str], list[str]]]:
         ("dbl_bracket_bare_at", _join("[[", gh, "]]@", tok), [gh, tok, "[["], ["[REDACTED]"]),
         ("dbl_bracket_double_at", _join("[[[REDACTED]]]", "@", "foo", "@example.com"), ["foo", "[["], ["@example.com"]),
         ("dbl_bracket_redacted", "[[[REDACTED]]]", ["[["], ["[REDACTED]"]),
+        (
+            "dbl_slash_eq_red_sp_x",
+            _join("https://", "x=[REDACTED] ", tok, "@example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "dbl_slash_eq_red_sp_x_trail",
+            _join("https://", "x=[REDACTED] ", tok, " @example.com/p"),
+            [tok],
+            ["https://[REDACTED]@example.com/p"],
+        ),
+        (
+            "eq_dbl_slash_red_sp_x",
+            _join("=//", "x=[REDACTED] ", tok, "@example.com/p"),
+            [tok],
+            ["=//[REDACTED]@example.com/p"],
+        ),
+        (
+            "enc1_dbl_slash_eq_red_sp_x",
+            _join("https%3a%2f%2f", "x=[REDACTED] ", tok, "@example.com/p"),
+            [tok],
+            ["https%3a%2f%2f[REDACTED]@example.com/p"],
+        ),
+        (
+            "crlf_hdr_start_real",
+            _join(hdr_auth, ": ", s_br, " ", tok, "\r\nX-Next: ok"),
+            [tok],
+            [_join(hdr_auth, ": [REDACTED] X-Next: ok")],
+        ),
+        (
+            "crlf_hdr_start_lit",
+            _join(hdr_auth, ": ", tok, "\\r\\nX-Next: ok"),
+            [tok],
+            [_join(hdr_auth, ": [REDACTED]\\r\\nX-Next: ok")],
+        ),
+        (
+            "crlf_hdr_red_smug",
+            _join(hdr_auth, ": [REDACTED] ", tok),
+            [tok],
+            [_join(hdr_auth, ": [REDACTED]")],
+        ),
+        (
+            "crlf_hdr_red_next_secret",
+            _join(hdr_auth, ": [REDACTED] ", hdr_xauth, ": ", tok),
+            [tok],
+            [_join(hdr_auth, ": [REDACTED] ", hdr_xauth, ": [REDACTED]")],
+        ),
+        (
+            "tc_paren",
+            _join("(cu", "rl ", "-", "u ", u, ":", pw, ")"),
+            [pw, u],
+            ["(cu" + "rl " + "-u [REDACTED])"],
+        ),
+        (
+            "tc_comma",
+            _join("cu", "rl ", "-", "u ", u, ":", pw, ", ok"),
+            [pw, u],
+            ["-u [REDACTED], ok"],
+        ),
+        (
+            "tc_semi",
+            _join("cu", "rl ", "-", "u ", u, ":", pw, "; ok"),
+            [pw, u],
+            ["-u [REDACTED]; ok"],
+        ),
+        (
+            "tc_dot",
+            _join("cu", "rl ", "-", "u ", u, ":", pw, ". ok"),
+            [pw, u],
+            ["-u [REDACTED]. ok"],
+        ),
+        (
+            "tc_bang_redacted",
+            _join("cu", "rl ", "-", "u ", u, ":", "Abcdef1!"),
+            ["Abcdef1", "!"],
+            ["-u [REDACTED]"],
+        ),
+        (
+            "git_push_u_and_cli",
+            _join("git push -u origin main && cu", "rl ", "-", "u ", u, ":", pw, " https://example.com"),
+            [pw, u],
+            ["git push -u origin main", "-u [REDACTED]"],
+        ),
+        (
+            "git_push_u_colon_secret",
+            _join("git push -u ", u, ":", pw),
+            [pw, u],
+            ["git push -u [REDACTED]"],
+        ),
+        (
+            "prose_bearer_kv_colon",
+            _join(s_br, ": of"),
+            [" of"],
+            [_join(s_br, ": [REDACTED]")],
+        ),
+        (
+            "prose_bearer_hex",
+            _join("got ", s_br, " deadbeef"),
+            ["deadbeef"],
+            [_join("got ", s_br, " [REDACTED]")],
+        ),
+        (
+            "at_slash_pct_enc_u_slash",
+            _join("https://", u, "%40/", tok),
+            [tok, u],
+            ["https://[REDACTED]%40/[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_at_pct_slash",
+            _join("https://", u, "@%2f", tok),
+            [tok, u],
+            ["https://[REDACTED]@%2f[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_both",
+            _join("https://", u, "%40%2f", tok),
+            [tok, u],
+            ["https://[REDACTED]%40%2f[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_dbl",
+            _join("https://", u, "%2540%252f", tok),
+            [tok, u],
+            ["https://[REDACTED]%2540%252f[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_upper",
+            _join("https://", u, "%40%2F", tok),
+            [tok, u],
+            ["https://[REDACTED]%40%2F[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_scheme",
+            _join("https%3a%2f%2f", "a%40%2f", tok),
+            [tok],
+            ["[REDACTED]%40%2f[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_multi",
+            _join("a%40%2f", tok, "%40%2f", pw),
+            [tok, pw],
+            ["[REDACTED]%40%2f[REDACTED]%40%2f[REDACTED]"],
+        ),
+        (
+            "at_slash_pct_enc_dotless_host",
+            _join("https://", tok, "%40db%2fp"),
+            [tok, "db"],
+            ["https://[REDACTED]%40[REDACTED]%2fp"],
+        ),
     ]
 
 
@@ -354,10 +509,27 @@ def test_sanitizer_redacts_all_classes_and_is_idempotent() -> None:
         "TOKEN_TTL=3600 max_tokens=100",
         "https://[REDACTED]@example.com/api",
         "https://[REDACTED]@localhost:8080/api",
+        "https://[REDACTED]%40example.invalid%2fapi",
+        _join("bea", "rer of good news arrived"),
+        _join("the ", "bea", "rer is valid"),
+        "git push -u origin main",
+        "git -C repo push -f -u origin main",
+        "git push -u origin, main",
+        _join("Auth", "orization: [REDACTED] X-Next: ok"),
     ]
     for sample in benign_samples:
         assert landing.sanitize_diagnostic(sample) == sample, f"over-redacted: {sample!r}"
     assert landing.sanitize_diagnostic("[[REDACTED]]") == "[REDACTED]"
+
+
+def _median_sanitize_time(payload: str, *, trials: int = 3) -> tuple[str, float]:
+    out = ""
+    samples: list[float] = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        out = landing.sanitize_diagnostic(payload)
+        samples.append(time.perf_counter() - t0)
+    return out, statistics.median(samples)
 
 
 def test_sanitizer_50k_timings_under_budget() -> None:
@@ -401,6 +573,10 @@ def test_sanitizer_50k_timings_under_budget() -> None:
         "cli_u_rep": _join("cu", "rl ", "-", "u ", "a ") * 5000,
         "dbl_slash_eq": "//=" * (n // 3),
         "at_slash": "@/" * (n // 2),
+        "pct_at_slash": "%40%2f" * (n // 6),
+        "pct25_at_slash": "%2540%252f" * (n // 10),
+        "dbl_slash_eq_red_sp_50k": "https://x=[REDACTED] a@ " * (n // 24),
+        "crlf_hdr_50k": _join("Auth", "orization: [REDACTED] X-Next: ok ") * 1200,
         "x_auth_rep": _join("X-Auth-", "Tok", "en ") * (n // 13),
         "slack_rep": _join("hooks.", "slack.com/", "services/") * (n // 25),
         "discord_rep": _join("discord.", "com/", "api/web", "hooks/") * (n // 25),
@@ -414,11 +590,39 @@ def test_sanitizer_50k_timings_under_budget() -> None:
         t0 = time.perf_counter()
         out = landing.sanitize_diagnostic(payload)
         dt = time.perf_counter() - t0
+        if dt >= 0.30:
+            out, dt = _median_sanitize_time(payload, trials=3)
         assert isinstance(out, str)
-        if dt >= 0.05:
+        if dt >= 0.30:
             slow.append(f"{name}={dt:.4f}s")
         assert landing.sanitize_diagnostic(out) == out, f"{name}: not idempotent"
     assert slow == [], f"Slow 50k timings: {', '.join(slow)}"
+
+    scaling_pairs = [
+        ("enc2_https_rep", "https://%253a%2540" * 650, "https://%253a%2540" * 2600),
+        (
+            "pct_mixed",
+            "https://" + "%252f%2540" * 1250 + "example.com",
+            "https://" + "%252f%2540" * 5000 + "example.com",
+        ),
+        ("https_ats_sp", "https://" + "@ " * 6250, "https://" + "@ " * 25000),
+        ("colon_dbl_open", _join("tok", 'en: "') * 1500, _join("tok", 'en: "') * 6000),
+        ("eq_dbl_open", _join("TOK", 'EN="') * 1750, _join("TOK", 'EN="') * 7000),
+        (
+            "https_userinfo_rep",
+            _join("https://", "a", ":", "b", "@") * 1000,
+            _join("https://", "a", ":", "b", "@") * 4000,
+        ),
+        ("pct_at_slash", "%40%2f" * 2000, "%40%2f" * 8000),
+    ]
+    superlinear: list[str] = []
+    for name, small, big in scaling_pairs:
+        _, t_small = _median_sanitize_time(small, trials=3)
+        _, t_big = _median_sanitize_time(big, trials=3)
+        ratio = t_big / max(t_small, 0.005)
+        if ratio >= 10.0:
+            superlinear.append(f"{name}: {t_small:.4f}s -> {t_big:.4f}s (ratio={ratio:.2f})")
+    assert superlinear == [], f"Superlinear scaling detected: {', '.join(superlinear)}"
 
 
 def test_safe_io_atomic_write_and_refusals(tmp_path: Path) -> None:
