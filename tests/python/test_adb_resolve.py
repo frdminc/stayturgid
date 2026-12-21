@@ -905,3 +905,140 @@ def test_sanitizer_18_50k_timings():
         elapsed = time.perf_counter() - t0
         assert isinstance(out, str)
         assert elapsed < 0.1, "%s took %.4fs" % (name, elapsed)
+
+
+def test_sanitizer_json_quoted_auth_headers_and_timing():
+    import json
+
+    h_auth = _join("Auth", "orization")
+    h_pauth = _join("Proxy-", "Auth", "orization")
+    sch_b = _join("Bea", "rer ")
+    tok = _join("tok", "77", "abc")
+    tok2 = _join("tok", "88", "xyz")
+
+    cases = [
+        (
+            _join('{"', h_auth, '": "', sch_b, '\\"', tok, '\\"", "ok": 1}'),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join("{'", h_auth, "': '", sch_b, "\\'", tok, "\\'', 'ok': 1}"),
+            [tok],
+            [_join("{'", h_auth, "': [REDACTED], 'ok': 1}")],
+        ),
+        (
+            _join('{"headers": {"', h_auth, '": "', sch_b, '\\"', tok, '\\""}, "ok": 1}'),
+            [tok],
+            [_join('{"headers": {"', h_auth, '": [REDACTED]}, "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '": "', sch_b, '\\"', tok, '\\"}"} '),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED]} ')],
+        ),
+        (
+            _join('{"', h_auth, '": "', sch_b, '\\"', tok, '\\"}" }'),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED]}')],
+        ),
+        (
+            _join('{"', h_pauth, '" \t: "', sch_b, '\\"', tok, '\\"", "ok": 1}'),
+            [tok],
+            [_join('{"', h_pauth, '"  : [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '": "', sch_b, tok, '", "', h_pauth, '": "', sch_b, tok2, '", "ok": 1}'),
+            [tok, tok2],
+            [_join('{"', h_auth, '": [REDACTED], "', h_pauth, '": [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '": "', sch_b, '\\"', tok, '\\\\", "ok": 1}'),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '": "', sch_b, "a, ", tok, '", "ok": 1}'),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '":"', sch_b, tok, '","ok":1}'),
+            [tok],
+            [_join('{"', h_auth, '":[REDACTED],"ok":1}')],
+        ),
+        (
+            _join('{"', h_auth, '": "', sch_b, '\\"', tok),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED]')],
+        ),
+        (
+            _join('{"', h_auth, '": "[REDACTED]", "ok": 1}'),
+            [],
+            [_join('{"', h_auth, '": [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '": [REDACTED]', tok, ', "ok": 1}'),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED], "ok": 1}')],
+        ),
+        (
+            _join('{"', h_auth, '": [REDACTED]', tok, "}"),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED]')],
+        ),
+        (
+            _join('{"msg": ', json.dumps(json.dumps({h_auth: _join(sch_b, '"', tok, '"'), "ok": 1})), "}"),
+            [tok],
+            [_join('{\\"', h_auth, '\\": [REDACTED], \\"ok\\": 1}')],
+        ),
+        (
+            _join('{"msg": ', json.dumps(json.dumps({h_auth: _join(sch_b, tok, "\\"), "ok": 1})), "}"),
+            [tok],
+            [_join('{\\"', h_auth, '\\": [REDACTED], \\"ok\\": 1}')],
+        ),
+        (
+            _join('{"msg": "{\\"', h_auth, '\\": \\"', sch_b, "a, ", tok, '\\", \\"ok\\": 1}"}'),
+            [tok],
+            [_join('{\\"', h_auth, '\\": [REDACTED], \\"ok\\": 1}')],
+        ),
+        (
+            _join('{"msg": "{\\"', h_auth, '\\": \\"', sch_b, '\\\\\\"', tok, '\\\\\\"\\"}", "ok": 1}'),
+            [tok],
+            [_join('{\\"', h_auth, '\\": [REDACTED]}", "ok": 1}')],
+        ),
+        (
+            _join('{"', "Au\x1b[31mth", 'orization": "', sch_b, '\\"', tok, '\\"", "ok": 1}'),
+            [tok],
+            [_join('{"', h_auth, '": [REDACTED], "ok": 1}')],
+        ),
+    ]
+    for idx, (sample, forbidden, required) in enumerate(cases, 1):
+        out = adb_resolve._sanitize_diagnostic(sample)
+        out2 = adb_resolve._sanitize_diagnostic(out)
+        assert out2 == out, "json auth case %d not idempotent: %r -> %r" % (idx, out, out2)
+        assert "]]" not in out, "json auth case %d doubled bracket: %r" % (idx, out)
+        for bad in forbidden:
+            assert bad not in out, "json auth case %d leaked %r in %r" % (idx, bad, out)
+        for want in required:
+            assert want in out, "json auth case %d missing %r in %r" % (idx, want, out)
+
+    benign = _join('{"Unauthorized": "keep", "my', h_auth, '": "keep", "authorization_url": "https://example.test"}')
+    assert adb_resolve._sanitize_diagnostic(benign) == benign
+
+    adv_payloads = [
+        ("json_esc_quotes", _join('{"', h_auth, '": "', '\\"' * 25000, '"}')),
+        ("json_esc_bs", _join('{"', h_auth, '": "', "\\\\" * 25000, '"}')),
+        ("json_key_spaces", _join(h_auth, '"', " " * 50000, "x")),
+        ("json_key_bs_spaces", _join(h_auth, '\\"', " " * 50000, "x")),
+        ("json_esc_key_bs", _join('{\\"', h_auth, '\\": \\"', "\\\\" * 25000, '\\"}')),
+        ("json_redacted_spaces", _join('{"', h_auth, '": [REDACTED]', " " * 50000, "x")),
+        ("json_redacted_braces", _join('{"', h_auth, '": [REDACTED]', "}" * 50000)),
+        ("json_many_keys", _join('{"', h_auth, '": "a", "ok": 1}') * 1800),
+    ]
+    for name, payload in adv_payloads:
+        t0 = time.perf_counter()
+        out = adb_resolve._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert isinstance(out, str)
+        assert elapsed < 0.1, "%s took %.4fs" % (name, elapsed)

@@ -65,7 +65,7 @@ _MDNS_IPV4_PORT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})(?!\d)
 
 _PEM_BEGIN = "-----" + "BEGIN "
 _PEM_END = "-----" + "END "
-_AUTH_HDR_RE = re.compile(r"(?<![A-Za-z0-9])(?:proxy-)?authorization[ \t]*:", re.IGNORECASE)
+_AUTH_HDR_RE = re.compile(r"(?<![A-Za-z0-9])(?:proxy-)?authorization(\\?[\"'])?[ \t]*:", re.IGNORECASE)
 _AUTH_CONT_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_-]*=")
 _URL_STOP_RE = re.compile(r"[\s<>\"'`\x00-\x1f\x7f]")
 _BARE_STOP_RE = re.compile(r"[\s<>\"'`(),]")
@@ -716,17 +716,46 @@ def _redact_auth_headers(text):
             out.append(text[pos:])
             break
         out.append(text[pos : match.end()])
+        key_end = match.group(1) or ""
+        key_quoted = bool(key_end)
+        key_escaped = key_end.startswith("\\")
         vstart = match.end()
         while vstart < n and text[vstart] in (" ", "\t"):
             out.append(text[vstart])
             vstart += 1
+        if key_quoted and text.startswith(_REDACTED, vstart):
+            k = vstart + len(_REDACTED)
+            while k < n and text[k] in (" ", "\t"):
+                k += 1
+            if k == n or text[k] in ("\n", "}") or (text[k] == "," and _AUTH_CONT_RE.match(text, k + 1) is None):
+                out.append(text[vstart:k])
+                pos = k
+                continue
         j = vstart
         quote = None
+        esc_quote = False
+        started_with_quote = False
         while j < n:
             ch = text[j]
             if ch == "\n":
                 break
             if quote is not None:
+                if esc_quote:
+                    if ch == "\\":
+                        k = j
+                        while k < n and text[k] == "\\":
+                            k += 1
+                        bs = k - j
+                        if k < n and text[k] == quote and bs % 2 == 1:
+                            if bs % 4 == 1:
+                                quote = None
+                                esc_quote = False
+                            j = k + 1
+                            continue
+                        j = k
+                        continue
+                    j += 1
+                    continue
                 if ch == "\\" and j + 1 < n:
                     j += 2
                     continue
@@ -734,14 +763,26 @@ def _redact_auth_headers(text):
                     quote = None
                 j += 1
                 continue
+            if key_escaped and ch == "\\" and j + 1 < n and text[j + 1] in ('"', "'"):
+                if j == vstart or text[j - 1] in ("=", " ", "\t"):
+                    quote = text[j + 1]
+                    esc_quote = True
+                    if j == vstart:
+                        started_with_quote = True
+                    j += 2
+                    continue
             if ch == "\\" and j + 1 < n:
                 j += 2
                 continue
             if ch in ('"', "'"):
                 if j == vstart or text[j - 1] in ("=", " ", "\t"):
                     quote = ch
+                    if j == vstart:
+                        started_with_quote = True
                     j += 1
                     continue
+                break
+            if ch == "}" and key_quoted and started_with_quote:
                 break
             if ch == "," and _AUTH_CONT_RE.match(text, j + 1) is None:
                 break
