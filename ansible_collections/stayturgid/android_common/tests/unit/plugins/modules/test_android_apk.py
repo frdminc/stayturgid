@@ -1,11 +1,15 @@
 """Unit tests for android_apk module."""
 
+import fcntl
 import json
 import os
+import stat
 import sys
+import time
 import zipfile
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -611,8 +615,8 @@ def _helper_tree(tmp_path, monkeypatch):
     helper = root / "control" / "bin" / "fetch_asset.py"
     helper.parent.mkdir(parents=True)
     helper.write_text("#!/usr/bin/env python3\n")
-    monkeypatch.setenv("STAYTURGID_REPO_ROOT", str(root))
-    monkeypatch.setenv("STAYTURGID_FETCH_SSH_HOST", "vps-primary")
+    monkeypatch.setitem(os.environ, "STAYTURGID_REPO_ROOT", str(root))
+    monkeypatch.setitem(os.environ, "STAYTURGID_FETCH_SSH_HOST", "vps-primary")
     monkeypatch.setattr(mod, "APK_CACHE_DIR", str(tmp_path / "cache"))
     return helper
 
@@ -1599,3 +1603,458 @@ def test_select_gh_release_takes_the_highest_tag_number_not_the_first_listed():
     releases = [_rel("agent-r105", None, None), _rel("agent-r120", None, None), _rel("agent-r99", None, None)]
     assert mod.select_gh_release(releases, tag_prefix="agent-r")["tag_name"] == "agent-r120"
     assert mod.select_gh_release([_rel("agent-r\u0661\u0660\u0661", None, None)], tag_prefix="agent-r") is None
+
+
+# --- Hardening: sanitizer, I/O/cache/JSON/locks, validation, run_command ---
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _StubModule:
+    def __init__(
+        self,
+        tmpdir: Path,
+        params: dict[str, Any] | None = None,
+        run_fn: Any = None,
+    ) -> None:
+        self.tmpdir = str(tmpdir)
+        self.params: dict[str, Any] = dict(params or {})
+        self.warnings: list[str] = []
+        self.failed_msgs: list[str] = []
+        self._run_fn = run_fn
+
+    def get_bin_path(self, name: str, required: bool = False) -> str:
+        return "/usr/bin/" + name
+
+    def run_command(self, cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if self._run_fn is not None:
+            return self._run_fn(cmd, **kwargs)
+        return (0, "", "")
+
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
+
+    def fail_json(self, **kw: Any) -> None:
+        self.failed_msgs.append(str(kw.get("msg", "")))
+        raise RuntimeError(kw.get("msg", ""))
+
+
+def test_sanitizer_redacts_secrets_and_is_idempotent() -> None:
+    can = _join("CANARY", "_ZXQ987")
+    can_low = _join("mycanary", "secret")
+    cases: list[tuple[str, str, list[str]]] = [
+        ("ansi_split", _join("Be", "\x1b[31m", "ar", "\x1b(B", "er ", can), [can]),
+        ("c1_csi", _join("sk", "\x9b31m", "-", "0123456789abcdef0123"), ["0123456789abcdef0123"]),
+        ("c1_osc", _join("\x9d0;title\x9c", "ok ", "Tok", "en ", can), [can]),
+        ("c1_dcs", _join("\x90q#0\x9c", "ok ", "Bear", "er ", can), [can]),
+        ("bidi_split", _join("x-", "api", "\u202e", "-key ", can), [can]),
+        ("osc_secret", _join("\x1b]0;", "Bear", "er ", can, "\x07ok"), [can]),
+        (
+            "pem_rsa",
+            _join(
+                "-" * 5,
+                "BEG",
+                "IN RSA ",
+                "PRIV",
+                "ATE KEY",
+                "-" * 5,
+                "\n",
+                can,
+                "\n",
+                "-" * 5,
+                "E",
+                "ND RSA ",
+                "PRIV",
+                "ATE KEY",
+                "-" * 5,
+            ),
+            [can],
+        ),
+        (
+            "pem_trunc",
+            _join("-" * 5, "BEG", "IN OPENSSH ", "PRIV", "ATE KEY", "-" * 5, "\n", can),
+            [can],
+        ),
+        (
+            "ppk_v3",
+            _join(
+                "PuT",
+                "TY-User-",
+                "Key-File-3: ssh-ed25519\nPriv",
+                "ate-Lines: 2\n",
+                can,
+                "\nPriv",
+                "ate-MAC: deadbeef01\nafter",
+            ),
+            [can, "deadbeef01"],
+        ),
+        (
+            "ppk_trunc",
+            _join("PuT", "TY-User-", "Key-File-2: ssh-rsa\nPriv", "ate-Lines: 4\n", can),
+            [can],
+        ),
+        ("uri_raw", _join("https://user:", can, "@host.example/p"), [can]),
+        ("uri_1x", _join("https%3A%2F%2Fuser%3A", can, "%40host.example%2Fp"), [can]),
+        ("uri_2x", _join("https%253A%252F%252Fuser%253A", can, "%2540host.example%252Fp"), [can]),
+        (
+            "uri_2x_q",
+            _join("https%253A%252F%252Fuser%253A", can, "%2540host.example%252Fp%253Ftok", "en%253D", can_low),
+            [can, can_low],
+        ),
+        ("uri_slash_pw", _join("https://user:/", can, "@host.example/p"), [can]),
+        ("uri_slash_only", _join("https://", "///", "@host.example/p"), ["///"]),
+        ("uri_bare_at_slash", _join("https://", can, "@/path"), [can]),
+        ("uri_spaced_red", _join("https:// [RED", "ACTED] ", can_low, "@host.example/p"), [can_low]),
+        (
+            "uri_nested_redir",
+            _join("https://user:", can, "@host/p?red", "irect=https://u2:", can_low, "@evil/x&ok=1"),
+            [can, can_low],
+        ),
+        ("bare_userinfo", _join("err ", "admin:", can, "@db.internal"), [can]),
+        ("bare_1x", _join("err ", "admin%3A", can, "%40db.internal"), [can]),
+        ("bare_2x", _join("err ", "admin%253A", can, "%2540db.internal"), [can]),
+        ("bare_at_slash", _join("err ", can, "@/foo/bar"), [can]),
+        ("bare_spaced_red", _join("err [RED", "ACTED] ", can, "@host.example/p"), [can]),
+        ("q_tok", _join("https://example.com/a?tok", "en=", can, "&page=2"), [can]),
+        ("q_url", _join("https://example.com/a?u", "rl=https://evil.example/", can, "&page=2"), [can]),
+        ("q_redir", _join("https://example.com/a?red", "irect=https://evil.example/", can, "&ok=1"), [can]),
+        ("q_href", _join("https://example.com/a?hr", "ef=https://evil.example/", can, "&ok=1"), [can]),
+        ("q_json", _join('{"access_', 'token": "', can, '", "ok": 1}'), [can]),
+        ("chain_eq_sp", _join("tok", "en= [RED", "ACTED] ", can_low), [can_low]),
+        ("chain_slash", _join("tok", "en=//[RED", "ACTED] ", can_low), [can_low]),
+        ("chain_slash_sp", _join("tok", "en=// [RED", "ACTED] ", can_low), [can_low]),
+        ("chain_slash_dbl", _join("tok", "en=// [RED", "ACTED] [RED", "ACTED] ", can_low), [can_low]),
+        ("chain_standalone", _join("oops // [RED", "ACTED] ", can_low), [can_low]),
+        ("chain_url_smug", _join("u", "rl=https:// [RED", "ACTED] ", can_low), [can_low]),
+        (
+            "chain_combo",
+            _join("Bear", "er [[RED", "ACTED]] ", can, " tok", "en=// [RED", "ACTED] [RED", "ACTED] ", can_low),
+            [can, can_low],
+        ),
+        (
+            "digest_rfc",
+            _join("Dig", 'est username="alice", realm="r", nonce="n1", response="', can, '"'),
+            [can, "alice", "n1"],
+        ),
+        ("digest_dbl", _join("Dig", "est [[RED", "ACTED]] ", can_low), [can_low]),
+        ("bearer_dbl", _join("Bear", "er [[RED", "ACTED]] ", can_low), [can_low]),
+        ("bearer_single", _join("Bear", "er [RED", "ACTED] ", can_low), [can_low]),
+        ("token_raw", _join("Tok", "en ", can), [can]),
+        ("basic_hdr", _join("Auth", "orization: ", "Bas", "ic dXNlcjpwYXNz"), ["dXNlcjpwYXNz"]),
+        ("hdr_nocolon", _join("X-Api", "-Key ", can_low), [can_low]),
+        ("hdr_nocolon_dbl", _join("X-Api", "-Key [[RED", "ACTED]] ", can_low), [can_low]),
+        ("cli_ks_pass", _join("apksigner --ks-p", "ass pass:", can, " app.apk"), [can]),
+        ("cli_pw_eq", _join("tool --pass", "word=", can, " --ok=1"), [can]),
+        ("cli_bearer_dbl_1", _join("curl --bear", "er [[RED", "ACTED]] ", can_low), [can_low]),
+        (
+            "cli_bearer_dbl_2",
+            _join('curl -H "', "Auth", "orization: ", "Bear", "er [[RED", "ACTED]] ", can_low, '"'),
+            [can_low],
+        ),
+        ("cli_bearer_dbl_3", _join("curl --tok", "en ", "Bear", "er [[RED", "ACTED]] ", can_low), [can_low]),
+        ("cli_oauth2", _join("curl --oauth2", "-bearer [[RED", "ACTED]] ", can_low), [can_low]),
+        (
+            "discord_v10",
+            _join("https://", "disc", "ord.com/a", "pi/v10/web", "hooks/1234567890123/", can),
+            [can, "1234567890123"],
+        ),
+        ("discord_v9", _join("https://", "disc", "ord.com/a", "pi/v9/web", "hooks/1234567890123/", can), [can]),
+        ("discord_unver", _join("https://", "disc", "ordapp.com/a", "pi/web", "hooks/1234567890123/", can), [can]),
+        (
+            "slack_12",
+            _join("https://hooks.", "sla", "ck.com/services/T01234567/B01234567/", "abcdefghijkl"),
+            ["abcdefghijkl", "T01234567"],
+        ),
+        ("pfx_ghp", _join("gh", "p_", "AbCdEf1234567890"), ["AbCdEf1234567890"]),
+        ("pfx_xoxb", _join("xox", "b-", "1234-5678-abcdef"), ["1234-5678-abcdef"]),
+        ("pfx_aws", _join("AK", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"]),
+        ("pfx_google", _join("AI", "za", "0123456789abcdefghij12345"), ["0123456789abcdefghij12345"]),
+        ("pfx_sk", _join("sk", "-ant-abc123def456"), ["abc123def456"]),
+        (
+            "pfx_jwt",
+            _join("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.", "sigpart123"),
+            ["sigpart123"],
+        ),
+        ("pfx_npm", _join("np", "m_", "0123456789abcdef"), ["0123456789abcdef"]),
+        ("pfx_pypi", _join("py", "pi-", "0123456789abcdef"), ["0123456789abcdef"]),
+        ("pfx_hf", _join("hf", "_", "0123456789abcdefghijkl"), ["0123456789abcdefghijkl"]),
+        ("pfx_sg", _join("SG", ".", "0123456789abcdefghij"), ["0123456789abcdefghij"]),
+        ("collapse_dbl", _join("[[RED", "ACTED]]"), []),
+        ("collapse_adj", _join("[RED", "ACTED] [RED", "ACTED]"), []),
+    ]
+    for name, raw, forbidden in cases:
+        once = mod._sanitize_diagnostic(raw)
+        twice = mod._sanitize_diagnostic(once)
+        for secret in forbidden:
+            assert secret not in once, f"{name}: leaked {secret!r} in {once!r}"
+        assert once == twice, f"{name}: not idempotent: {once!r} != {twice!r}"
+        assert "[[" not in once and "]]" not in once, f"{name}: uncollapsed brackets in {once!r}"
+
+
+def test_sanitizer_preserves_benign_strings_and_stays_linear() -> None:
+    benign = [
+        "https://example.com/releases?per_page=100&sort=asc",
+        "https://example.com/@alice/post",
+        "https://example.com:8080/@alice",
+        "mailto:alice@example.com",
+        "alice@example.com",
+        "git@github.com:org/repo.git",
+        "unexpected digest 'sha256:" + "a" * 64 + "'",
+        "certificate SHA-256 digest: " + "3" * 64,
+        'curl -H "Accept: application/json" https://api.github.com/repos/o/r',
+        "aria2c --continue=true --max-tries=10 --split=4 https://example.com/app.apk",
+        "invalid token: token expired",
+        "basic check failed",
+        "authorization failed with 401",
+        "url: https://example.com/docs",
+        "a=[REDACTED]&b=[REDACTED]",
+        "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]",
+    ]
+    for item in benign:
+        assert mod._sanitize_diagnostic(item) == item
+
+    probes = [
+        "\x1b[" + "0" * 50000,
+        "\x1b[0" * 20000,
+        _join("-" * 5, "BEG", "IN RSA ", "PRIV", "ATE KEY", "-" * 5, "\n") * 5000,
+        "a@b" * 15000,
+        "a:" * 25000 + "@h",
+        _join("tok", "en=") + _join("// [RED", "ACTED] ") * 5000 + "s",
+        _join("Bear", "er ") + _join("[RED", "ACTED] ") * 5000 + "s",
+        _join("https://", "user:", "pw", "@host/ ") * 3000,
+        "error connecting to host example.com port 443; " * 2200,
+    ]
+    for payload in probes:
+        start = time.perf_counter()
+        result = mod._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.06, f"sanitizer exceeded 0.06s budget: {elapsed:.4f}s"
+        assert mod._sanitize_diagnostic(result) == result
+
+
+def test_safe_json_loads_rejects_depth_size_nan_and_surrogates() -> None:
+    deep = "[" * (mod.MAX_JSON_DEPTH + 1) + "]" * (mod.MAX_JSON_DEPTH + 1)
+    with pytest.raises(ValueError, match="depth"):
+        mod._safe_json_loads(deep)
+    with pytest.raises(ValueError, match="size"):
+        mod._safe_json_loads('{"a": "b"}', max_bytes=4)
+    with pytest.raises(ValueError, match="disallowed JSON constant"):
+        mod._safe_json_loads('{"x": NaN}')
+    with pytest.raises(ValueError, match="disallowed JSON constant"):
+        mod._safe_json_loads('{"x": Infinity}')
+    with pytest.raises(ValueError, match="surrogate"):
+        mod._safe_json_loads('{"x": "\\uD800"}')
+
+
+def test_memory_and_cache_reject_symlinks_and_hardlinks_and_write_0600(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(mod, "APK_CACHE_DIR", str(cache))
+    payload = b"PK-hardened"
+    digest = sha256(payload).hexdigest()
+
+    mod._remember_gh_release("o/r", "app.apk", "v1", digest)
+    mem_path = Path(mod._gh_memory_path("o/r", "app.apk"))
+    assert stat.S_IMODE(mem_path.stat().st_mode) == 0o600
+    assert mod._read_gh_memory("o/r", "app.apk") == ("v1", digest)
+
+    # Hardlinked memory file is refused.
+    mem_hardlink = tmp_path / "mem-hardlink.json"
+    os.link(mem_path, mem_hardlink)
+    assert mod._read_gh_memory("o/r", "app.apk") is None
+    mem_hardlink.unlink()
+
+    # Symlinked memory file is refused.
+    real_mem = tmp_path / "real-mem.json"
+    mem_path.replace(real_mem)
+    mem_path.symlink_to(real_mem)
+    assert mod._read_gh_memory("o/r", "app.apk") is None
+    mem_path.unlink()
+
+    # Hardlinked and symlinked cache APK files are refused.
+    cached_apk = cache / (digest + ".apk")
+    cached_apk.write_bytes(payload)
+    assert mod._cached_apk_ok(digest) is True
+    apk_hardlink = tmp_path / "apk-hardlink.apk"
+    os.link(cached_apk, apk_hardlink)
+    assert mod._cached_apk_ok(digest) is False
+    apk_hardlink.unlink()
+    real_apk = tmp_path / "real.apk"
+    cached_apk.replace(real_apk)
+    cached_apk.symlink_to(real_apk)
+    assert mod._cached_apk_ok(digest) is False
+    cached_apk.unlink()
+
+    # Symlinked lock file fails closed in _verified_cached_download.
+    lock_target = tmp_path / "target.lock"
+    lock_target.write_bytes(b"")
+    (cache / (digest + ".apk.lock")).symlink_to(lock_target)
+    stub = _StubModule(tmp_path / "mod", params={"checksum": digest})
+    with pytest.raises(RuntimeError, match="APK cache error"):
+        mod.cached_download(stub, lambda: str(real_apk))
+    (cache / (digest + ".apk.lock")).unlink()
+
+    # flock OSError fails closed.
+    def fail_flock(fd: int, op: int) -> None:
+        if op == fcntl.LOCK_EX:
+            raise OSError("lock unavailable")
+
+    monkeypatch.setattr(mod.fcntl, "flock", fail_flock)
+    with pytest.raises(RuntimeError, match="APK cache error"):
+        mod.cached_download(stub, lambda: str(real_apk))
+
+
+def test_apk_path_symlink_rejected(mocker: Any, tmp_path: Path) -> None:
+    real_apk = tmp_path / "real.apk"
+    real_apk.write_bytes(b"PK")
+    link_apk = tmp_path / "link.apk"
+    link_apk.symlink_to(real_apk)
+    out = run_module(
+        mocker,
+        {"device": "dev", "package": "com.example.app", "apk_path": str(link_apk), "connect": False},
+    )
+    assert out["failed"] is True
+    assert "apk_path not found" in out["msg"]
+
+
+def test_download_url_rejects_non_http_and_sanitizes_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _StubModule(tmp_path)
+    with pytest.raises(RuntimeError, match="invalid download url"):
+        mod.download_url(stub, "file:///etc/passwd")
+
+    secret = _join("CANARY", "_URL99")
+    bad_url = _join("https://user:", secret, "@example.invalid/app.apk?tok", "en=", secret)
+    monkeypatch.setattr(mod, "fetch_url", lambda m, u: (None, {"status": 403}))
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.download_url(stub, bad_url)
+    assert secret not in str(exc_info.value)
+
+
+def test_gh_asset_rejects_traversal_and_non_https_url(tmp_path: Path) -> None:
+    bad_assets = json.dumps({"assets": [{"name": "../evil.apk", "url": "https://example.invalid/evil.apk"}]})
+    stub = _StubModule(tmp_path, run_fn=lambda cmd, **kw: (0, bad_assets, ""))
+    assert mod.gh_asset(stub, "/usr/bin/gh", "o/r", "v1", "*.apk") is None
+
+    http_assets = json.dumps({"assets": [{"name": "app.apk", "url": "http://example.invalid/app.apk"}]})
+    stub_http = _StubModule(tmp_path, run_fn=lambda cmd, **kw: (0, http_assets, ""))
+    assert mod.gh_asset(stub_http, "/usr/bin/gh", "o/r", "v1", "*.apk") is None
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"device": "-flag"},
+        {"device": "dev;id"},
+        {"device": "dev\n"},
+        {"package": "../evil"},
+        {"package": "com.example\u202e.app"},
+        {"gh_repo": "owner/../repo"},
+        {"gh_pattern": "../x.apk"},
+        {"gh_tag": "--help"},
+        {"version_name": "1.0;id"},
+        {"checksum": "not-a-hash"},
+        {"signer_sha256": "xyz"},
+        {"installer": "-bad"},
+        {"required_apk_entry": "../secret"},
+        {"install_user": "0;id"},
+        {"install_timeout": 0},
+        {"download_timeout": 999999},
+    ],
+)
+def test_main_rejects_invalid_params(mocker: Any, tmp_path: Path, override: dict[str, Any]) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    args: dict[str, Any] = {
+        "device": "dev",
+        "package": "com.example.app",
+        "apk_path": str(apk),
+        "connect": False,
+    }
+    args.update(override)
+    out = run_module(mocker, args)
+    assert out["failed"] is True
+
+
+def test_run_command_wrapper_enforces_safe_flags_and_fail_closed(tmp_path: Path) -> None:
+    seen_kw: list[dict[str, Any]] = []
+    secret = _join("CANARY", "_EXC42")
+
+    def ok_run(cmd: Any, **kw: Any) -> tuple[int, str, str]:
+        seen_kw.append(dict(kw))
+        return (0, "ok", "")
+
+    stub = _StubModule(tmp_path, run_fn=ok_run)
+    assert mod._invoke_run_command(stub, ["echo", "hi"]) == (0, "ok", "")
+    assert seen_kw[0]["use_unsafe_shell"] is False
+    assert seen_kw[0]["expand_user_and_vars"] is False
+
+    def raise_os(cmd: Any, **kw: Any) -> tuple[int, str, str]:
+        raise OSError(_join("Bear", "er ", secret))
+
+    stub_exc = _StubModule(tmp_path, run_fn=raise_os)
+    with pytest.raises(RuntimeError) as exc_info:
+        mod._invoke_run_command(stub_exc, ["adb"])
+    assert secret not in str(exc_info.value)
+
+    stub_bad = _StubModule(tmp_path, run_fn=lambda cmd, **kw: (True, "x", "y"))
+    with pytest.raises(RuntimeError, match="invalid result"):
+        mod._invoke_run_command(stub_bad, ["adb"])
+
+
+def test_resign_apk_sanitizes_stderr(tmp_path: Path) -> None:
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    apksigner = sdk / "apksigner"
+    apksigner.write_text("#!/bin/sh\n")
+    ks = tmp_path / "debug.keystore"
+    ks.write_bytes(b"ks")
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    secret = _join("CANARY", "_KS77")
+    err_text = _join("failed: --ks-p", "ass pass:", secret)
+    stub = _StubModule(
+        tmp_path,
+        params={
+            "apksigner_bin": str(apksigner),
+            "keystore": str(ks),
+            "keystore_pass": secret,
+            "key_alias": "androiddebugkey",
+        },
+        run_fn=lambda cmd, **kw: (1, "", err_text),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.resign_apk(stub, str(apk))
+    assert "apksigner sign failed" in str(exc_info.value)
+    assert secret not in str(exc_info.value)
+
+
+def test_verify_signer_and_package_uses_timeout_and_sanitizes_err(tmp_path: Path) -> None:
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    for name in ("apksigner", "aapt2"):
+        (sdk / name).write_text("#!/bin/sh\n")
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    secret = _join("CANARY", "_VER88")
+    seen_cmds: list[Any] = []
+
+    def fail_verify(cmd: Any, **kw: Any) -> tuple[int, str, str]:
+        seen_cmds.append(cmd)
+        return (1, "", _join("X-Api", "-Key ", secret))
+
+    stub = _StubModule(
+        tmp_path,
+        params={
+            "signer_sha256": SIGNER,
+            "apksigner_bin": str(sdk / "apksigner"),
+            "package": "com.example.app",
+        },
+        run_fn=fail_verify,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.verify_signer_and_package(stub, str(apk))
+    assert seen_cmds[0][:2] == ["/usr/bin/timeout", str(mod.DEFAULT_FAST_TIMEOUT)]
+    assert secret not in str(exc_info.value)
