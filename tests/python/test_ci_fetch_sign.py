@@ -1109,10 +1109,15 @@ def test_sanitizer_50k_redos_under_100ms() -> None:
         "Authorization: " + "\n" * 50000,
         "https://" + "a@" * 26000 + "h",
         "https://" * 7000 + "@",
+        "https://@" * 5556,
+        "https://a@" * 5000,
+        "https://a@" * 8000,
         "http://a:" + "a" * 60000,
         "http://a:" + "/" * 60000 + "@h",
         "http%3A%2F%2F" * 4500 + "%40h",
+        "https%3A%2F%2F%40" * 2942,
         "http%253A%252F%252F" * 3000 + "%2540h",
+        "https%253A%252F%252F%2540" * 2000,
         "\x1b[" + "0" * 60000,
         "\x1b]" + "a" * 60000,
         '\\"Authorization\\": \\"' + "\\\\" * 30000,
@@ -1128,14 +1133,206 @@ def test_sanitizer_50k_redos_under_100ms() -> None:
         "eyJ." * 15000,
         _join("to", "ken=//") + "a" * 60000,
         "\u202e\u200b\x85\u2028\u2029\ufeff" * 10000,
+        " a:b" * 12500 + "@h",
+        "u%3A" + "p%40" * 13000,
+        "--token --token " * 3200,
     ]
     for idx, payload in enumerate(adv_inputs):
         assert len(payload) >= 50000, f"payload {idx} too short: {len(payload)}"
         t0 = time.perf_counter()
         out = mod._sanitize_diag(payload)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.1, f"adversarial input {idx} took {elapsed:.4f}s"
+        assert elapsed < 0.08, f"adversarial input {idx} took {elapsed:.4f}s"
         assert isinstance(out, str)
+
+
+def test_sanitizer_wave2_residual_leaks_and_idem() -> None:
+    xai_tok = _join("xa", "i-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
+    ya29_tok = _join("ya", "29.", "a0AfH6SMBxAbCdEfGhIjKlMnOpQrStUvWxYz012345")
+    discord_tok = _join("MTIzNDU2Nzg5MDEyMzQ1Njc4", ".", "AbCdEf", ".", "AbCdEfGhIjKlMnOpQrStUvWxYz012345")
+    discord_mfa = _join("mf", "a.", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEf")
+    cases = [
+        ("bare_u_p_host_port", _join("alice", ":", "bareHostPw1", "@db.example:5432/app"), "bareHostPw1"),
+        ("bare_u_p_host_path", _join("alice", ":", "bareHostPw2", "@api.example/v1"), "bareHostPw2"),
+        ("bare_u_p_host_plain", _join("alice", ":", "bareHostPw3", "@db.example"), "bareHostPw3"),
+        ("bare_u_p_host_pct1", _join("alice", "%3A", "barePct1Pw", "%40db.example%2Fa"), "barePct1Pw"),
+        ("bare_u_p_host_pct2", _join("alice", "%253A", "barePct2Pw", "%2540db.example%252Fa"), "barePct2Pw"),
+        ("q_code", _join("https://app.example/cb?code=", "qCodeSec1&state=1"), "qCodeSec1"),
+        ("q_code_pct1", _join("cb%3Fcode%3D", "qCodePctSec2%26ok%3D1"), "qCodePctSec2"),
+        ("q_key", _join("https://api.example/v1?key=", "qKeySec1&ok=1"), "qKeySec1"),
+        ("q_key_pct1", _join("api%3Fkey%3D", "qKeyPctSec2%26ok%3D1"), "qKeyPctSec2"),
+        ("q_pass_pct1", _join("api%3Fpass%3D", "qPassPctSec3%26ok%3D1"), "qPassPctSec3"),
+        (
+            "q_next_pct1_mixed_1",
+            _join("https://app.example/cb?next=https%3A//", "alice", "%3A", "mixPct1Pw", "%40db.example/a"),
+            "mixPct1Pw",
+        ),
+        (
+            "q_next_pct1_mixed_2",
+            _join("https://app.example/cb?next=https:%2F%2F", "alice", "%3A", "mixPct2Pw", "%40db.example/a"),
+            "mixPct2Pw",
+        ),
+        (
+            "q_next_pct1_redirect_uri",
+            _join("https://app.example/cb?redirect_uri=https%3A%2F%2F", "alice", "%3A", "redirPw", "%40db.example%2Fa"),
+            "redirPw",
+        ),
+        (
+            "q_next_pct1_proto_rel",
+            _join("https://app.example/cb?next=//", "alice", "%3A", "protoEncPw", "%40db.example/a"),
+            "protoEncPw",
+        ),
+        (
+            "q_next_pct2_alt_param",
+            _join("https://app.example/cb?foo=", "alice", "%253A", "altPct2Pw", "%2540db.example%252Fa"),
+            "altPct2Pw",
+        ),
+        ("bare_q_enc_1_tok", _join("cb%3Fto", "ken%3D", "bareQTok1"), "bareQTok1"),
+        ("bare_q_enc_1_code", _join("cb%3Fcode%3D", "bareQCode1"), "bareQCode1"),
+        ("bare_q_enc_1_key", _join("cb%3Fkey%3D", "bareQKey1"), "bareQKey1"),
+        ("bare_q_enc_1_pass", _join("cb%3Fpass%3D", "bareQPass1"), "bareQPass1"),
+        ("bare_q_enc_1_url", _join("url%3Dhttps%3A%2F%2Fhost.example%2F%3Fcode%3D", "bareQUrl1"), "bareQUrl1"),
+        ("pfx_xai", f"err {xai_tok}", xai_tok),
+        ("pfx_ya29", f"err {ya29_tok}", ya29_tok),
+        ("pfx_discord", f"err {discord_tok}", discord_tok),
+        ("pfx_discord_mfa", f"err {discord_mfa}", discord_mfa),
+        ("dbl_brack_tok_1", _join("to", "ken=[[REDACTED]]", "dblSmug1"), "dblSmug1"),
+        ("dbl_brack_tok_2", _join("to", "ken=[REDACTED]]", "dblSmug2"), "dblSmug2"),
+        ("dbl_brack_tok_3", _join("to", "ken=[REDACTED]", "dblSmug3"), "dblSmug3"),
+        ("dbl_brack_tok_4", _join("to", "ken=[[REDACTED][REDACTED]]", "dblSmug4"), "dblSmug4"),
+        ("dbl_brack_tok_5", _join("to", "ken=[REDACTED][[REDACTED]]", "dblSmug5"), "dblSmug5"),
+        ("red_smug_at_slash_1", _join("[REDACTED]@", "atSlashSmug1", "@/"), "atSlashSmug1"),
+        ("red_smug_at_slash_2", _join("[REDACTED]]@", "atSlashSmug2", "@/"), "atSlashSmug2"),
+        ("red_smug_at_slash_3", _join("user:[REDACTED]@", "atSlashSmug3", "@/"), "atSlashSmug3"),
+        ("red_smug_at_slash_4", _join("[REDACTED]:", "atSlashSmug4", "@/"), "atSlashSmug4"),
+        ("red_smug_at_slash_5", _join("[REDACTED]", "atSlashSmug5", "@/"), "atSlashSmug5"),
+        ("red_smug_at_slash_6", _join("a/[REDACTED]@", "atSlashSmug6", "@/"), "atSlashSmug6"),
+        ("bearer_dquote_tok", _join('Bearer "', 'dqBearer1"'), "dqBearer1"),
+        ("bearer_squote_tok", _join("Bearer '", "sqBearer1'"), "sqBearer1"),
+        ("bearer_json_esc_tok", _join('{"msg": "Bearer \\"', 'escBearer1\\""}'), "escBearer1"),
+        ("bearer_nospace_red", _join("Bearer [REDACTED]", "nsBearer1"), "nsBearer1"),
+        ("basic_dquote_tok", _join('Basic "', 'dqBasic1"'), "dqBasic1"),
+        ("cli_token_flag", _join("curl --to", "ken ", "cliTokVal1 --url x"), "cliTokVal1"),
+        ("cli_api_key_flag", _join("cmd --api-key ", "cliApiKeyVal2"), "cliApiKeyVal2"),
+        ("cli_ks_pass_flag", _join("cmd --ks-pass pass:", "cliKsPassVal3"), "cliKsPassVal3"),
+        ("cli_key_pass_flag", _join("cmd --key-pass pass:", "cliKeyPassVal4"), "cliKeyPassVal4"),
+        ("cli_token_quoted", _join("cmd --to", 'ken "', 'cliQuotedVal5"'), "cliQuotedVal5"),
+        ("cli_token_red_smug", _join("cmd --to", "ken [REDACTED]", "cliSmugVal6 --url x"), "cliSmugVal6"),
+        ("unicode_i_align", _join("İ https://", "alice", ":", "uniPwVal7", "@host.example/path"), "uniPwVal7"),
+    ]
+    for cid, raw, secret in cases:
+        out = mod._sanitize_diag(raw)
+        assert secret not in out, f"{cid} leaked secret: {out!r}"
+        assert "[REDACTED]" in out, f"{cid} missing [REDACTED]: {out!r}"
+        assert "]]" not in out, f"{cid} doubled bracket: {out!r}"
+        assert "[REDACTED][REDACTED]" not in out, f"{cid} repeated REDACTED: {out!r}"
+        assert mod._sanitize_diag(out) == out, f"{cid} not idempotent: {out!r}"
+
+    benign = [
+        "exit code: 1",
+        "exit code=1",
+        "duplicate key: foo",
+        "tests pass: 10",
+        "mailto%3Aops%40example.com",
+        "https://app.example/cb?next=https%3A%2F%2Fhost.example%2Fpath%3Femail%3Dops%40example.com",
+        "https://api.example.com/v1/items?page=2&limit=50",
+        "apksigner sign --ks-pass env:AGENT_STORE_PASS --key-pass env:AGENT_KEY_PASS",
+        "cmd --token --verbose",
+    ]
+    for msg in benign:
+        assert mod._sanitize_diag(msg) == msg
+
+
+def test_wave2_io_reap_and_sign_secrets_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # _ensure_private_dir propagates unexpected fchmod errors instead of swallowing them.
+    priv_dir = tmp_path / "priv"
+    priv_dir.mkdir()
+
+    def boom_fchmod(fd: int, mode: int) -> None:
+        raise OSError(1, "Operation not permitted")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod.os, "fchmod", boom_fchmod)
+        with pytest.raises(mod.FetchSignError, match="cannot set private permissions"):
+            mod._ensure_private_dir(priv_dir, "private dir")
+
+    # _fsync_parent_dir rejects symlinked parent directories using O_NOFOLLOW.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(mod.FetchSignError, match="symlink"):
+        mod._fsync_parent_dir(sym_dir, "output directory")
+
+    # _reap_process never calls os.killpg or proc.kill() for non-int or pid <= 1.
+    killpg_calls: list[tuple[int, int]] = []
+
+    def spy_killpg(pid: int, sig: int) -> None:
+        killpg_calls.append((pid, sig))
+
+    monkeypatch.setattr(mod.os, "killpg", spy_killpg)
+    for bad_pid in (0, -1, 1, True):
+
+        class _FakeProc:
+            def __init__(self, p) -> None:
+                self.pid = p
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+        fp = _FakeProc(bad_pid)
+        mod._reap_process(fp, force_kill=True, deadline=time.monotonic() + 1.0)
+        assert not killpg_calls
+        assert not fp.killed
+
+    # main() passes sign_secrets on FetchSignError and preserves default alias "agent" in diagnostics.
+    out_dir = tmp_path / "release"
+    keystore = tmp_path / "local.jks"
+    keystore.write_bytes(b"ks-bytes")
+    fake_signer = _make_fake_sdk(tmp_path) / "build-tools" / "34.0.0" / "apksigner"
+    unsigned_bytes = b"unsigned-payload"
+    unsigned_sha = hashlib.sha256(unsigned_bytes).hexdigest()
+    custom_ks_pw = _join("custom_", "ks_pw_", "987654")
+
+    monkeypatch.setattr(mod, "OUT", out_dir)
+    monkeypatch.setattr(mod, "KEYSTORE", keystore)
+    monkeypatch.setattr(mod, "apksigner", lambda: fake_signer)
+    monkeypatch.setenv("STAYTURGID_AGENT_KEYSTORE_PASSWORD", custom_ks_pw)
+    monkeypatch.setenv("STAYTURGID_AGENT_KEY_PASSWORD", custom_ks_pw)
+    monkeypatch.setenv("AGENT_KEY_ALIAS", "agent")
+
+    def fake_run_process(argv: list[str], *, env=None, timeout=120.0, max_bytes=mod.MAX_SUBPROCESS_BYTES):
+        if argv[1:3] == ["run", "list"]:
+            return mod.subprocess.CompletedProcess(argv, 0, json.dumps([{"databaseId": 55}]), "")
+        if argv[1:3] == ["run", "download"]:
+            dl_dir = Path(argv[argv.index("-D") + 1])
+            (dl_dir / mod.UNSIGNED).write_bytes(unsigned_bytes)
+            (dl_dir / (mod.UNSIGNED + ".sha256")).write_text(f"{unsigned_sha}  {mod.UNSIGNED}\n", encoding="utf-8")
+            return mod.subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1] == "sign":
+            Path(argv[argv.index("--out") + 1]).write_bytes(b"signed-payload")
+            return mod.subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1] == "verify":
+            return mod.subprocess.CompletedProcess(argv, 0, f"Signer #1 certificate SHA-256 digest: {_VALID_PIN}\n", "")
+        raise AssertionError(f"unexpected call: {argv}")
+
+    def boom_install(src: Path, dest: Path, *, mode: int = 0o600, label: str = "signed APK") -> None:
+        raise mod.FetchSignError(f"agent install failed with {custom_ks_pw}")
+
+    monkeypatch.setattr(mod, "_run_process", fake_run_process)
+    monkeypatch.setattr(mod, "_atomic_install_file", boom_install)
+    with pytest.raises(SystemExit) as exc_info:
+        mod.main([_VALID_SHA])
+    msg = str(exc_info.value)
+    assert custom_ks_pw not in msg
+    assert "agent install failed" in msg
 
 
 def test_sanitizer_truncation_after_redaction() -> None:

@@ -145,21 +145,45 @@ _CTRL_SCAN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _PEM_ANY_BEGIN_RE = re.compile(r"-{5}BEGIN\s", re.IGNORECASE | re.ASCII)
 _PEM_ANY_END_RE = re.compile(r"-{5}END\s", re.IGNORECASE | re.ASCII)
 
+_ASCII_LOWER_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _URI_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})://")
-_PCT1_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})%3a%2f%2f", re.IGNORECASE | re.ASCII)
-_PCT2_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})%253a%252f%252f", re.IGNORECASE | re.ASCII)
+_PCT1_SCHEME_RE = re.compile(
+    r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})(?:%3a(?:%2f|/){2}|:(?:%2f%2f|%2f/|/%2f))",
+    re.IGNORECASE | re.ASCII,
+)
+_PCT2_SCHEME_RE = re.compile(
+    r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})"
+    r"(?:%253a(?:%252f|%2f|/){2}|(?:%3a|:)(?:%252f(?:%252f|%2f|/)|(?:%2f|/)%252f))",
+    re.IGNORECASE | re.ASCII,
+)
 _PROTO_REL_CREDS_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s=\"'(&?]))//"
     r"(\[REDACTED\]@[^/\s?#\"'<>()\[\]{},;]{0,256}|[^/\s?#\"'<>()\[\]{},;:@]{0,128}:[^/\s?#\"'<>()\[\]{},;]{0,256})"
     r"@(?=[A-Za-z0-9\[/])"
 )
 _BARE_AT_SLASH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./:-])"
-    r"(\[REDACTED\]@[^\s/\"'<>()\[\]{},;]{0,128}|[^\s/:@\"'<>()\[\]{},;]{1,64}:[^\s/\"'<>()\[\]{},;]{0,128})@/"
+    r"\[REDACTED\][^\s/\"'<>()\[\]{},;]{0,128}@/"
+    r"|(?<![A-Za-z0-9_./:-])([^\s/:@\"'<>()\[\]{},;]{1,64}:[^\s/\"'<>()\[\]{},;]{0,128})@/"
 )
+_BARE_USER_PASS_HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])"
+    r"(?!mailto:|sip:|sips:|xmpp:|acct:|urn:|data:|tel:)"
+    r"(\[REDACTED\]@[^\s/\"'<>()\[\]{},;]{0,128}"
+    r"|[^\s/:@\"'<>()\[\]{},;=%]{1,64}:[^\s/\"'<>()\[\]{},;]{1,128})"
+    r"@(?=(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)(?::[0-9]{1,5})?(?:/|\b|$))",
+    re.IGNORECASE | re.ASCII,
+)
+_NON_CRED_SCHEMES = frozenset({"mailto", "sip", "sips", "xmpp", "acct", "urn", "data", "tel"})
+_ENC_USERINFO_RAW_DELIMS = frozenset(" \t\n\r/\\?&;#=\"'<>()[]{},")
+_ENC_PCT1_USERINFO_STOPS = frozenset(
+    {"%09", "%0a", "%0d", "%20", "%22", "%23", "%26", "%27", "%2c", "%2f", "%3b", "%3d", "%3f", "%5c"}
+)
+_ENC_PCT2_USERINFO_STOPS = frozenset(f"%25{tok[1:]}" for tok in _ENC_PCT1_USERINFO_STOPS)
 _BARE_Q_NEXT_KEY_RE = re.compile(
-    r"(?:(?<=^)|(?<=[?&;\s\"',({])|(?<=%2[36])|(?<=%3[bBfF])|(?<=%252[36])|(?<=%253[bBfF]))"
-    r"((?:next|redirect|return|return_to|url|uri|target|dest|goto|continue|callback)(?:=|%(?:25)?3[dD]))",
+    r"(?:(?<=^)|(?<=[?&;/\s\"',({])|(?<=%2[036fF])|(?<=%3[bBfF])|(?<=%252[036fF])|(?<=%253[bBfF]))"
+    r"((?:next|next_url|redirect|redirect_uri|redirect_url|return|return_to|return_url|"
+    r"url|uri|target|target_url|dest|dest_url|goto|goto_url|continue|continue_url|"
+    r"callback|callback_url|auth_url|login_url)(?:=|%(?:25)?3[dD]))",
     re.IGNORECASE | re.ASCII,
 )
 _BARE_Q_NEXT_VAL_RE = re.compile(r"((?:\[REDACTED\]\]*|[^&\s\"'<>()\[\]{},;]){1,512})")
@@ -170,6 +194,9 @@ _URI_STOP_RE = re.compile(r"[ \t\n\"')]},;?#]")
 
 _PCT1_BOUNDARY_TOKS = frozenset(
     {
+        "%09",
+        "%0a",
+        "%0d",
         "%20",
         "%22",
         "%23",
@@ -186,12 +213,17 @@ _PCT1_BOUNDARY_TOKS = frozenset(
         "%3e",
         "%3f",
         "%5b",
+        "%5c",
         "%5d",
         "%7b",
+        "%7c",
         "%7d",
     }
 )
 _PCT2_BOUNDARY_TOKS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_BOUNDARY_TOKS)
+_QUERY_BOUNDARY_CHARS = frozenset({"?", "&", ";", "#"})
+_PCT1_QUERY_BOUNDARY_TOKS = frozenset({"%3f", "%26", "%3b", "%23"})
+_PCT2_QUERY_BOUNDARY_TOKS = frozenset({"%253f", "%2526", "%253b", "%2523"})
 _PCT1_VALUE_STOPS = frozenset({"%20", "%22", "%23", "%26", "%27", "%2c", "%3b", "%3f", "%0a", "%0d"})
 _PCT2_VALUE_STOPS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_VALUE_STOPS)
 
@@ -209,6 +241,16 @@ _SCHEME_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(Bearer|Basic|Digest|Hawk|AWS4-HMAC-SHA256)[ \t]+",
     re.IGNORECASE | re.ASCII,
 )
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'({;,]))"
+    r"(--(?:[A-Za-z0-9]{1,24}[_-]){0,4}"
+    r"(?:password|passwd|pwd|passphrase|secret|token|apikey|api[_-]key|"
+    r"access[_-]key|secret[_-]key|private[_-]key|client[_-]secret|"
+    r"ks-pass|key-pass|storepass|keypass|credential|credentials|signature)"
+    r"[ \t]+)",
+    re.IGNORECASE | re.ASCII,
+)
+_ENV_PASS_REF_RE = re.compile(r"env:[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
 _KV_CONT_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_-]{0,31}=", re.ASCII)
 _KV_SEP_RE = re.compile(r"[:=]|%(?:25)?3[dD]", re.IGNORECASE | re.ASCII)
 
@@ -231,6 +273,9 @@ _SECRET_KEY_EXACT = frozenset(
         "private-key",
         "client_secret",
         "client-secret",
+        "auth_code",
+        "access_code",
+        "authorization_code",
         "auth_token",
         "auth-token",
         "access_token",
@@ -265,6 +310,7 @@ _SECRET_KEY_EXACT = frozenset(
         "keypass",
     }
 )
+_QUERY_SECRET_KEYS = frozenset({"code", "key", "pass", "auth", "session", "sid", "csrf", "bearer"})
 _SECRET_KEY_SUFFIXES = (
     "_password",
     "-password",
@@ -362,10 +408,14 @@ _API_KEY_RE = re.compile(
             _join("rk", "_live_", "[0-9A-Za-z]{16,255}"),
             _join("rk", "_test_", "[0-9A-Za-z]{16,255}"),
             _join("AI", "za", "[0-9A-Za-z_-]{20,64}"),
+            _join("xa", "i-", "[A-Za-z0-9_-]{16,255}"),
+            _join("ya", "29", r"\.", "[A-Za-z0-9._-]{16,512}"),
             _join("xo", "x[bpare]-", "[0-9A-Za-z-]{10,255}"),
             _join("hf", "_", "[0-9A-Za-z]{20,255}"),
             _join("npm", "_", "[0-9A-Za-z]{20,255}"),
             _join("SG", r"\.", "[0-9A-Za-z_-]{16,128}", r"\.", "[0-9A-Za-z_-]{16,128}"),
+            _join("[MNO]", "[A-Za-z0-9_-]{18,32}", r"\.", "[A-Za-z0-9_-]{6,8}", r"\.", "[A-Za-z0-9_-]{20,64}"),
+            _join("mf", "a", r"\.", "[A-Za-z0-9_-]{20,128}"),
         ]
     )
     + r")(?![A-Za-z0-9_-])",
@@ -373,7 +423,7 @@ _API_KEY_RE = re.compile(
 )
 _B64URL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _KEY_CHAR_SET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
-_REDACTED_DUP_BRACKET_RE = re.compile(r"\[REDACTED\]\]+")
+_REDACTED_WRAP_BRACKET_RE = re.compile(r"\[+\[REDACTED\]\]*|\[REDACTED\]\]+")
 _REDACTED_ADJ_RE = re.compile(r"(?:\[REDACTED\]){2,}")
 _MAX_PCT_UNQUOTE_ROUNDS = 4
 
@@ -745,6 +795,12 @@ def _consume_standalone_redacted_tail(text: str, pos: int, *, allow_kv_commas: b
                     continue
             break
         if j == i:
+            if not open_q and ch not in "\"'\\":
+                end = j
+                while end < n and text[end] not in " \t\n,;})>\"'\\":
+                    end += 1
+                i = end
+                continue
             break
         if ch == "\\":
             k = 0
@@ -852,6 +908,16 @@ def _redact_standalone_auth(text: str) -> str:
             break
         scheme = match.group(1).lower()
         val_start = match.end()
+        if scheme in ("bearer", "basic"):
+            open_q, qch, bs = _match_open_quote(text, val_start)
+            if open_q:
+                c_end, after_close = _find_close_quote(text, val_start + len(open_q), qch, bs)
+                close_tok = text[c_end:after_close]
+                tail_end = _consume_smuggled_header_tail(text, after_close, bs=bs)
+                parts.append(text[pos:val_start])
+                parts.append(open_q + _REDACTED + close_tok)
+                pos = tail_end if tail_end > after_close else after_close
+                continue
         smug_end = _consume_standalone_redacted_tail(
             text, val_start, allow_kv_commas=scheme in (_DIGEST_WORD.lower(), _HAWK_WORD.lower(), _SIGV4_WORD)
         )
@@ -891,19 +957,64 @@ def _redact_standalone_auth(text: str) -> str:
     return text
 
 
+def _redact_cli_flags(text: str) -> str:
+    n = len(text)
+    parts: list[str] = []
+    cursor = 0
+    pos = 0
+    while pos < n:
+        match = _CLI_SECRET_FLAG_RE.search(text, pos)
+        if match is None:
+            break
+        flag_low = match.group(1).rstrip(" \t").lower()
+        val_start = match.end()
+        if val_start >= n:
+            break
+        # Do not consume a following CLI flag as the secret value.
+        if text[val_start : val_start + 2] == "--" and val_start + 2 < n and text[val_start + 2].isalpha():
+            pos = val_start
+            continue
+        open_q, qch, bs = _match_open_quote(text, val_start)
+        if open_q:
+            c_end, after_close = _find_close_quote(text, val_start + len(open_q), qch, bs)
+            close_tok = text[c_end:after_close]
+            parts.append(text[cursor:val_start])
+            parts.append(open_q + _REDACTED + close_tok)
+            cursor = after_close
+            pos = after_close
+            continue
+        end = val_start
+        while end < n and text[end] not in " \t\n\r&\"'<>(),;}":
+            end += 1
+        if end == val_start:
+            pos = val_start
+            continue
+        val = text[val_start:end]
+        if flag_low in ("--ks-pass", "--key-pass") and _ENV_PASS_REF_RE.fullmatch(val) is not None:
+            pos = end
+            continue
+        parts.append(text[cursor:val_start])
+        parts.append(val if val == _REDACTED else _REDACTED)
+        cursor = end
+        pos = end
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def _is_valid_port_digits(text: str) -> bool:
     return text.isascii() and text.isdigit() and 1 <= len(text) <= 5 and 1 <= int(text) <= 65535
 
 
-def _find_uri_span_end(text: str, start: int, hard_limit: int, *, encoded_stops: tuple[str, ...]) -> int:
+def _find_uri_span_end(text: str, text_low: str, start: int, hard_limit: int, *, encoded_stops: tuple[str, ...]) -> int:
     stop_match = _URI_STOP_RE.search(text, start, hard_limit)
     end = hard_limit if stop_match is None else stop_match.start()
     if encoded_stops:
-        low = text[start:end].lower()
         for tok in encoded_stops:
-            found = low.find(tok)
-            if found != -1 and start + found < end:
-                end = start + found
+            found = text_low.find(tok, start, end)
+            if found != -1 and found < end:
+                end = found
     return end
 
 
@@ -915,10 +1026,14 @@ def _redact_scheme_uris(
     at_tokens: tuple[str, ...],
     encoded_stops: tuple[str, ...],
 ) -> str:
-    at_low = tuple(a.lower() for a in at_tokens)
-    text_low = text.lower()
-    if not any(tok in text_low for tok in at_low):
+    at_low_all = tuple(a.lower() for a in at_tokens)
+    text_low = text.translate(_ASCII_LOWER_TRANS)
+    active_at_pairs = [(tok, p) for tok in at_low_all if (p := text_low.find(tok, 0)) != -1]
+    if not active_at_pairs:
         return text
+    at_low = tuple(tok for tok, _ in active_at_pairs)
+    at_cache = [p for _, p in active_at_pairs]
+    next_at_pos = min(at_cache)
     matches = list(scheme_re.finditer(text))
     if not matches:
         return text
@@ -927,10 +1042,19 @@ def _redact_scheme_uris(
     cursor = 0
     idx = 0
     m_count = len(matches)
-    slash_low = tuple(s.lower() for s in slash_tokens)
-    colon_toks = (":", "%3a", "%253a") if encoded_stops else (":",)
+    slash_low = tuple(s.lower() for s in slash_tokens if s.lower() in text_low)
+    is_encoded = bool(encoded_stops)
+    encoded_stops = tuple(tok for tok in encoded_stops if tok in text_low)
+    colon_toks = tuple(tok for tok in ((":", "%3a", "%253a") if is_encoded else (":",)) if tok in text_low)
+    single_at = len(at_low) == 1
+    single_at_tok = at_low[0]
 
     def _find_first(hay: str, toks: tuple[str, ...], start_off: int = 0) -> tuple[int, int]:
+        if not toks:
+            return -1, 0
+        if len(toks) == 1:
+            pos = hay.find(toks[0], start_off)
+            return (pos, len(toks[0])) if pos != -1 else (-1, 0)
         best_pos = -1
         best_len = 0
         for tok in toks:
@@ -941,6 +1065,8 @@ def _redact_scheme_uris(
         return best_pos, best_len
 
     def _find_last(hay: str, toks: tuple[str, ...], end_off: int) -> int:
+        if len(toks) == 1:
+            return hay.rfind(toks[0], 0, end_off)
         best_pos = -1
         for tok in toks:
             pos = hay.rfind(tok, 0, end_off)
@@ -948,15 +1074,24 @@ def _redact_scheme_uris(
                 best_pos = pos
         return best_pos
 
-    next_at_pos, _ = _find_first(text_low, at_low, 0)
     while idx < m_count:
         m = matches[idx]
         if m.start() < cursor:
             idx += 1
             continue
         auth_start = m.end()
-        if next_at_pos != -1 and next_at_pos < auth_start:
-            next_at_pos, _ = _find_first(text_low, at_low, auth_start)
+        if next_at_pos < auth_start:
+            if single_at:
+                next_at_pos = text_low.find(single_at_tok, auth_start)
+            else:
+                next_at_pos = -1
+                for k, tok in enumerate(at_low):
+                    p = at_cache[k]
+                    if p != -1 and p < auth_start:
+                        p = text_low.find(tok, auth_start)
+                        at_cache[k] = p
+                    if p != -1 and (next_at_pos == -1 or p < next_at_pos):
+                        next_at_pos = p
             if next_at_pos == -1:
                 break
         hard_limit = n
@@ -985,7 +1120,7 @@ def _redact_scheme_uris(
         if next_at_pos >= hard_limit:
             idx += 1
             continue
-        span_end = _find_uri_span_end(text, auth_start, hard_limit, encoded_stops=encoded_stops)
+        span_end = _find_uri_span_end(text, text_low, auth_start, hard_limit, encoded_stops=encoded_stops)
         if next_at_pos >= span_end:
             idx += 1
             continue
@@ -1038,16 +1173,91 @@ def _redact_scheme_uris(
     return "".join(parts)
 
 
+def _redact_bare_enc_userinfo(
+    text: str,
+    *,
+    colon_tok: str,
+    at_tok: str,
+    stop_toks: frozenset[str],
+) -> str:
+    text_low = text.translate(_ASCII_LOWER_TRANS)
+    if colon_tok not in text_low or at_tok not in text_low:
+        return text
+    n = len(text)
+    clen = len(colon_tok)
+    alen = len(at_tok)
+    stop_lens = tuple(sorted({len(s) for s in stop_toks}, reverse=True))
+    parts: list[str] = []
+    cursor = 0
+    pos = 0
+    while pos < n:
+        col = text_low.find(colon_tok, pos)
+        if col == -1:
+            break
+        u_floor = max(cursor, col - 64)
+        u_start = col
+        while u_start > u_floor:
+            ch = text[u_start - 1]
+            if ch in _ENC_USERINFO_RAW_DELIMS:
+                break
+            hit_stop = False
+            for sl in stop_lens:
+                if u_start - sl >= u_floor and text_low[u_start - sl : u_start] in stop_toks:
+                    hit_stop = True
+                    break
+            if hit_stop:
+                break
+            u_start -= 1
+        user = text_low[u_start:col]
+        if not user or user in _NON_CRED_SCHEMES:
+            pos = col + clen
+            continue
+        scan = col + clen
+        limit = min(n, scan + 192)
+        last_at = -1
+        while scan < limit:
+            if text_low.startswith(at_tok, scan):
+                last_at = scan
+                scan += alen
+                continue
+            ch = text[scan]
+            if ch in _ENC_USERINFO_RAW_DELIMS:
+                break
+            hit_stop = False
+            for sl in stop_lens:
+                if scan + sl <= n and text_low[scan : scan + sl] in stop_toks:
+                    hit_stop = True
+                    break
+            if hit_stop:
+                break
+            scan += 1
+        if last_at != -1:
+            after_at = last_at + alen
+            if after_at < n and (
+                text[after_at].isalnum() or text[after_at] == "[" or text_low.startswith("%5b", after_at)
+            ):
+                parts.append(text[cursor:u_start])
+                parts.append(_REDACTED)
+                cursor = last_at
+                pos = after_at
+                continue
+        pos = max(scan, col + clen)
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def _redact_uri_creds(text: str) -> str:
-    low = text.lower()
+    low = text.translate(_ASCII_LOWER_TRANS)
     if "@" not in low and "%40" not in low and "%2540" not in low:
         return text
     if "://" in low:
         text = _redact_scheme_uris(
             text, _URI_SCHEME_RE, slash_tokens=("/",), at_tokens=("@", "%40", "%2540"), encoded_stops=()
         )
-        low = text.lower()
-    if "%3a%2f%2f" in low:
+        low = text.translate(_ASCII_LOWER_TRANS)
+    if "%3a%2f" in low or "%3a/" in low or ":%2f" in low:
         text = _redact_scheme_uris(
             text,
             _PCT1_SCHEME_RE,
@@ -1055,8 +1265,8 @@ def _redact_uri_creds(text: str) -> str:
             at_tokens=("%40", "%2540", "@"),
             encoded_stops=("%26", "&", "%3f", "%23"),
         )
-        low = text.lower()
-    if "%253a%252f%252f" in low:
+        low = text.translate(_ASCII_LOWER_TRANS)
+    if "%253a" in low or "%252f" in low:
         text = _redact_scheme_uris(
             text,
             _PCT2_SCHEME_RE,
@@ -1064,17 +1274,22 @@ def _redact_uri_creds(text: str) -> str:
             at_tokens=("%2540", "%40", "@"),
             encoded_stops=("%2526", "%26", "&", "%253f", "%2523", "%3f", "%23"),
         )
-        low = text.lower()
+        low = text.translate(_ASCII_LOWER_TRANS)
     if "//" in low and "@" in low:
         text = _PROTO_REL_CREDS_RE.sub(
             lambda m: m.group(0) if m.group(1) == _REDACTED else f"//{_REDACTED}@",
             text,
         )
     if "@/" in text:
-        text = _BARE_AT_SLASH_RE.sub(
-            lambda m: m.group(0) if m.group(1) == _REDACTED else f"{_REDACTED}@/",
-            text,
-        )
+        text = _BARE_AT_SLASH_RE.sub(f"{_REDACTED}@/", text)
+    if ":" in text and "@" in text:
+        text = _BARE_USER_PASS_HOST_RE.sub(f"{_REDACTED}@", text)
+    if "%3a" in low and "%40" in low:
+        text = _redact_bare_enc_userinfo(text, colon_tok="%3a", at_tok="%40", stop_toks=_ENC_PCT1_USERINFO_STOPS)
+        low = text.translate(_ASCII_LOWER_TRANS)
+    if "%253a" in low and "%2540" in low:
+        text = _redact_bare_enc_userinfo(text, colon_tok="%253a", at_tok="%2540", stop_toks=_ENC_PCT2_USERINFO_STOPS)
+        low = text.translate(_ASCII_LOWER_TRANS)
     if "=" not in text and "%3d" not in low and "%253d" not in low:
         return text
     parts: list[str] = []
@@ -1089,7 +1304,7 @@ def _redact_uri_creds(text: str) -> str:
         full_val = val_m.group(1)
         val = full_val
         if "%" in key_eq:
-            low_val = full_val.lower()
+            low_val = full_val.translate(_ASCII_LOWER_TRANS)
             stop_idx = len(full_val)
             for tok in _PCT2_VALUE_STOPS:
                 found = low_val.find(tok)
@@ -1135,8 +1350,21 @@ def _has_encoded_boundary_before(text_low: str, pos: int) -> bool:
     return False
 
 
+def _has_query_boundary_before(text: str, text_low: str, pos: int, *, has_pct: bool) -> bool:
+    if pos == 0:
+        return False
+    if text[pos - 1] in _QUERY_BOUNDARY_CHARS:
+        return True
+    if has_pct:
+        if pos >= 5 and text_low[pos - 5 : pos] in _PCT2_QUERY_BOUNDARY_TOKS:
+            return True
+        if pos >= 3 and text_low[pos - 3 : pos] in _PCT1_QUERY_BOUNDARY_TOKS:
+            return True
+    return False
+
+
 def _extract_kv_key_before_sep(
-    text: str, text_low: str, sep_start: int, *, has_pct: bool
+    text: str, text_low: str, sep_start: int, *, has_pct: bool, sep_is_eq: bool
 ) -> tuple[int, str, bool] | None:
     """Walk backward up to 256 chars from a separator to extract a candidate KV key in O(1)."""
     k_end = sep_start
@@ -1194,13 +1422,15 @@ def _extract_kv_key_before_sep(
         return None
     if norm in _SECRET_KEY_EXACT or norm.endswith(_SECRET_KEY_SUFFIXES):
         return i, norm, has_encoded
+    if sep_is_eq and norm in _QUERY_SECRET_KEYS and _has_query_boundary_before(text, text_low, i, has_pct=has_pct):
+        return i, norm, has_encoded
     return None
 
 
 def _redact_kv_pairs(text: str) -> str:
     """Single-pass O(N) KV secret redactor for query, matrix (;), bare %23/%2523, JSON, and =// values."""
     has_pct = "%" in text
-    text_low = text.lower()
+    text_low = text.translate(_ASCII_LOWER_TRANS)
     if "=" not in text and ":" not in text and (not has_pct or ("%3d" not in text_low and "%253d" not in text_low)):
         return text
     n = len(text)
@@ -1214,7 +1444,20 @@ def _redact_kv_pairs(text: str) -> str:
             break
         sep_start = sep_m.start()
         sep_end = sep_m.end()
-        key_info = _extract_kv_key_before_sep(text, text_low, sep_start, has_pct=has_pct)
+        if text[sep_start] == ":" and text[sep_start + 1 : sep_start + 3] == "//":
+            if (
+                sep_start >= 5
+                and text_low[sep_start - 5 : sep_start] == "https"
+                and (sep_start == 5 or text[sep_start - 6] not in _KEY_CHAR_SET)
+            ) or (
+                sep_start >= 4
+                and text_low[sep_start - 4 : sep_start] == "http"
+                and (sep_start == 4 or text[sep_start - 5] not in _KEY_CHAR_SET)
+            ):
+                search_pos = sep_end + 2
+                continue
+        sep_is_eq = text[sep_start] != ":"
+        key_info = _extract_kv_key_before_sep(text, text_low, sep_start, has_pct=has_pct, sep_is_eq=sep_is_eq)
         if key_info is None:
             search_pos = sep_end
             continue
@@ -1290,21 +1533,31 @@ def _redact_active_secrets(text: str, secrets: tuple[str, ...]) -> str:
     return text
 
 
+def _normalize_redacted_brackets(text: str) -> str:
+    if "[REDACTED][REDACTED]" in text:
+        text = _REDACTED_ADJ_RE.sub(_REDACTED, text)
+    if "[[REDACTED]" in text or "[REDACTED]]" in text:
+        text = _REDACTED_WRAP_BRACKET_RE.sub(_REDACTED, text)
+    if "[REDACTED][REDACTED]" in text:
+        text = _REDACTED_ADJ_RE.sub(_REDACTED, text)
+    return text
+
+
 def _redact_passes(text: str) -> str:
     cleaned = _strip_ansi_and_controls(text)
+    cleaned = _normalize_redacted_brackets(cleaned)
     cleaned = _redact_pem_blocks(cleaned)
     cleaned = _redact_auth_headers(cleaned)
     cleaned = _redact_standalone_auth(cleaned)
+    if "--" in cleaned:
+        cleaned = _redact_cli_flags(cleaned)
     if "hooks.slack.com" in cleaned.lower():
         cleaned = _SLACK_WEBHOOK_RE.sub(_REDACTED, cleaned)
     cleaned = _redact_uri_creds(cleaned)
     cleaned = _redact_kv_pairs(cleaned)
     cleaned = _redact_jwts(cleaned)
     cleaned = _API_KEY_RE.sub(_REDACTED, cleaned)
-    if "]]" in cleaned:
-        cleaned = _REDACTED_DUP_BRACKET_RE.sub(_REDACTED, cleaned)
-    if "[REDACTED][REDACTED]" in cleaned:
-        cleaned = _REDACTED_ADJ_RE.sub(_REDACTED, cleaned)
+    cleaned = _normalize_redacted_brackets(cleaned)
     return cleaned
 
 
@@ -1895,6 +2148,13 @@ def _check_output_target(dest: Path, label: str) -> None:
         raise FetchSignError(f"{label} must not be hard-linked")
 
 
+def _is_symlink_path(path: Path) -> bool:
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _ensure_private_dir(path: Path, label: str) -> None:
     checked = _validate_raw_path(path, label, allow_dir=True)
     if checked.exists() or checked.is_symlink():
@@ -1905,10 +2165,35 @@ def _ensure_private_dir(path: Path, label: str) -> None:
             raise FetchSignError(f"{label} must be a directory")
     else:
         checked.mkdir(parents=True, mode=0o700, exist_ok=True)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        os.chmod(checked, 0o700)
-    except OSError:
-        pass
+        dir_fd = os.open(checked, dir_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_path(checked)):
+            raise FetchSignError(f"{label} must not be a symlink") from None
+        raise FetchSignError(f"cannot open {label}: {errno.errorcode.get(exc.errno or 0, 'OS error')}") from None
+    try:
+        os.fchmod(dir_fd, 0o700)
+    except OSError as exc:
+        raise FetchSignError(
+            f"cannot set private permissions on {label}: {errno.errorcode.get(exc.errno or 0, 'OS error')}"
+        ) from None
+    finally:
+        os.close(dir_fd)
+
+
+def _fsync_parent_dir(parent: Path, label: str) -> None:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dir_fd = os.open(parent, dir_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_path(parent)):
+            raise FetchSignError(f"{label} must not be a symlink") from None
+        raise FetchSignError(f"cannot open {label}: {errno.errorcode.get(exc.errno or 0, 'OS error')}") from None
+    try:
+        _fsync_dir_fd(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _atomic_copy_verified(
@@ -1961,11 +2246,7 @@ def _atomic_copy_verified(
         _check_output_target(dest, label)
         os.replace(tmp_name, dest)
         tmp_name = ""
-        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
-        try:
-            _fsync_dir_fd(dir_fd)
-        finally:
-            os.close(dir_fd)
+        _fsync_parent_dir(parent, f"{label} directory")
         return actual
     finally:
         os.close(src_fd)
@@ -1992,11 +2273,7 @@ def _atomic_install_file(src: Path, dest: Path, *, mode: int = 0o600, label: str
         os.close(fd)
     _check_output_target(dest, label)
     os.replace(src, dest)
-    dir_fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
-    try:
-        _fsync_dir_fd(dir_fd)
-    finally:
-        os.close(dir_fd)
+    _fsync_parent_dir(dest.parent, f"{label} directory")
 
 
 def _scan_json_string(raw: str, start: int) -> int:
@@ -2219,25 +2496,26 @@ def _reap_process(proc: subprocess.Popen[bytes], *, force_kill: bool, deadline: 
         except subprocess.TimeoutExpired:
             force_kill = True
             timed_out = True
-        else:
-            return False
     else:
         timed_out = False
     if force_kill:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+        safe_pid = type(proc.pid) is int and proc.pid > 1
+        if safe_pid:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
-                pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
         try:
             proc.wait(timeout=_REAP_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            if safe_pid:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             try:
                 proc.wait(timeout=_REAP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
@@ -2579,9 +2857,11 @@ def main(argv: list[str]) -> int:
         sys.exit(_sanitize_diag(str(exc), secrets=active))
 
     signer = apksigner()
+    sign_secrets = active
     try:
         ks_pass, key_pass, key_alias = _signing_passwords()
-        sign_secrets = _active_secrets(extra_secrets=(ks_pass, key_pass, key_alias))
+        extra_alias = (key_alias,) if key_alias != DEFAULT_KEY_ALIAS else ()
+        sign_secrets = _active_secrets(extra_secrets=(ks_pass, key_pass, *extra_alias))
         sign_env = scrubbed_env(
             {"AGENT_STORE_PASS": ks_pass, "AGENT_KEY_PASS": key_pass},
             drop_token=True,
@@ -2631,7 +2911,7 @@ def main(argv: list[str]) -> int:
             raise FetchSignError("signed APK is empty")
         _atomic_install_file(staged_signed, signed, mode=0o600, label="signed APK")
     except FetchSignError as exc:
-        sys.exit(_sanitize_diag(str(exc), secrets=active))
+        sys.exit(_sanitize_diag(str(exc), secrets=sign_secrets))
     finally:
         if stage_dir is not None:
             shutil.rmtree(stage_dir, ignore_errors=True)
