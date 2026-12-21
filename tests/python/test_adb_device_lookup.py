@@ -743,6 +743,8 @@ def test_sanitizer_linear_time_under_60ms_on_stress_bombs() -> None:
         "eq_dbl_open_50k": _join("token", "=") + ("[" * 50000),
         "50k_api_key_sp": _join("api  ", "key ") * 5500,
         "nested_uri_bomb": ("https://" * 4000) + _join("u", ":", "p", "@example.com"),
+        "https_sp_at_50k": "https://" + (" " * 50000) + _join("u", "@", "example.com"),
+        "ppk_esc_r_50k": _join("PuTTY-User-Key-", "File-3: ssh-ed25519\\r") + ("Encryption: none\\r" * 2700),
     }
     for name, payload in bombs.items():
         t0 = time.perf_counter()
@@ -751,3 +753,237 @@ def test_sanitizer_linear_time_under_60ms_on_stress_bombs() -> None:
         assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
         twice = mod._sanitize_diagnostic(once)
         assert twice == once, "%s is not idempotent" % name
+
+
+def test_sanitizer_redacts_escaped_cr_ppk_and_residuals() -> None:
+    sec = _join("Dyn", "Sec", "9482", "X7Q")
+    sec_low = _join("dyn", "sec", "lower", "only")
+    red = _join("[", "REDACTED", "]")
+    dred = _join("[", "[", "REDACTED", "]", "]")
+    ppk_mac = _join("deadbeef", "01234567", "89abcdef")
+
+    ppk_cases: dict[str, tuple[str, list[str]]] = {
+        "putty_ppk_esc_v2_r": (
+            _join(
+                "PuTTY-User-Key-",
+                "File-2: ssh-rsa\\r",
+                "Encryption: none\\r",
+                "Public-Lines: 1\\r",
+                "AAAA",
+                sec,
+                "\\r",
+                "Private-Lines: 1\\r",
+                "BBBB",
+                sec,
+                "\\r",
+                "Private-MAC: ",
+                ppk_mac,
+                "\\r",
+            ),
+            [sec, ppk_mac],
+        ),
+        "putty_ppk_esc_v3_r": (
+            _join(
+                "PuTTY-User-Key-",
+                "File-3: ssh-ed25519\\r",
+                "Encryption: none\\r",
+                "Public-Lines: 1\\r",
+                "AAAA",
+                sec,
+                "\\r",
+                "Private-Lines: 1\\r",
+                "BBBB",
+                sec,
+                "\\r",
+                "Private-MAC: ",
+                ppk_mac,
+                "\\r",
+            ),
+            [sec, ppk_mac],
+        ),
+        "putty_ppk_esc_v2_r_eof": (
+            _join(
+                "PuTTY-User-Key-",
+                "File-2: ssh-rsa\\r",
+                "Encryption: none\\r",
+                "Public-Lines: 1\\r",
+                "AAAA",
+                sec,
+                "\\r",
+                "Private-Lines: 1\\r",
+                "BBBB",
+                sec,
+                "\\r",
+                "Private-MAC: ",
+                ppk_mac,
+            ),
+            [sec, ppk_mac],
+        ),
+        "putty_ppk_esc_v3_r_eof": (
+            _join(
+                "PuTTY-User-Key-",
+                "File-3: ssh-ed25519\\r",
+                "Encryption: none\\r",
+                "Public-Lines: 1\\r",
+                "AAAA",
+                sec,
+                "\\r",
+                "Private-Lines: 1\\r",
+                "BBBB",
+                sec,
+                "\\r",
+                "Private-MAC: ",
+                ppk_mac,
+            ),
+            [sec, ppk_mac],
+        ),
+        "putty_ppk_esc_v2_r_partial_pub": (
+            _join("PuTTY-User-Key-", "File-2: ssh-rsa\\r", "Encryption: none\\r", "Public-Lines: 1\\r", "AAAA", sec),
+            [sec],
+        ),
+        "putty_ppk_esc_v2_r_partial_pub_tr": (
+            _join(
+                "PuTTY-User-Key-",
+                "File-2: ssh-rsa\\r",
+                "Encryption: none\\r",
+                "Public-Lines: 1\\r",
+                "AAAA",
+                sec,
+                "\\r",
+            ),
+            [sec],
+        ),
+        "putty_ppk_esc_v3_r_partial_priv": (
+            _join("PuTTY-User-Key-", "File-3: ssh-ed25519\\r", "Private-Lines: 1\\r", "BBBB", sec),
+            [sec],
+        ),
+        "putty_ppk_esc_orphan_priv_r": (
+            _join("Private-Lines: 1\\r", "AAAA", sec, "\\r", "Private-MAC: ", ppk_mac),
+            [sec, ppk_mac],
+        ),
+        "putty_ppk_esc_orphan_priv_r_eof": (
+            _join("Private-Lines: 1\\r", "AAAA", sec),
+            [sec],
+        ),
+        "putty_ppk_esc_orphan_mac_bs": (
+            _join("Private-MAC: dead\\beef", sec, "\\rnext"),
+            [sec],
+        ),
+        "putty_ppk_esc_json_r_hash": (
+            _join(
+                '{"k":"',
+                "PuTTY-User-Key-",
+                "File-2: ssh-rsa\\r",
+                "Encryption: none\\r",
+                "Public-Lines: 1\\r",
+                "AAAA",
+                sec,
+                "\\r",
+                "Private-Lines: 1\\r",
+                "BBBB",
+                sec,
+                "\\r",
+                "Private-Hash: ",
+                ppk_mac,
+                '"}',
+            ),
+            [sec, ppk_mac],
+        ),
+    }
+    for name, (raw, forbidden) in ppk_cases.items():
+        out = _assert_sanitized_and_idempotent(raw, forbidden)
+        assert red in out, "%s missing marker: %r" % (name, out)
+
+    residual_cases: dict[str, tuple[str, list[str]]] = {
+        "cli_u_spaced_colon": (_join("curl -", "u ", "alice: ", sec, " https://example.com"), [sec]),
+        "cli_u_spaced_bare": (_join("curl -", "u ", "alice ", sec, " https://example.com"), [sec]),
+        "cli_u_spaced_colon_low": (_join("curl -", "u ", "alice: ", sec_low, " https://example.com"), [sec_low]),
+        "cli_u_spaced_no_url": (_join("curl -", "u ", "alice: ", sec), [sec]),
+        "cli_u_spaced_bare_no_url": (_join("curl -", "u ", "alice ", sec), [sec]),
+        "cli_u_spaced_quoted_sep": (
+            _join('python -u "x.py"; curl -', "u ", "alice: ", sec, ' "https://example.com"'),
+            [sec],
+        ),
+        "cli_bearer_spaced": (_join("curl --", "bearer ", "alice ", sec, " https://example.com"), [sec]),
+        "dbl_slash_eq_red_sp_tok": (_join("token", "=//=", red, " ", sec), [sec]),
+        "dbl_slash_eq_red_sp_low": (_join("token", "=//=", red, " ", sec_low), [sec_low]),
+        "dbl_slash_eq_red_sp_ws": (_join("token", "=//= ", red, " ", sec), [sec]),
+        "dbl_slash_eq_dred": (_join("token", "=//=", dred, " ", sec), [sec]),
+        "dbl_slash_eq_red_chain": (_join("token", "=", red, " //=", red, " ", sec), [sec]),
+        "red_at_bare_tok": (_join(red, "@", sec), [sec]),
+        "red_at_bare_tok_sp": (_join(red, "@", sec, " ok"), [sec]),
+        "red_at_bare_tok_path": (_join(red, "@", sec, "/a"), [sec]),
+        "red_at_bare_tok_low": (_join(red, "@", sec_low), [sec_low]),
+        "red_at_bare_tok_uri": (_join("https://", red, "@", sec), [sec]),
+        "red_at_bare_tok_double_host": (_join(red, "@", sec, "@example.com"), [sec]),
+        "red_at_bare_tok_double_low": (_join(red, "@", sec, "@", sec_low), [sec, sec_low]),
+        "red_at_bare_tok_dot": (_join(red, "@", sec, "."), [sec]),
+        "red_at_bare_tok_colon": (_join(red, "@", sec, ":pass"), [sec]),
+        "red_at_bare_tok_nested": (_join(dred, "@", sec, "@example.com"), [sec]),
+        "https_sp_at": (_join("https:// ", sec, "@example.com"), [sec]),
+        "https_sp_at_dbl": (_join("https://  ", sec, "@example.com/path"), [sec]),
+        "https_sp_at_tab": (_join("https://\t", sec, "@example.com"), [sec]),
+        "https_sp_at_low": (_join("https:// ", sec_low, "@example.com"), [sec_low]),
+        "https_sp_at_enc1": (_join("https%3A%2F%2F%20", sec, "%40example.com"), [sec]),
+        "https_sp_at_enc2": (_join("https%253A%252F%252F%2520", sec, "%2540example.com"), [sec]),
+        "ovh_app": (_join("X-Ovh-", "Application: ", sec), [sec]),
+        "ovh_con": (_join("X-Ovh-", "Consumer: ", sec), [sec]),
+        "ovh_sig": (_join("X-Ovh-", "Signature: ", sec), [sec]),
+        "ovh_app_key": (_join("X-OVH-", "Application-Key: ", sec), [sec]),
+        "ovh_app_sec": (_join("X-OVH-", "Application-Secret: ", sec), [sec]),
+        "ovh_con_key": (_join("X-OVH-", "Consumer-Key: ", sec), [sec]),
+        "ovh_midline": (_join("err X-Ovh-", "Signature: ", sec, " done"), [sec]),
+        "ovh_json": (_join('{"X-Ovh-', 'Application": "', sec, '"}'), [sec]),
+        "ovh_param": (_join("x_ovh_", "application=", sec), [sec]),
+        "ovh_cli": (_join('curl -H "X-Ovh-', "Consumer: ", sec, '" https://example.com'), [sec]),
+        "bearer_token_sec": (_join("Bearer ", "token ", sec), [sec]),
+        "bearer_sec_low": (_join("Bearer ", sec_low), [sec_low]),
+    }
+    for name, (raw, forbidden) in residual_cases.items():
+        out = _assert_sanitized_and_idempotent(raw, forbidden)
+        assert red in out, "%s missing marker: %r" % (name, out)
+        assert "[[" not in out and "]]" not in out, "%s left nested brackets: %r" % (name, out)
+
+    assert (
+        _assert_sanitized_and_idempotent(_join("https://example.com/p?", "token=", sec, ". ok"), [sec])
+        == "https://example.com/p?token=[REDACTED]. ok"
+    )
+    assert (
+        _assert_sanitized_and_idempotent(_join("https://example.com/p?", "token=", sec, ". next"), [sec])
+        == "https://example.com/p?token=[REDACTED]. next"
+    )
+    assert (
+        _assert_sanitized_and_idempotent(_join("https://example.com/p?", "token=", sec, ": ok"), [sec])
+        == "https://example.com/p?token=[REDACTED]: ok"
+    )
+    assert (
+        _assert_sanitized_and_idempotent(_join("https://example.com/p?", "token=", sec, "."), [sec])
+        == "https://example.com/p?token=[REDACTED]."
+    )
+    assert (
+        _assert_sanitized_and_idempotent(
+            _join("curl -", "u alice:", sec, " https://example.com/p?", "token=", sec, ". ok"), [sec]
+        )
+        == "curl -u [REDACTED] https://example.com/p?token=[REDACTED]. ok"
+    )
+    assert _assert_sanitized_and_idempotent(_join(red, "@", sec, "@example.com"), [sec]) == "[REDACTED]@example.com"
+
+    preserved: list[str] = [
+        "the bearer of good news arrived",
+        "the bearer token arrived",
+        "the bearer token is expired",
+        "the bearer is missing",
+        "rate limit token bucket full",
+        "token=[REDACTED] ok",
+        "https:// example.com",
+        "// alice@example.com",
+        "[REDACTED]@example.com",
+        "https://[REDACTED]@example.com/path",
+        "[REDACTED]@localhost:8080",
+        "[REDACTED]@myhost/path",
+        "[REDACTED]@[::1]:8080",
+        "[REDACTED]@[REDACTED]",
+        "X-Ovh-Timestamp: 1700000000",
+    ]
+    for item in preserved:
+        assert _assert_sanitized_and_idempotent(item) == item

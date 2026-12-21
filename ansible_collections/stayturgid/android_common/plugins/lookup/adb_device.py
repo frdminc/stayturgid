@@ -98,7 +98,7 @@ _PPK_FIELD_RE = re.compile(
     r"^(?:Encryption|Comment|Public-Lines|Key-Derivation|Argon2-Memory|Argon2-Passes"
     r"|Argon2-Parallelism|Argon2-Salt|Private-Lines|Private-MAC|Private-Hash):[^\n]*$"
 )
-_PPK_SENSITIVE_FIELD_RE = re.compile(r"(?:Private-Lines|Private-MAC|Private-Hash):[ \t]*[^\n\"\\]*")
+_PPK_SENSITIVE_FIELD_RE = re.compile(r"(?:Private-Lines|Private-MAC|Private-Hash):[ \t]*(?:[^\n\"\\]|\\(?![nr\"]))*")
 _PPK_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 
 _DER_B64_RE = re.compile(
@@ -124,6 +124,7 @@ _SENSITIVE_HEADER_NAME_PATTERN = (
     r"|ocp-apim-subscription-key"
     r"|x-goog-[a-z0-9_-]{1,64}"
     r"|x-amz-[a-z0-9_-]{1,64}"
+    r"|x-ovh-(?:application(?:-key|-secret)?|consumer(?:-key)?|signature)"
     r")"
 )
 
@@ -239,6 +240,12 @@ _SECRET_YAML_JSON_KEYS_NORM = frozenset(
         "xgoogcredential",
         "xgoogsig",
         "xgoogsignature",
+        "xovhapplication",
+        "xovhapplicationkey",
+        "xovhapplicationsecret",
+        "xovhconsumer",
+        "xovhconsumerkey",
+        "xovhsignature",
         "xprivatetoken",
         "xsrftoken",
     }
@@ -256,15 +263,15 @@ _SECRET_PARAM_KEYS_NORM = _SECRET_YAML_JSON_KEYS_NORM | frozenset(
     }
 )
 
-_URI_RAW_INTRO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]{2,}|(?:^|(?<=[\s\"'(=,;{\[|]))/{2,})")
+_URI_RAW_INTRO_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:[/\\]{2,}[ \t]*|(?:^|(?<=[\s\"'(=,;{\[|]))/{2,})")
 _URI_RAW_STOP_RE = re.compile(r"[\s/?#\"'<>(){},;`]|\\[/\"'nrt\\]")
 _URI_RAW_CONT_STOP_RE = re.compile(r"[\s?#&\"'<>(){},;`]|\\[/\"'nrt\\]")
 
-_URI_ENC2_INTRO_RE = re.compile(r"(?i)%253a(?:%252f){2,}|(?:^|(?<=[\s\"'(=,;{\[|]))(?:%252f){2,}")
+_URI_ENC2_INTRO_RE = re.compile(r"(?i)%253a(?:%252f){2,}(?:[ \t]|%2520|%20)*|(?:^|(?<=[\s\"'(=,;{\[|]))(?:%252f){2,}")
 _URI_ENC2_STOP_RE = re.compile(r"(?i)[\s/?#\"'&;<>(){},`]|%25(?:2[0237f]|3f|0[ad])|%(?:2[0237f]|3f|0[ad])")
 _URI_ENC2_CONT_STOP_RE = re.compile(r"(?i)[\s?#\"'&;<>(){},`]|%25(?:2[0237]|3f|0[ad])|%(?:2[0237]|3f|0[ad])")
 
-_URI_ENC1_INTRO_RE = re.compile(r"(?i)(?::|%3a)(?:/|%2f){2,}|(?:^|(?<=[\s\"'(=,;{\[|]))(?:%2f){2,}")
+_URI_ENC1_INTRO_RE = re.compile(r"(?i)(?::|%3a)(?:/|%2f){2,}(?:[ \t]|%20)*|(?:^|(?<=[\s\"'(=,;{\[|]))(?:%2f){2,}")
 _URI_ENC1_STOP_RE = re.compile(r"(?i)[\s/?#\"'&;<>(){},`]|%(?:2[0237f]|3f|0[ad])")
 _URI_ENC1_CONT_STOP_RE = re.compile(r"(?i)[\s?#\"'&;<>(){},`]|%(?:2[0237]|3f|0[ad])")
 
@@ -333,6 +340,9 @@ _CLI_U_UNQUOTED_VAL_RE = re.compile(
     r"(--user|-[uU])"
     r"([ \t]*=[ \t]*|[ \t]+|(?=[A-Za-z0-9_.\[\]'-]*:))"
     r"(?:\[+REDACTED\]+[^\s;|&)}\]><\"']*|[^\s;|&)}\]><\"']+)"
+)
+_CLI_U_SPACED_TAIL_RE = re.compile(
+    r"-(?:-user|[uU])(?:[ \t]*=[ \t]*|[ \t]+)[^\s;|&)}\]><\"'-][^\s;|&)}\]><\"']*[ \t]+[^\s;|&)}\]><\"'-]"
 )
 _CLI_U_VAL_RE = re.compile(
     r"(?:^|(?<=[\s;|&(\"'`]))"
@@ -850,7 +860,7 @@ def _consume_line_sep(text: str, pos: int) -> tuple[int, bool]:
         return pos + 1, True
     if text[pos : pos + 4] == r"\r\n":
         return pos + 4, True
-    if text[pos : pos + 2] == r"\n":
+    if text[pos : pos + 2] == r"\n" or text[pos : pos + 2] == r"\r":
         return pos + 2, True
     return pos, False
 
@@ -1578,6 +1588,23 @@ def _redact_pct_at_slash(text: str) -> str:
     return "".join(out)
 
 
+def _is_bare_secret_after_redacted_at(right_tok: str, *, has_slash: bool) -> bool:
+    if not right_tok or right_tok.startswith("["):
+        return False
+    low = right_tok.lower()
+    if low == "localhost" or low.startswith("localhost:"):
+        return False
+    if "." in right_tok.rstrip("."):
+        return False
+    if ":" in right_tok:
+        _host_p, port_p = right_tok.split(":", 1)
+        if port_p.isdigit() and 1 <= len(port_p) <= 5:
+            return False
+    if has_slash:
+        return _looks_like_secret_token(right_tok)
+    return True
+
+
 def _redact_bare_creds(text: str) -> str:
     if "@" not in text:
         return text
@@ -1642,6 +1669,27 @@ def _redact_bare_creds(text: str) -> str:
                 out.append(_REDACTED)
                 cursor = seg_end
                 pos = seg_end
+                min_tok_left = pos
+                continue
+        first_left_part = text[tok_left:at_idx]
+        if _is_bare_redacted_marker(first_left_part) and last_at + 1 < tok_right:
+            trim_end = tok_right
+            while trim_end > last_at + 1 and text[trim_end - 1] == ".":
+                trim_end -= 1
+            right_tok = text[last_at + 1 : trim_end]
+            has_slash = tok_right < n and text[tok_right] == "/"
+            if _is_bare_secret_after_redacted_at(right_tok, has_slash=has_slash):
+                out.append(text[cursor:tok_left])
+                out.append(_REDACTED)
+                cursor = trim_end
+                pos = trim_end
+                min_tok_left = pos
+                continue
+            if last_at > at_idx:
+                out.append(text[cursor:tok_left])
+                out.append(_REDACTED)
+                cursor = last_at
+                pos = last_at + 1
                 min_tok_left = pos
                 continue
 
@@ -1866,6 +1914,16 @@ def _is_non_secret_trailing_token(
     return False
 
 
+def _trim_trailing_punct(text: str, start: int, end: int) -> int:
+    n = len(text)
+    if end < n and not text[end].isspace():
+        return end
+    trimmed = end
+    while trimmed > start and text[trimmed - 1] in (".", ":"):
+        trimmed -= 1
+    return trimmed
+
+
 def _consume_smuggled_end(
     text: str,
     start: int,
@@ -1902,6 +1960,15 @@ def _consume_smuggled_end(
                 scan += 1
             while scan < n and text[scan] in (" ", "\t"):
                 scan += 1
+            eq_scan = scan
+            if eq_scan < n and text[eq_scan] == "=":
+                eq_scan += 1
+                while eq_scan < n and text[eq_scan] in (" ", "\t"):
+                    eq_scan += 1
+                if eq_scan < n and (
+                    _scan_redacted_marker(text, eq_scan) is not None or text[eq_scan - 1] in (" ", "\t")
+                ):
+                    scan = eq_scan
             last_end = scan
         marker = _scan_redacted_marker(text, scan)
         if marker is None:
@@ -1925,6 +1992,8 @@ def _consume_smuggled_end(
             scan = m_end
             last_end = m_end
             tok_end = _find_token_end_skip_redacted(text, scan, stop_re)
+            if tok_end > scan and stop_re is _PARAM_STOP_RAW_RE:
+                tok_end = _trim_trailing_punct(text, scan, tok_end)
             if tok_end > scan:
                 saw_suffix = True
                 scan = tok_end
@@ -1943,6 +2012,13 @@ def _consume_smuggled_end(
                     sl += 1
                 while sl < n and text[sl] in (" ", "\t"):
                     sl += 1
+                eq_sl = sl
+                if eq_sl < n and text[eq_sl] == "=":
+                    eq_sl += 1
+                    while eq_sl < n and text[eq_sl] in (" ", "\t"):
+                        eq_sl += 1
+                    if eq_sl < n and (_scan_redacted_marker(text, eq_sl) is not None or text[eq_sl - 1] in (" ", "\t")):
+                        sl = eq_sl
             nxt_marker = _scan_redacted_marker(text, sl)
             if nxt_marker is not None:
                 m_end, m_nested = nxt_marker
@@ -1954,6 +2030,8 @@ def _consume_smuggled_end(
                 scan = m_end
                 last_end = m_end
                 tok_end = _find_token_end_skip_redacted(text, scan, stop_re)
+                if tok_end > scan and stop_re is _PARAM_STOP_RAW_RE:
+                    tok_end = _trim_trailing_punct(text, scan, tok_end)
                 if tok_end > scan:
                     saw_suffix = True
                     scan = tok_end
@@ -2152,14 +2230,15 @@ def _redact_params(text: str) -> str:
                     text,
                     scan_start,
                     stop_re,
-                    allow_single_red_tail=(
+                    allow_single_red_tail=False,
+                    skip_urls_and_flags=True,
+                    skip_param_assign=True,
+                    allow_secret_single_red_tail=True,
+                    allow_non_prose_single_red_tail=(
                         delim != ";"
                         and not key.startswith("--")
                         and key_norm not in ("authorization", "proxyauthorization")
                     ),
-                    skip_urls_and_flags=True,
-                    skip_param_assign=True,
-                    allow_secret_single_red_tail=True,
                 )
                 if smug_end is not None and smug_end > scan_start:
                     out.append(text[cursor:val_start])
@@ -2169,6 +2248,8 @@ def _redact_params(text: str) -> str:
                     continue
 
         val_end = _find_token_end_skip_redacted(text, val_start, stop_re)
+        if val_end > val_start and stop_re is _PARAM_STOP_RAW_RE:
+            val_end = _trim_trailing_punct(text, val_start, val_end)
         if val_end == val_start:
             pos = op_end
             continue
@@ -2277,6 +2358,22 @@ def _redact_cli_always_secret(text: str) -> str:
         if val_end <= val_start:
             pos = val_start
             continue
+        peek = val_end
+        while peek < n and text[peek] in (" ", "\t"):
+            peek += 1
+        if peek > val_end and peek < n and text[peek] != "-":
+            chain_end = _consume_smuggled_end(
+                text,
+                peek,
+                _CLI_STOP_RE,
+                allow_single_red_tail=False,
+                skip_urls_and_flags=True,
+                skip_param_assign=True,
+                allow_secret_single_red_tail=True,
+                from_marker_end=val_end,
+            )
+            if chain_end is not None and chain_end > val_end:
+                val_end = chain_end
         out.append(text[cursor:val_start])
         out.append(_REDACTED)
         cursor = val_end
@@ -2344,6 +2441,23 @@ def _redact_cli_u_unquoted_smug(segment: str) -> str:
             val_end = smug_end
         else:
             val_end = _find_token_end_skip_redacted(segment, val_start, _CLI_STOP_RE)
+            if val_end > val_start:
+                peek = val_end
+                while peek < n and segment[peek] in (" ", "\t"):
+                    peek += 1
+                if peek > val_end and peek < n and segment[peek] != "-":
+                    chain_end = _consume_smuggled_end(
+                        segment,
+                        peek,
+                        _CLI_STOP_RE,
+                        allow_single_red_tail=segment[val_end - 1] == ":",
+                        skip_urls_and_flags=True,
+                        skip_param_assign=True,
+                        allow_secret_single_red_tail=True,
+                        from_marker_end=val_end,
+                    )
+                    if chain_end is not None and chain_end > val_end:
+                        val_end = chain_end
         if val_end <= val_start:
             pos = val_start
             continue
@@ -2364,6 +2478,8 @@ def _redact_cli_u_segment(segment: str) -> str:
         if "[" in segment or "//" in segment:
             return _redact_cli_u_unquoted_smug(segment)
         if '"' not in segment and "'" not in segment:
+            if _CLI_U_SPACED_TAIL_RE.search(segment) is not None:
+                return _redact_cli_u_unquoted_smug(segment)
             return _CLI_U_UNQUOTED_VAL_RE.sub(r"\1\2" + _REDACTED, segment)
         return _CLI_U_VAL_RE.sub(_format_cli_val_replacement, segment)
     if ":" in segment:
@@ -2429,12 +2545,30 @@ def _redact_cli_flags(text: str) -> str:
                     skip_param_assign=True,
                     allow_secret_single_red_tail=True,
                 )
-                if smug_end is not None and smug_end > match.end():
+                val_end = smug_end if smug_end is not None and smug_end > match.end() else match.end()
+                if val_end == match.end() and val_end > val_start:
+                    peek = val_end
+                    while peek < n and text[peek] in (" ", "\t"):
+                        peek += 1
+                    if peek > val_end and peek < n and text[peek] != "-":
+                        chain_end = _consume_smuggled_end(
+                            text,
+                            peek,
+                            _CLI_STOP_RE,
+                            allow_single_red_tail=text[val_end - 1] == ":",
+                            skip_urls_and_flags=True,
+                            skip_param_assign=True,
+                            allow_secret_single_red_tail=True,
+                            from_marker_end=val_end,
+                        )
+                        if chain_end is not None and chain_end > val_end:
+                            val_end = chain_end
+                if val_end > match.end():
                     out.append(text[cursor:val_start])
                     out.append(_REDACTED)
-                    cursor = smug_end
-                    pos = smug_end
-                    scan_pos = smug_end
+                    cursor = val_end
+                    pos = val_end
+                    scan_pos = val_end
                     continue
             out.append(text[cursor:flag_start])
             out.append(_format_cli_val_replacement(match))
@@ -2507,11 +2641,17 @@ def _redact_standalone_auth(text: str) -> str:
             pos = val_start
             continue
         val = text[val_start:val_end]
+        val_low = val.lower()
         if scheme == "token":
-            val_low = val.lower()
             if val_low in _NOCOLON_PROSE_WORDS or not _looks_like_secret_token(val):
                 pos = val_end
                 continue
+        elif val_low in _BEARER_SMUG_STOPWORDS or val_low in _NOCOLON_PROSE_WORDS:
+            pos = val_end
+            continue
+        elif scheme == "bearer" and val_low in _AUTH_SCHEME_KEYWORDS:
+            pos = match.end(1)
+            continue
         peek = val_end
         while peek < n and text[peek] in (" ", "\t"):
             peek += 1
