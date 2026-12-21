@@ -539,6 +539,101 @@ def test_parse_json_bounded_rejects_duplicate_keys() -> None:
 # ---------------------------------------------------------------------------
 
 
+class _FakePipe:
+    """In-memory pipe supporting fileno(), os.read() replacement via monkeypatch, and close()."""
+
+    def __init__(self, data: bytes, fake_fd: int) -> None:
+        self.data = data
+        self.offset = 0
+        self._fd = fake_fd
+        self.closed = False
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeSelector:
+    """Minimal selectors.DefaultSelector double for unit testing _run_subprocess_bounded."""
+
+    def __init__(self, pipes: dict[int, _FakePipe]) -> None:
+        self._pipes = pipes
+        self._registered: dict[int, Any] = {}
+
+    def register(self, fileobj: int, events: int, data: Any = None) -> Any:
+        key = types.SimpleNamespace(fd=fileobj, fileobj=fileobj, events=events, data=data)
+        self._registered[fileobj] = key
+        return key
+
+    def unregister(self, fileobj: int) -> Any:
+        return self._registered.pop(fileobj, None)
+
+    def get_map(self) -> dict[int, Any]:
+        return dict(self._registered)
+
+    def select(self, timeout: float | None = None) -> list[tuple[Any, int]]:
+        _ = timeout
+        return [(key, 1) for key in list(self._registered.values())]
+
+    def close(self) -> None:
+        self._registered.clear()
+
+
+def _install_fake_popen(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Any,
+) -> list[tuple[list[str], dict[str, Any]]]:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    pipe_map: dict[int, _FakePipe] = {}
+    next_fd = [100]
+
+    def _fake_set_blocking(_fd: int, _blocking: bool) -> None:
+        return None
+
+    def _fake_read(fd: int, amt: int) -> bytes:
+        pipe = pipe_map[fd]
+        if pipe.offset >= len(pipe.data):
+            return b""
+        chunk = pipe.data[pipe.offset : pipe.offset + amt]
+        pipe.offset += len(chunk)
+        return chunk
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            calls.append((cmd, kwargs))
+            rc, out_bytes, err_bytes = handler(cmd, kwargs)
+            self._rc = rc
+            self.pid = 4242
+            out_fd = next_fd[0]
+            err_fd = next_fd[0] + 1
+            next_fd[0] += 2
+            self.stdout = _FakePipe(out_bytes, out_fd)
+            self.stderr = _FakePipe(err_bytes, err_fd)
+            pipe_map[out_fd] = self.stdout
+            pipe_map[err_fd] = self.stderr
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self._rc
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(mod.selectors, "DefaultSelector", lambda: _FakeSelector(pipe_map))
+    monkeypatch.setattr(mod.os, "set_blocking", _fake_set_blocking)
+    monkeypatch.setattr(mod.os, "read", _fake_read)
+    return calls
+
+
 def test_read_oauth_cookie_and_exchange_aas(monkeypatch: pytest.MonkeyPatch) -> None:
     good_oauth = _join("oauth2", "_4/", "0AbCdEf_1234-5678")
     good_aas = _join("aas", "_et/", "AK22t_token-value_999")
@@ -563,27 +658,26 @@ def test_read_oauth_cookie_and_exchange_aas(monkeypatch: pytest.MonkeyPatch) -> 
 
     # Exchange success
     monkeypatch.setattr(mod.shutil, "which", lambda _cmd: "/usr/bin/apkeep")
+    extra_var = _join("UNALLOWLISTED_", "CUSTOM_SECRET")
+    monkeypatch.setenv(extra_var, _join("dummy", "_value_123"))
 
-    def _fake_run_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _ok_handler(cmd: list[str], kwargs: dict[str, Any]) -> tuple[int, bytes, bytes]:
         assert kwargs["stdin"] is subprocess.DEVNULL
         assert kwargs["shell"] is False
-        assert kwargs["timeout"] == mod.APKEEP_TIMEOUT_SECONDS
+        assert kwargs["close_fds"] is True
+        assert kwargs["start_new_session"] is True
+        assert extra_var not in kwargs["env"]
         assert cmd[1:] == ["-e", "u@example.com", "--oauth-token", good_oauth]
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=f"AAS Token: {good_aas}\n")
+        return (0, b"", f"AAS Token: {good_aas}\n".encode("utf-8"))
 
-    monkeypatch.setattr(mod.subprocess, "run", _fake_run_ok)
+    _install_fake_popen(monkeypatch, _ok_handler)
     assert mod.exchange_aas("u@example.com", good_oauth) == good_aas
 
     # Exchange failure sanitizes leaked secrets and ANSI codes
-    def _fake_run_fail(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            cmd,
-            1,
-            stdout="",
-            stderr=f"\x1b[31mERROR\x1b[0m failed with {good_oauth}\u202e",
-        )
+    def _fail_handler(_cmd: list[str], _kwargs: dict[str, Any]) -> tuple[int, bytes, bytes]:
+        return (1, b"", f"\x1b[31mERROR\x1b[0m failed with {good_oauth}\u202e".encode("utf-8"))
 
-    monkeypatch.setattr(mod.subprocess, "run", _fake_run_fail)
+    _install_fake_popen(monkeypatch, _fail_handler)
     with pytest.raises(RuntimeError) as exc_info:
         mod.exchange_aas("u@example.com", good_oauth)
     err = str(exc_info.value)
@@ -593,10 +687,10 @@ def test_read_oauth_cookie_and_exchange_aas(monkeypatch: pytest.MonkeyPatch) -> 
     assert "[REDACTED]" in err
 
     # Exchange timeout
-    def _fake_run_timeout(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+    def _timeout_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+        raise subprocess.TimeoutExpired(cmd, mod.APKEEP_TIMEOUT_SECONDS)
 
-    monkeypatch.setattr(mod.subprocess, "run", _fake_run_timeout)
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", _timeout_run)
     with pytest.raises(RuntimeError, match="timed out"):
         mod.exchange_aas("u@example.com", good_oauth)
 
@@ -635,15 +729,12 @@ def test_main_happy_path_with_smoke_test(
 
     monkeypatch.setattr(mod.webbrowser, "open", _fake_open)
 
-    calls: list[list[str]] = []
-
-    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(cmd)
+    def _handler(cmd: list[str], _kwargs: dict[str, Any]) -> tuple[int, bytes, bytes]:
         if "--oauth-token" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"AAS Token: {aas_tok}\n", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout=f"versions ok {aas_tok}\x1b[32m!\x1b[0m", stderr="")
+            return (0, f"AAS Token: {aas_tok}\n".encode("utf-8"), b"")
+        return (0, f"versions ok {aas_tok}\x1b[32m!\x1b[0m".encode("utf-8"), b"")
 
-    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+    calls = _install_fake_popen(monkeypatch, _handler)
     rc = mod.main(["-e", "op@example.com", "--timeout", "10", "--poll", "0.1", "--smoke-test"])
     assert rc == 0
     assert opened == [mod.EMBEDDED_SETUP]
@@ -943,18 +1034,232 @@ def test_sanitizer_preservation_probes() -> None:
         "request_id=550e8400-e29b-41d4-a716-446655440000",
         "https://accounts.google.com/EmbeddedSetup?hl=en&page=1",
         "Signed in as operator@example.com",
+        "git@github.com:org/repo.git",
+        "https://youtube.com/@channel",
+        "https://example.com:8443/@handle",
+        "https://example.com/users/alice@example.com",
         "/usr/local/bin/apkeep not found",
         "apkeep failed rc=1 status=403 version=0.17.0",
         _join("Ba", "sic auth required; ", "Bea", "rer token is expired; ", "pass", "word missing"),
+        "Digest mismatch for artifact",
         "usage: max_tokens=2048 prompt_tokens=128 token_count=42",
         "2026-12-21T02:45:00Z elapsed=1.234s",
         _join("Auth", "orization: ", "Bea", "rer [REDACTED]"),
+        _join("[", "Bea", "rer [REDACTED]]"),
         _join("url=https://[REDACTED]@example.com/a?t", "oken=[REDACTED]"),
+        _join('{"Auth', 'orization": "[REDACTED]", "ok": true}'),
+        _join('{\\"Auth', 'orization\\": \\"[REDACTED]\\", \\"ok\\": true}'),
+        _join('{\\"Auth', 'orization\\": \\"', "Bea", 'rer [REDACTED]\\"}'),
+        "mac=aa:bb:cc:dd:ee:ff",
+        "https://[REDACTED]@[::1]:8443/api",
+        "https://[REDACTED]@/repo",
+        "foo [REDACTED]@/repo",
         "com.google.android.youtube commit=8933ce9ab9770d4805ab0c03def13c680b3fe98a",
     ]
     assert len(probes) >= 9
     for text in probes:
         assert mod.sanitize_diagnostic(text) == text
+
+
+def test_sanitizer_wave2_core_and_smuggling_leaks() -> None:
+    tok = _join("Sec", "Val", "987654", "XyZ")
+    vectors: list[tuple[str, str, str]] = [
+        ("at_slash_bare_proto_rel", _join("//", "alice", ":", tok, "@/path"), tok),
+        ("at_slash_bare_no_scheme", _join("alice", ":", tok, "@/path"), tok),
+        ("at_slash_bare_tok_only", _join(tok, "@/repo"), tok),
+        ("at_slash_bare_https", _join("https://", "alice", ":", tok, "@/"), tok),
+        ("at_slash_bare_pct40", _join("https://", "alice", ":", tok, "%40/path"), tok),
+        ("slash_only_pw_after_colon", _join("https://", "alice", ":/", tok, "@example.com"), tok),
+        ("slash_only_pw_mid", _join("https://", "alice", ":p/", tok, "@example.com"), tok),
+        ("slash_only_pw_trailing", _join("https://", "alice", ":", tok, "/@example.com"), tok),
+        ("slash_only_pw_esc_slash", _join("https://", "alice", ":p\\/", tok, "@example.com"), tok),
+        ("slash_only_pw_dotless_user", _join("https://", tok, "/pass@example.com"), tok),
+        ("slash_only_pw_encoded", _join("https%3a%2f%2f", "alice", "%3a%2f", tok, "%40example.com"), tok),
+        ("slash_only_pw_proto_rel", _join("//", "alice", ":/", tok, "@example.com"), tok),
+        ("empty_user_slash_pw", _join("https://", ":/", tok, "@example.com"), tok),
+        ("empty_user_slash_pw_mid", _join("https://", ":a/", tok, "@example.com"), tok),
+        ("empty_user_slash_pw_trail", _join("https://", ":", tok, "/@example.com"), tok),
+        ("empty_user_slash_pw_tri", _join("https://", ":///", tok, "@example.com"), tok),
+        ("empty_user_slash_pw_enc", _join("https%3a%2f%2f", "%3a%2f", tok, "%40example.com"), tok),
+        ("empty_user_slash_pw_proto_rel", _join("//", ":/", tok, "@example.com"), tok),
+        ("q_pct5f", _join("https://example.com/?", "access%5f", "token=", tok), tok),
+        ("q_pct5f_upper", _join("https://example.com/?", "ACCESS%5F", "TOKEN=", tok), tok),
+        ("q_pct5f_enc_eq", _join("https://example.com/?", "access%5f", "token%3d", tok, "%26ok%3d1"), tok),
+        ("q_pct255f", _join("https://example.com/?", "access%255f", "token=", tok), tok),
+        ("q_pct255f_enc_eq", _join("https://example.com/?", "access%255f", "token%253d", tok, "%2526ok%253d1"), tok),
+        ("bare_pct23_id_raw_eq", _join("https://example.com/", "%23", "id_token=", tok), tok),
+        ("bare_pct23_id_enc_eq", _join("https://example.com/", "%23", "id_token%3d", tok), tok),
+        ("bare_pct23_id_path", _join("/cb", "%23", "id_token=", tok), tok),
+        ("bare_pct2523_id_raw_eq", _join("https://example.com/", "%2523", "id_token=", tok), tok),
+        ("bare_pct2523_id_enc_eq", _join("https://example.com/", "%2523", "id_token%253d", tok), tok),
+        ("bare_q_acc_pct_5f", _join("access%5f", "token=", tok), tok),
+        ("bare_q_acc_pct_255f", _join("access%255f", "token=", tok), tok),
+        ("bare_q_acc_pct_5f_eq", _join("access%5f", "token%3d", tok), tok),
+        ("bare_q_acc_pct_255f_eq", _join("access%255f", "token%253d", tok), tok),
+        ("red_smug_bare_bearer", _join("Bea", "rer [REDACTED] ", tok), tok),
+        ("red_smug_bare_basic", _join("Ba", "sic [REDACTED] ", tok), tok),
+        ("red_smug_bare_ssws", _join("SS", "WS [REDACTED] ", tok), tok),
+        ("red_smug_bare_digest", _join("Dig", "est [REDACTED] ", tok), tok),
+        ("red_smug_auth_quote_dbl", _join("Auth", 'orization: "[REDACTED]" ', tok), tok),
+        ("red_smug_auth_quote_sgl", _join("Auth", "orization: '[REDACTED]' ", tok), tok),
+        ("red_smug_json_auth_inline", _join('{"Auth', 'orization": "[REDACTED] ', tok, '"}'), tok),
+        ("red_smug_json_auth_adj_q", _join('{"Auth', 'orization": "[REDACTED]" "', tok, '"}'), tok),
+        ("red_smug_json_auth_esc", _join('{\\"Auth', 'orization\\": \\"[REDACTED] ', tok, '\\"}'), tok),
+        ("red_smug_json_auth_esc_bearer", _join('{\\"Auth', 'orization\\": \\"', "Bea", "rer ", tok, '\\"}'), tok),
+        ("red_smug_json_auth_esc_adj_q", _join('{\\"Auth', 'orization\\": \\"[REDACTED]\\" \\"', tok, '\\"}'), tok),
+        ("red_smug_at_slash_https", _join("https://", "[REDACTED]:", tok, "@/repo"), tok),
+        ("red_smug_at_slash_bare", _join("[REDACTED]:", tok, "@/repo"), tok),
+        ("red_smug_at_slash_quoted", _join('url="[REDACTED]:', tok, '@/repo"'), tok),
+        ("red_smug_at_slash_after_red", _join("https://", "[REDACTED]/", tok, "@example.com"), tok),
+        ("dbl_brack_kv_dbl", _join("tok", "en=[[REDACTED]]", tok), tok),
+        ("dbl_brack_kv_sgl", _join("tok", "en=[REDACTED]]", tok), tok),
+        ("dbl_brack_kv_tri", _join("tok", "en=[REDACTED]]]", tok), tok),
+        ("dbl_brack_auth_sgl", _join("Auth", "orization: [REDACTED]] ", tok), tok),
+        ("dbl_brack_auth_dbl", _join("Auth", "orization: [[REDACTED]] ", tok), tok),
+        ("dbl_brack_query_dbl", _join("https://api.example/?", "tok", "en=[[REDACTED]]", tok), tok),
+        ("dbl_brack_query_sgl", _join("https://api.example/?", "tok", "en=[REDACTED]]", tok), tok),
+        ("dbl_brack_bearer_dbl", _join("Bea", "rer [[REDACTED]]", tok), tok),
+        ("dbl_brack_bearer_sgl", _join("Bea", "rer [REDACTED]] ", tok), tok),
+        ("red_smug_dbl_slash_q", _join("https://api.example/?", "tok", "en=//[REDACTED]", tok), tok),
+        ("red_smug_dbl_slash_kv", _join("tok", "en=[REDACTED]//", tok), tok),
+        ("red_smug_next_at", _join("https://", "[REDACTED]@a@", tok, "@example.com"), tok),
+        ("yaml_secret_pipe", _join("api", "_key: |\n  ", tok, "\nother: safe\n"), tok),
+        ("yaml_secret_fold", _join("tok", "en: >-\n  ", tok, "\n"), tok),
+        ("yaml_secret_multi", _join("sec", "ret: |+\n  line1\n  ", tok, "\nother: safe\n"), tok),
+        ("st_hawk_auth_hdr", _join("Auth", 'orization: Hawk id="abc", ts="1", nonce="n", mac="', tok, '"'), tok),
+        ("st_hawk_proxy_hdr", _join("Proxy-Auth", 'orization: Hawk id="abc", mac="', tok, '"'), tok),
+        ("st_hawk_standalone", _join('Hawk id="abc", ts="1", nonce="n", mac="', tok, '"'), tok),
+        ("auth_digest_hdr", _join("Auth", 'orization: Digest username="a", response="', tok, '"'), tok),
+        ("auth_digest_bare", _join("Dig", "est ", tok), tok),
+        ("auth_digest_kv", _join("Dig", 'est username="a", response="', tok, '"'), tok),
+        ("q_key", _join("https://example.com/?", "k", "ey=", tok), tok),
+        ("x_api_key_hdr", _join("X-API-", "Key: ", tok), tok),
+        ("x_auth_token_hdr", _join("X-Auth-", "Token: ", tok), tok),
+        ("slk_hook_bare", _join("hooks.slack.com/", "services/", "T00000000/B00000000/", tok), tok),
+        ("esc_json_kv", _join('{\\"api', '_key\\": \\"', tok, '\\"}'), tok),
+    ]
+    for label, raw, leaked in vectors:
+        once = mod.sanitize_diagnostic(raw)
+        twice = mod.sanitize_diagnostic(once)
+        assert leaked not in once, f"{label} leaked secret: {once!r}"
+        assert "[REDACTED]" in once, f"{label} missing [REDACTED]: {once!r}"
+        assert once == twice, f"{label} not idempotent:\n  once ={once!r}\n  twice={twice!r}"
+        if "]]" not in raw:
+            assert "]]" not in once, f"{label} introduced ']]': {once!r}"
+
+    # Verify YAML block scalar preserves sibling key after redacted block
+    yaml_out = mod.sanitize_diagnostic(_join("sec", "ret: |+\n  line1\n  ", tok, "\nother: safe\n"))
+    assert "other: safe" in yaml_out
+
+
+def test_sanitizer_multiline_and_crlf_header_idempotency() -> None:
+    tok = _join("Fold", "Secret", "778899")
+    cases = [
+        ("lf_bearer_folded", _join("Auth", "orization: ", "Bea", "rer\n  ", tok)),
+        ("crlf_bearer_folded", _join("Auth", "orization: ", "Bea", "rer\r\n  ", tok)),
+        ("lf_empty_bearer", _join("Auth", "orization:\n  ", "Bea", "rer ", tok)),
+        ("crlf_empty_bearer", _join("Auth", "orization:\r\n  ", "Bea", "rer ", tok)),
+        ("lf_red_folded", _join("Auth", "orization: [REDACTED]\n  ", tok)),
+        ("crlf_cookie_folded", _join("Coo", "kie:\r\n  sid=", tok)),
+        ("lf_next_hdr", _join("Auth", "orization: ", "Bea", "rer ", tok, "\nHost: example.com")),
+    ]
+    for label, raw in cases:
+        once = mod.sanitize_diagnostic(raw)
+        twice = mod.sanitize_diagnostic(once)
+        assert tok not in once, f"{label} leaked secret on pass 1: {once!r}"
+        assert "[REDACTED]" in once, f"{label} missing [REDACTED]: {once!r}"
+        assert once == twice, f"{label} not idempotent:\n  once ={once!r}\n  twice={twice!r}"
+
+
+def test_atomic_write_secret_dir_fsync_error_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno as _errno
+
+    real_fsync = os.fsync
+    target = tmp_path / "cfg" / "play.env"
+
+    # Unexpected dir_fd errors (EIO, ENOSPC) must propagate
+    for fatal_err in (_errno.EIO, _errno.ENOSPC):
+        call_count = [0]
+
+        def _fail_dir_fsync(fd: int, err: int = fatal_err) -> None:
+            call_count[0] += 1
+            if call_count[0] == 2:
+                raise OSError(err, "simulated dir fsync failure")
+            real_fsync(fd)
+
+        monkeypatch.setattr(mod.os, "fsync", _fail_dir_fsync)
+        with pytest.raises(OSError) as exc_info:
+            mod._atomic_write_secret(target, "data", home=tmp_path)
+        assert exc_info.value.errno == fatal_err
+
+    # Allowlisted dir_fd errors are ignored
+    ignorable = [_errno.EINVAL, _errno.EROFS, _errno.EBADF, getattr(_errno, "ENOTSUP", _errno.EINVAL)]
+    eopnotsupp = getattr(_errno, "EOPNOTSUPP", None)
+    if eopnotsupp is not None and eopnotsupp not in ignorable:
+        ignorable.append(eopnotsupp)
+    for ok_err in ignorable:
+        call_count = [0]
+
+        def _ignore_dir_fsync(fd: int, err: int = ok_err) -> None:
+            call_count[0] += 1
+            if call_count[0] == 2:
+                raise OSError(err, "simulated ignorable dir fsync error")
+            real_fsync(fd)
+
+        monkeypatch.setattr(mod.os, "fsync", _ignore_dir_fsync)
+        mod._atomic_write_secret(target, "data", home=tmp_path)
+        assert target.read_text(encoding="utf-8") == "data"
+
+    # File fd fsync EINVAL must still propagate
+    def _fail_file_fsync(_fd: int) -> None:
+        raise OSError(_errno.EINVAL, "file fsync failed")
+
+    monkeypatch.setattr(mod.os, "fsync", _fail_file_fsync)
+    with pytest.raises(OSError) as file_exc:
+        mod._atomic_write_secret(target, "data", home=tmp_path)
+    assert file_exc.value.errno == _errno.EINVAL
+
+
+def test_run_subprocess_bounded_truncation_timeout_and_env_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Output exceeding max_bytes is truncated without deadlocking the child
+    code_big = (
+        "import sys; sys.stdout.write('A' * 4096); sys.stderr.write('B' * 4096); sys.stdout.flush(); sys.stderr.flush()"
+    )
+    rc, out, err = mod._run_subprocess_bounded(
+        [sys.executable, "-c", code_big],
+        timeout=5.0,
+        max_bytes=128,
+    )
+    assert rc == 0
+    assert out == "A" * 128
+    assert err == "B" * 128
+
+    # 2. Timeout terminates and reaps child (even one that ignores SIGTERM)
+    code_hang = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        mod._run_subprocess_bounded(
+            [sys.executable, "-c", code_hang],
+            timeout=0.2,
+            max_bytes=128,
+        )
+    assert time.monotonic() - t0 < 2.5
+
+    # 3. Environment allowlist strips unallowlisted vars while retaining PATH and HOME
+    blocked_var = _join("UNALLOWLISTED_", "BLOCKED_ENV")
+    blocked_val = _join("blocked_", "sentinel_99")
+    monkeypatch.setenv(blocked_var, blocked_val)
+    code_env = "import json, os; print(json.dumps(sorted(os.environ.keys())))"
+    rc_env, out_env, _err_env = mod._run_subprocess_bounded(
+        [sys.executable, "-c", code_env],
+        timeout=5.0,
+        max_bytes=8192,
+    )
+    assert rc_env == 0
+    env_keys = set(json.loads(out_env))
+    assert blocked_var not in env_keys
+    assert "PATH" in env_keys
+    assert "HOME" in env_keys
 
 
 def test_sanitizer_adversarial_linear_time() -> None:
@@ -963,14 +1268,26 @@ def test_sanitizer_adversarial_linear_time() -> None:
         ("https_long_host", "https://" + "a" * 60_000),
         ("https_colon_repeat", "https://" + "a:b" * 20_000),
         ("https_at_repeat", "https://" + "u@" * 25_000),
+        ("https_bare_at_50k", "https://@" * 5555),
+        ("https_ats_up_4k", _join("https://", "u", ":", "p", "@") * 4000),
+        ("https_ats_up_8k", _join("https://", "u", ":", "p", "@") * 8000),
+        ("https_a_at_50k", "https://a@" * 5000),
         ("url_query_x", "https://a?" + "x=1&" * 15_000),
         ("url_query_tok", "https://a?" + "t" + "oken=" * 10_000),
+        ("kv_tok_5000", "t" + "oken=" * 5000),
         ("proto_rel_colon", "//" + "a:" * 30_000),
         ("kv_long_val", _join("pass", "word=") + "a" * 60_000),
         ("kv_unclosed_quote", _join("pass", 'word="') + "a" * 60_000),
         ("kv_many_unclosed", _join('"', "sec", 'ret": "') * 5500),
         ("kv_boundary_prefix", "a_t" + "oken_" * 10_000 + "=1"),
         ("bearer_long", _join("Auth", "orization: ", "Bea", "rer ") + "a" * 60_000),
+        ("auth_red_2700", _join("Auth", "orization: [REDACTED] ") * 2700),
+        ("auth_bearer_3000", _join("Auth", "orization: ", "Bea", "rer tok ") * 3000),
+        ("50k_auth_nl", _join("Auth", "orization: ", "Bea", "rer x\n") * 2100),
+        ("50k_basic", _join("Ba", "sic ") * 8333),
+        ("bare_at_slash_50k", "a@/" * 16_666),
+        ("https_slash_pw_50k", "https://u:/@" * 4200),
+        ("https_empty_slash_50k", "https://:/@" * 4500),
         ("sigv4_repeat", "AWS4-HMAC-SHA256 " * 3500),
         ("pem_repeat", _join("-----BEGIN ", "PRIVATE ", "KEY-----\n") * 2200),
         ("osc_unterminated", "\x1b]" + "a" * 60_000),
@@ -978,7 +1295,7 @@ def test_sanitizer_adversarial_linear_time() -> None:
         ("eyj_long", _join("ey", "J") + "a" * 60_000),
         ("ak_repeat", _join("AK", "IA") * 15_000),
     ]
-    assert len(adversarial_inputs) == 18
+    assert len(adversarial_inputs) == 30
     for label, payload in adversarial_inputs:
         t0 = time.perf_counter()
         out = mod.sanitize_diagnostic(payload)
