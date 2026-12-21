@@ -386,12 +386,20 @@ def test_sanitizer_preserves_benign_strings():
         _join("git", "@", "github.com:frdminc/stayturgid.git"),
         "https://example.com/path?foo=bar",
         "https://example.com/@alice/post",
+        "https://example.com:8080/@alice/post",
         "mailto:alice@example.com",
         "exit code=0 status=ok",
         "python -u script.py",
         "/usr/bin/python3.12 -u app.py",
         "adb --user 0",
         "[REDACTED]",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "key=foo",
+        "file:///tmp/demo/@org/pkg",
+        "Authorization: [REDACTED] X-Detail: boom",
+        "token=[REDACTED] // [REDACTED]",
+        "token=[REDACTED] ok",
     ]
     for sample in benign:
         assert _assert_idempotent(sample) == sample
@@ -631,6 +639,203 @@ def test_sanitizer_sanitizes_before_truncation_and_handles_turkish_i():
     assert tr_out == "\u0130\u0130\u0130 Authorization: [REDACTED] tail"
 
 
+def test_sanitizer_putty_ppk_redaction():
+    secret = _join("ppk", "Priv", "9xQ7mK2p")
+    mac = _join("0123", "4567", "89ab", "cdef")
+    ppk_hdr = _join("PuTTY-User-", "Key-File-")
+    ppk_v2 = _join(
+        ppk_hdr,
+        "2: ssh-rsa\nEncryption: none\nComment: key\nPublic-Lines: 1\nAAAA\nPrivate-",
+        "Lines: 1\n",
+        secret,
+        "\nPrivate-",
+        "MAC: ",
+        mac,
+        "\nafter",
+    )
+    out_v2 = _assert_idempotent(ppk_v2)
+    assert secret not in out_v2
+    assert mac not in out_v2
+    assert out_v2 == "[REDACTED] after"
+
+    ppk_v3 = _join(
+        "err ",
+        ppk_hdr,
+        "3: ssh-ed25519\nEncryption: aes256-cbc\nKey-Derivation: Argon2id\nPrivate-",
+        "Lines: 1\n",
+        secret,
+        "\nPrivate-",
+        "MAC: ",
+        mac,
+    )
+    out_v3 = _assert_idempotent(ppk_v3)
+    assert secret not in out_v3
+    assert mac not in out_v3
+    assert out_v3 == "err [REDACTED]"
+
+    ppk_trunc = _join(ppk_hdr, "2: ssh-rsa\nEncryption: none\nPrivate-", "Lines: 1\n", secret)
+    out_trunc = _assert_idempotent(ppk_trunc)
+    assert secret not in out_trunc
+    assert out_trunc == "[REDACTED]"
+
+    ppk_json = _join(
+        '{"k": "',
+        ppk_hdr,
+        "2: ssh-rsa\\nPrivate-",
+        "Lines: 1\\n",
+        secret,
+        "\\nPrivate-",
+        "MAC: ",
+        mac,
+        '", "ok": 1}',
+    )
+    out_json = _assert_idempotent(ppk_json)
+    assert secret not in out_json
+    assert mac not in out_json
+    assert '"ok": 1' in out_json
+
+    ppk_hash = _join(ppk_hdr, "1: ssh-rsa\nPrivate-", "Lines: 1\n", secret, "\nPrivate-", "Hash: ", mac, "\nok")
+    out_hash = _assert_idempotent(ppk_hash)
+    assert secret not in out_hash
+    assert mac not in out_hash
+    assert out_hash == "[REDACTED] ok"
+
+
+def test_sanitizer_uri_query_key_oauth2_bearer_and_discord_webhook():
+    secret = _join("w2", "Sec", "Z9xQ7mK2p")
+    gh_pat_body = _join("A1b2C3d4E5f6", "G7h8I9j0K1l2M3n4")
+    disc_id = _join("123456789", "012345678")
+    cases = [
+        _join("https://example.com/api?", "key", "=", secret, "&x=1"),
+        _join("https://example.com/api?a=1&", "key", "=", secret, "&x=1"),
+        _join("https://example.com/api;", "key", "=", secret, ";x=1"),
+        _join("https://example.com/api#", "key", "=", secret),
+        _join("https%3A%2F%2Fexample.com%2Fapi%3F", "key", "%3D", secret, "%26x%3D1"),
+        _join("https%253A%252F%252Fexample.com%252Fapi%253F", "key", "%253D", secret, "%2526x%253D1"),
+        _join("url=https://example.com/auth?", "key", "=", secret),
+        _join("cu", "rl", " --", "oauth2-bearer", " ", secret, " https://example.com"),
+        _join("cu", "rl", " --", "oauth2-bearer", "=", secret, " https://example.com"),
+        _join("cu", "rl", " --", "oauth2-bearer", '="', secret, '" https://example.com'),
+        _join("cu", "rl", " --", "authorization", " Bearer ", secret, " https://example.com"),
+        _join("cu", "rl", " --", "token", " [REDACTED] ", secret, " https://example.com"),
+        _join("https://", "discord.com", "/api/webhooks/", disc_id, "/", secret, "abcdef"),
+        _join("https://", "discordapp.com", "/api/webhooks/", disc_id, "/", secret, "abcdef"),
+        _join("https://ptb.", "discord.com", "/api/v10/webhooks/", disc_id, "/", secret, "abcdef"),
+        _join("https://canary.", "discord.com", "/api/v9/webhooks/", disc_id, "/", secret, "abcdef"),
+        _join(
+            "https%3A%2F%2F",
+            "discord.com",
+            "%2Fapi%2Fwebhooks%2F",
+            disc_id,
+            "%2F",
+            secret,
+            "abcdef",
+        ),
+        _join("tok=", "github", "_pat_", gh_pat_body),
+        _join("M", disc_id, ".", "GhIjKl", ".", "AbCdEfGhIjKlMnOp", "QrStUvWxYz123456"),
+    ]
+    for sample in cases:
+        out = _assert_idempotent(sample)
+        assert secret not in out, f"leaked in {out!r} from {sample!r}"
+        assert disc_id not in out
+        assert gh_pat_body not in out
+        assert "[REDACTED]" in out
+
+
+def test_sanitizer_wave2_extra_smuggling_and_slash_vectors():
+    secret = _join("smug", "W2", "Z9xQ7mK2p")
+    cases = [
+        # hdr_api_key_sp variants
+        _join("Api ", "Key", ": ", secret),
+        _join("API ", "Key", ": ", secret),
+        _join("X-Api ", "Key", ": ", secret),
+        _join("Api-", "Key", " ", secret),
+        _join("X-Api-", "Key", " ", secret),
+        _join("Api-", "Key", ": [REDACTED] ", secret),
+        _join('{"api ', 'key": "', secret, '", "ok": 1}'),
+        # red_smug_at_slash
+        _join("https://[REDACTED]", "@/", secret, "@example.com/a"),
+        _join("https://[REDACTED]", "/", secret, "@example.com/a"),
+        _join("https://alice@[REDACTED]", "/", secret, "@example.com/a"),
+        _join("https%3A%2F%2F[REDACTED]", "%40%2F", secret, "%40example.com%2Fa"),
+        # red_smug_tok_sp & red_smug_tok_sp_uri
+        _join("token", "=[REDACTED] ", secret),
+        _join("token", "=[REDACTED]  ", secret),
+        _join("https://example.com/a?", "token", "=[REDACTED] ", secret),
+        _join("https://example.com/a?", "token", "=[REDACTED] ", secret, "&ok=1"),
+        _join("https://example.com/a?", "token", "=[REDACTED]%20", secret, "&ok=1"),
+        _join("https://example.com/a?", "key", "=[REDACTED] ", secret),
+        # dbl_slash_red_sp & dbl_slash_red_sp2
+        _join("//[REDACTED] ", secret, "@example.com/a"),
+        _join("// [REDACTED] ", secret, "@example.com/a"),
+        _join("//[REDACTED]  ", secret, "@example.com/a"),
+        _join("url=//[REDACTED] ", secret, "@example.com/a"),
+        _join("url=// [REDACTED] ", secret, "@example.com/a"),
+        _join("https://[REDACTED] ", secret, "@example.com/a"),
+        _join("https:// [REDACTED] ", secret, "@example.com/a"),
+        # eq_dbl_slash_red_sp & eq_dbl_slash_red_sp2
+        _join("token", "=// [REDACTED] ", secret),
+        _join("token", "=//[REDACTED] ", secret),
+        _join("token", "=// [REDACTED]  ", secret),
+        _join("token", "=//[REDACTED]  ", secret),
+        # slash_only_pw_colon, slash_only_pw_empty, slash_only_pw_bare
+        _join("https://", secret, ":/", "@example.com/a"),
+        _join("https://alice:/", secret, "@example.com/a"),
+        _join("https:///", secret, "@example.com/a"),
+        _join("https:////", secret, "@example.com/a"),
+        _join("alice:/", secret, "@example.com"),
+        _join(secret, ":/", "@example.com"),
+        # at_slash_bare_uri & at_slash_bare_raw
+        _join("https://alice@/", secret, "@example.com/a"),
+        _join("alice@/", secret, "@example.com"),
+        _join("[REDACTED]@/", secret, "@example.com"),
+        # kv_eq_authorization, KV & auth [REDACTED] smuggling
+        _join("authorization", "=Bearer ", secret),
+        _join("api_token", ": [REDACTED]", secret),
+        _join("api_token", ": [REDACTED] ", secret),
+        _join("Bearer", " [REDACTED] ", secret),
+    ]
+    for sample in cases:
+        out = _assert_idempotent(sample)
+        assert secret not in out, f"leaked in {out!r} from {sample!r}"
+        assert "[REDACTED]" in out
+
+
+def test_main_error_paths_return_and_sanitize_adb_connect_exceptions(mocker):
+    # Validation failure returns immediately even if fail_json does not raise.
+    stdin_bad = json.dumps({"ANSIBLE_MODULE_ARGS": dict(device="--bad", connect=True, appops=[], permissions=[])})
+    mocker.patch("ansible.module_utils.basic._ANSIBLE_ARGS", stdin_bad.encode("utf-8"))
+    mocker.patch("ansible.module_utils.basic._ANSIBLE_PROFILE", "legacy", create=True)
+    failed_msgs = []
+    ran_cmds = []
+
+    def fake_fail_no_raise(self, **kw):
+        failed_msgs.append(kw.get("msg", ""))
+
+    def fake_run_should_not_run(self, cmd, *a, **kw):
+        ran_cmds.append(cmd)
+        return (0, "", "")
+
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.fail_json", fake_fail_no_raise)
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.run_command", fake_run_should_not_run)
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.exit_json", lambda self, **kw: None)
+    mod.main()
+    assert len(failed_msgs) == 1
+    assert ran_cmds == []
+
+    # Unexpected exception during adb_connect is caught and sanitized.
+    secret = _join("conn", "Err", "Z9xQ7mK2p")
+
+    def boom_connect(_runner, _device, timeout=None):
+        raise OSError(_join("connect failed Authorization: Bearer ", secret))
+
+    mocker.patch.object(mod, "adb_connect", boom_connect)
+    out = _run_module(mocker, dict(device="localhost:5555", connect=True, appops=[], permissions=[]))
+    assert out["failed"] is True
+    assert secret not in out["msg"]
+    assert "[REDACTED]" in out["msg"]
+
+
 def test_sanitizer_linear_time_adversarial_benchmarks():
     cases = {
         "50k_basic": _join("Basic ", "A" * 50000),
@@ -650,6 +855,16 @@ def test_sanitizer_linear_time_adversarial_benchmarks():
         "eq_dbl_slash_50k": _join("next=//", "a" * 50000),
         "unterminated_osc_25k": "\x1b]" * 25000,
         "unterminated_csi_25k": "\x1b[" * 25000,
+        "50k_query": _join("https://example.com/?", "a=1&" * 12500),
+        "50k_eq": "=" * 50000,
+        "50k_colon": ":" * 50000,
+        "50k_cli_u": "-u " * 16667,
+        "50k_putty": _join("PuTTY-User-", "Key-File-", "2: ") * 2200,
+        "50k_at_slash": "a@/" * 16667,
+        "50k_dbl_slash_sp_at": _join("// " * 16667, "@x"),
+        "50k_api_key_sp": "a b:" * 12500,
+        "50k_red_smug": _join("token", "=[REDACTED] ") * 3000,
+        "50k_discord_wh": _join("discord.com", "/api/webhooks/") * 2000,
     }
     for name, payload in cases.items():
         t0 = time.perf_counter()
@@ -672,5 +887,6 @@ def test_sanitizer_linear_time_adversarial_benchmarks():
             "dbl_bracket_red",
             "nested_uri_bomb",
             "eq_dbl_slash_50k",
+            "50k_putty",
         ):
             assert "[REDACTED]" in out, f"{name} did not redact: {out[:80]!r}"
