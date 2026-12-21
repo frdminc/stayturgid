@@ -719,9 +719,149 @@ def test_sanitizer_truncation_and_bracket_collapse_and_linear_time() -> None:
         "a_" * 30_000 + "x=1",
         _join("-----BE", "GIN ", "PRIVATE ", "KEY-----") * 5_000,
         "Digest " + "[" * 50_000,
+        "https://" + "@ " * 25_000 + "example.com",
     ]
     t0 = time.perf_counter()
     for payload in pathological_inputs:
         _ = mod._sanitize_diagnostic(payload, max_len=256)
     elapsed = time.perf_counter() - t0
     assert elapsed <= 0.50, f"sanitizer too slow: {elapsed:.4f}s"
+
+
+def test_sanitizer_wave2_regressions() -> None:
+    tok = _join("Zk9", "Lm8", "Pq7", "Rs6", "Tv5", "Wx4")
+    gh_pat = _join("gh", "p_", "A1b2C3d4", "E5f6G7h8", "I9j0K1l2", "M3n4O5p6", "Q7r8")
+    gh_fine = _join("github_", "pat_", "11ABCDEFG_", "0123456789", "abcdefghij", "KLMNOPQRST")
+    aws_akia = _join("AK", "IA", "01234567", "89ABCDEF")
+    aws_asia = _join("AS", "IA", "01234567", "89ABCDEF")
+    red = _join("[RED", "ACTED]")
+    dbl_red = _join("[[RED", "ACTED]]")
+    ovh_hdr = _join("X-", "Ovh-")
+
+    probes: list[tuple[str, str, str]] = [
+        ("gh_pat", gh_pat, gh_pat),
+        ("gh_fine", gh_fine, gh_fine),
+        ("aws_akia", aws_akia, aws_akia),
+        ("aws_asia", aws_asia, aws_asia),
+        ("key_gh_pat", _join("k", "ey=", gh_pat), gh_pat),
+        ("key_aws_akia", _join("k", "ey=", aws_akia), aws_akia),
+        ("cli_u_quoted_dq", _join("curl -u ", '"alice:', tok, '" https://example.com'), tok),
+        ("cli_u_quoted_sq", _join("curl -u ", "'alice:", tok, "' https://example.com"), tok),
+        ("cli_user_quoted", _join("curl --user=", '"alice:', tok, '" https://example.com'), tok),
+        ("cli_u_val_quoted", _join("curl -u alice:", '"', tok, '" https://example.com'), tok),
+        ("cli_u_unclosed", _join('curl -u "alice:', tok), tok),
+        ("cli_u_esc_q", _join("curl -u ", '\\"alice:', tok, '\\" https://example.com'), tok),
+        ("dbl_bracket_digest_comma", _join("Digest ", dbl_red, ", ", tok), tok),
+        ("dbl_bracket_digest_comma_nosp", _join("Digest ", dbl_red, ",", tok), tok),
+        ("dbl_bracket_digest_semi", _join("Digest ", dbl_red, "; ", tok), tok),
+        ("dbl_bracket_digest_slash", _join("Digest ", dbl_red, "/", tok), tok),
+        ("dbl_bracket_digest_eq", _join("Digest ", dbl_red, "=", tok), tok),
+        ("dbl_bracket_digest_colon", _join("Digest: ", dbl_red, " ", tok), tok),
+        ("dbl_bracket_digest_quoted", _join("Digest ", dbl_red, ' "', tok, '"'), tok),
+        ("dbl_bracket_digest_resp", _join("Digest response=", dbl_red, " ", tok), tok),
+        ("dbl_bracket_digest_lower", _join("digest username=a, ", dbl_red, " ", tok), tok),
+        ("red_smug_at_slash_tok", _join("tok", "en=", red, " @/ ", tok), tok),
+        ("red_smug_at_slash_pre", _join("tok", "en=@/ ", red, " ", tok), tok),
+        ("red_smug_at_slash_bare", _join("@/ ", red, " ", tok), tok),
+        ("red_smug_at_slash_post", _join(red, " @/ ", tok), tok),
+        ("red_smug_at_slash_att", _join(red, "@/", tok), tok),
+        ("red_smug_slash_tok", _join("tok", "en=", red, " / ", tok), tok),
+        ("red_smug_slash_pre", _join("/ ", red, " ", tok), tok),
+        ("red_smug_slash_post", _join(red, " / ", tok), tok),
+        ("red_smug_pct_slash_tok", _join("tok", "en=", red, " %2f ", tok), tok),
+        ("red_smug_pct_slash_pre", _join("%2f ", red, " ", tok), tok),
+        ("red_smug_pct_slash_post", _join(red, " %2f ", tok), tok),
+        ("red_smug_pct_slash_att", _join(red, "%2f", tok), tok),
+        ("red_smug_colon_slash_tok", _join("tok", "en=", red, " :/ ", tok), tok),
+        ("red_smug_colon_slash_pre", _join(":/ ", red, " ", tok), tok),
+        ("red_smug_colon_slash_post", _join(red, " :/ ", tok), tok),
+        ("slash_only_pw_bare_root", _join("/", tok, "@host.example"), tok),
+        ("slash_only_pw_bare_triple", _join("///", tok, "@host.example"), tok),
+        ("slash_only_pw_bare_uri", _join("https:///", tok, "@host.example"), tok),
+        ("slash_only_pw_bare_sp1", _join("alice: /", tok, "@host.example"), tok),
+        ("slash_only_pw_bare_sp2", _join("alice:/ ", tok, "@host.example"), tok),
+        ("at_slash_bare_uri_empty", _join("https://@/", tok), tok),
+        ("at_slash_bare_uri_user", _join("https://user@/", tok), tok),
+        ("at_slash_bare_uri_red", _join("https://", red, "@/", tok), tok),
+        ("at_slash_bare_uri_sp", _join("https://", tok, "@ /path"), tok),
+        ("at_slash_bare_pct_uri_1", _join("https://", "%40%2f", tok), tok),
+        ("at_slash_bare_pct_uri_2", _join("https://", "@%2f", tok), tok),
+        ("at_slash_bare_pct_uri_3", _join("https%3a%2f%2f", "%40%2f", tok), tok),
+        ("at_slash_bare_pct_uri_4", _join("https%253a%252f%252f", "%2540%252f", tok), tok),
+        ("at_slash_bare_raw_1", _join("@/", tok), tok),
+        ("at_slash_bare_raw_2", _join("%40%2f", tok), tok),
+        ("at_slash_bare_raw_3", _join("%2540%252f", tok), tok),
+        ("at_slash_bare_raw_4", _join(tok, "@ /path"), tok),
+        ("colon_dbl_open_1", _join("tok", "en: [[", tok), tok),
+        ("colon_dbl_open_2", _join("tok", "en:[[", tok), tok),
+        ("colon_dbl_open_3", _join("tok", "en: [[ ", tok), tok),
+        ("colon_dbl_open_4", _join("tok", "en: [[RED", "ACTED ", tok), tok),
+        ("colon_dbl_open_5", _join("pass", "word: [[", tok), tok),
+        ("colon_dbl_open_empty_arr", _join("tok", "en: [[] ", tok), tok),
+        ("red_at_bare_tok_1", _join("tok", "en=", red, " @ ", tok), tok),
+        ("red_at_bare_tok_2", _join(red, " @ ", tok), tok),
+        ("red_at_bare_tok_3", _join("https://", red, " @ ", tok), tok),
+        ("red_at_bare_tok_4", _join(red, "@", tok), tok),
+        ("red_at_bare_tok_5", _join("@", red, " ", tok), tok),
+        ("https_sp_at_1", _join("https:// ", tok, "@example.com"), tok),
+        ("https_sp_at_2", _join("https:// ", tok, "@"), tok),
+        ("https_sp_at_3", _join("https://alice: ", tok, "@example.com"), tok),
+        ("ovh_app_key_hdr", _join(ovh_hdr, "Application: ", tok), tok),
+        ("ovh_app_key_nc", _join(ovh_hdr, "Application ", tok), tok),
+        ("ovh_app_key_env", _join("OVH_", "APPLICATION=", tok), tok),
+        ("ovh_app_key_env2", _join("OVH_APP_", "KEY=", tok), tok),
+        ("ovh_app_sec_hdr", _join(ovh_hdr, "Consumer: ", tok), tok),
+        ("ovh_app_sec_nc", _join(ovh_hdr, "Consumer ", tok), tok),
+        ("ovh_app_sec_env", _join("OVH_CONSUMER_", "KEY=", tok), tok),
+        ("ovh_app_sec_env2", _join("OVH_APP_", "SEC=", tok), tok),
+        ("ovh_sig_nc", _join(ovh_hdr, "Signature ", tok), tok),
+    ]
+    for name, payload, secret in probes:
+        once = mod._sanitize_diagnostic(payload)
+        twice = mod._sanitize_diagnostic(once)
+        assert secret not in once, f"leaked {name}: {once!r}"
+        assert twice == once, f"idempotency failed {name}: {once!r} -> {twice!r}"
+
+    # Lone surrogates must be stripped by sanitizer and rejected by validators.
+    cleaned_surr = mod._sanitize_diagnostic("a\ud800b\udfffc")
+    assert cleaned_surr == "abc"
+    assert mod._sanitize_diagnostic(cleaned_surr) == cleaned_surr
+    with pytest.raises(AnsibleError):
+        mod._validate_device("dev\ud800x")
+    with pytest.raises(AnsibleError):
+        mod._validate_raw_term("dev\udfffx")
+
+    # Benign context around @, /, [REDACTED], quotes, and OVH timestamps stays intact.
+    preserved = [
+        _join("https://", red, "@host.example/p"),
+        _join("https://", red, "@/path"),
+        _join("/tmp/", red, "/report.txt"),
+        _join("https://", red, "/file.py"),
+        _join("curl -u ", red, ' "https://example.com/p"'),
+        'curl -u "alice" https://example.com',
+        _join("prefix ", red, " suffix"),
+        _join(red, "@example.com"),
+        "Contact: alice@example.com",
+        "sha256 digest: abc123",
+        _join("tok", "en: []"),
+        _join("tok", "en: [missing]"),
+        _join(ovh_hdr, "Timestamp: 1700000000"),
+        "timeout_sec=30",
+        "installed @scope/pkg@1.2.3 ok",
+        "updated org/repo@v1.0.0 ok",
+    ]
+    for sample in preserved:
+        assert mod._sanitize_diagnostic(sample) == sample
+
+    # Scaling regression check for https_ats_sp (was O(N^2) ~0.63s at 50k chars).
+    p_8k = "https://" + "@ " * 4_000 + "example.com"
+    p_50k = "https://" + "@ " * 25_000 + "example.com"
+    t0 = time.perf_counter()
+    o_8k = mod._sanitize_diagnostic(p_8k, max_len=200_000)
+    t_8k = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    o_50k = mod._sanitize_diagnostic(p_50k, max_len=200_000)
+    t_50k = time.perf_counter() - t0
+    assert mod._sanitize_diagnostic(o_8k, max_len=200_000) == o_8k
+    assert mod._sanitize_diagnostic(o_50k, max_len=200_000) == o_50k
+    assert t_50k <= 0.30, f"https_ats_sp_50k too slow: {t_50k:.4f}s (8k={t_8k:.4f}s)"
