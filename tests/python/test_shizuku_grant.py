@@ -875,6 +875,30 @@ def test_sanitizer_cli_flags_and_token_prefixes() -> None:
         ),
         (
             _join(
+                "https://",
+                "hooks.slack.com/",
+                "services/",
+                "T000AAA/",
+                "B000BBB/",
+                "AbCdEf",
+                "012345",
+            ),
+            "AbCdEf012345",
+        ),
+        (
+            _join(
+                "https%3A%2F%2F",
+                "hooks.slack.com%2F",
+                "services%2F",
+                "T000AAA%2F",
+                "B000BBB%2F",
+                "AbCdEf",
+                "012345",
+            ),
+            "AbCdEf012345",
+        ),
+        (
+            _join(
                 "ey",
                 "J",
                 "hbGciOiJIUzI1NiJ9.",
@@ -893,6 +917,139 @@ def test_sanitizer_cli_flags_and_token_prefixes() -> None:
         assert probe not in r1, f"token leak: {raw!r} -> {r1!r}"
         assert mod.REDACTED in r1
         assert mod.sanitize_diagnostic(r1) == r1
+
+    # Slack webhook tokens shorter than 12 chars must not trigger false positives.
+    short_non_slack = _join("https://", "hooks.slack.com/", "services/", "T000AAA/", "B000BBB/", "AbCdE", "012345")
+    assert mod.sanitize_diagnostic(short_non_slack) == short_non_slack
+
+
+def test_sanitizer_wave2_smuggling_nocolon_and_slash_creds() -> None:
+    sec = _join("Dyn", "Probe_", "42Zx")
+    pure = _join("abc", "def")
+    cases: List[Tuple[str, str, str]] = [
+        # red_smug_at_slash / red_smug_colon_slash / red_smug_slash
+        ("red_smug_at_slash_bare", _join("[RED", "ACTED]@/"), sec),
+        ("red_smug_at_slash_uri", _join("https://[RED", "ACTED]@/"), sec),
+        ("red_smug_at_slash_uri_host", _join("https://alice@/[RED", "ACTED] ", sec, "@example.com/a"), sec),
+        ("red_smug_at_slash_raw", _join("alice@/[RED", "ACTED] "), sec),
+        ("red_smug_at_slash_param", _join("tok", "en=@/[RED", "ACTED] "), sec),
+        ("red_smug_colon_slash_bare", _join("[RED", "ACTED]:/"), sec),
+        ("red_smug_colon_slash_uri", _join("https://[RED", "ACTED]:/", sec, "@example.com/p"), sec),
+        ("red_smug_colon_slash_nested", _join("https://alice:/[RED", "ACTED] ", sec, "@example.com/p"), sec),
+        ("red_smug_colon_slash_post", _join("https://alice: [RED", "ACTED]/", sec, "@example.com/p"), sec),
+        ("red_smug_colon_slash_foo", _join("foo:/[RED", "ACTED] "), sec),
+        ("red_smug_slash_bare", _join("/[RED", "ACTED] "), sec),
+        ("red_smug_slash_sp", _join("/ [RED", "ACTED] "), sec),
+        ("red_smug_slash_eq_sp", _join("tok", "en=/ [RED", "ACTED] "), sec),
+        ("red_smug_slash_bearer", _join("Bear", "er /[RED", "ACTED] "), sec),
+        # red_smug_tok_sp / red_smug_tok_sp_uri
+        ("red_smug_tok_sp", _join("tok", "en=[RED", "ACTED] "), sec),
+        ("red_smug_tok_sp_pct", _join("tok", "en%3D%5BRED", "ACTED%5D%20"), sec),
+        ("red_smug_tok_sp_uri", _join("https://example.com/?", "tok", "en=[RED", "ACTED] ", sec, "&x=1"), sec),
+        (
+            "red_smug_tok_sp_uri_pct",
+            _join("https://example.com/%3F", "tok", "en%3D%5BRED", "ACTED%5D%20", sec, "%26x%3D1"),
+            sec,
+        ),
+        # dbl_bracket_* / bearer_* / digest / basic / dbl_slash_* / eq_dbl_bracket_red_red
+        ("dbl_bracket_red_sp", _join("[[RED", "ACTED]] "), sec),
+        ("dbl_bracket_red_sp_pure", _join("[[RED", "ACTED]] "), pure),
+        ("dbl_bracket_bearer", _join("Bear", "er [[RED", "ACTED]] "), sec),
+        ("dbl_bracket3_bearer", _join("Bear", "er [[[RED", "ACTED]]] "), sec),
+        ("bearer_red_smug_tok", _join("Bear", "er [RED", "ACTED] "), sec),
+        ("bearer_red_red_smug", _join("Bear", "er [RED", "ACTED] [RED", "ACTED] "), sec),
+        ("bearer_chain_3", _join("Bear", "er [RED", "ACTED] [RED", "ACTED] [RED", "ACTED] "), sec),
+        ("dbl_bracket_basic", _join("Bas", "ic [[RED", "ACTED]] "), sec),
+        ("dbl_bracket_digest", _join("Dig", "est [[RED", "ACTED]] "), sec),
+        ("dbl_bracket_digest_kv", _join("Dig", "est [[RED", 'ACTED]] username="u", response="', sec, '"'), sec),
+        ("dbl_slash_red_sp", _join("// [RED", "ACTED] "), sec),
+        ("dbl_slash_red_sp2", _join("//[RED", "ACTED] "), sec),
+        ("eq_dbl_bracket_red_red", _join("tok", "en=[[RED", "ACTED]] [RED", "ACTED] "), sec),
+        ("eq_dbl_bracket_red_red_glued", _join("tok", "en=[[RED", "ACTED]][RED", "ACTED]"), sec),
+        # slash_only_pw_colon / slash_only_pw_empty / slash_only_pw_bare
+        ("slash_only_pw_colon_pw", _join("https://alice:/", sec, "@example.com/p"), sec),
+        ("slash_only_pw_colon_col", _join("https://", sec, ":/:@example.com/p"), sec),
+        ("slash_only_pw_colon_sp", _join("https://", sec, ": /@example.com/p"), sec),
+        ("slash_only_pw_colon_bs", _join("https://", sec, ":\\/@example.com/p"), sec),
+        ("slash_only_pw_colon_after", _join("https://alice:", sec, "/@example.com/p"), sec),
+        ("slash_only_pw_empty_after", _join("https://:", sec, "/@example.com/p"), sec),
+        ("slash_only_pw_empty_before", _join("https://:/", sec, "@example.com/p"), sec),
+        ("slash_only_pw_empty_pct", _join("https%3A%2F%2F%3A", sec, "%2F%40example.com"), sec),
+        ("slash_only_pw_bare_col", _join(sec, ":/:@example.com"), sec),
+        ("slash_only_pw_bare_scheme_col", _join(sec, "://:@example.com"), sec),
+        ("slash_only_pw_bare_slash_pfx", _join("a/", sec, ":/@example.com"), sec),
+        ("slash_only_pw_bare_after", _join("alice:", sec, "/@example.com"), sec),
+        ("slash_only_pw_bare_before", _join("alice:/", sec, "@example.com"), sec),
+        ("slash_only_pw_bare_empty", _join(":/", sec, "@example.com"), sec),
+        ("slash_only_pw_bare_pct2", _join(sec, "%253A%252F%2540example.com"), sec),
+        # at_slash_bare_uri / at_slash_bare_raw (raw, pct1, pct2)
+        ("at_slash_bare_uri", _join("https://alice@/", sec, "@example.com/a"), sec),
+        ("at_slash_bare_uri_pure", _join("https://alice@/", pure, "@example.com/a"), pure),
+        ("at_slash_bare_pct_uri", _join("https%3A%2F%2Falice%40%2F", sec, "%40example.com%2Fa"), sec),
+        ("at_slash_bare_pct2_uri", _join("https%253A%252F%252Falice%2540%252F", sec, "%2540example.com%252Fa"), sec),
+        ("at_slash_bare_raw", _join("alice@/", sec, "@example.com"), sec),
+        ("at_slash_bare_raw_nosec_at", _join("alice@/", sec), sec),
+        ("at_slash_bare_pct2_raw", _join("alice%2540%252F", sec, "%2540example.com"), sec),
+        # hdr_x_api_key_nocolon & siblings
+        ("hdr_x_api_key_nocolon", _join("X-API-", "Key ", sec), sec),
+        ("hdr_api_key_nocolon", _join("API-", "Key ", sec), sec),
+        ("hdr_apikey_nocolon", _join("Api", "Key ", sec), sec),
+        ("hdr_x_goog_nocolon", _join("X-Goog-", "Api-Key ", sec), sec),
+        ("hdr_auth_nocolon", _join("Authori", "zation ", sec), sec),
+        # cli_bearer_dbl_brack / cli_bearer_eq_dbl_brack / cli_bearer_dbl_slash_red_red
+        ("cli_bearer_dbl_brack", _join("curl --oauth2-", "bearer [[RED", "ACTED]] ", sec, " https://example.com"), sec),
+        (
+            "cli_bearer_eq_dbl_brack",
+            _join("curl --oauth2-", "bearer=[[RED", "ACTED]] ", sec, " https://example.com"),
+            sec,
+        ),
+        (
+            "cli_bearer_dbl_slash_red_red",
+            _join("curl --oauth2-", "bearer // [RED", "ACTED] [RED", "ACTED] ", sec, " https://example.com"),
+            sec,
+        ),
+        (
+            "cli_u_dbl_slash_red_red",
+            _join("curl -u // [RED", "ACTED] [RED", "ACTED] ", sec, " https://example.com"),
+            sec,
+        ),
+        (
+            "cli_proxy_user_eq_dbl_brack",
+            _join("curl --proxy-", "user=[[RED", "ACTED]] ", sec, " https://example.com"),
+            sec,
+        ),
+    ]
+    # Append the bare secret when the template stops at the trailing separator.
+    for name, prefix, probe in cases:
+        raw = prefix if probe in prefix else prefix + probe
+        r1 = mod.sanitize_diagnostic(raw)
+        assert probe not in r1, f"leak in {name}: {raw!r} -> {r1!r}"
+        assert mod.sanitize_diagnostic(r1) == r1, f"non-idempotent in {name}: {raw!r} -> {r1!r}"
+        if name.startswith("cli_"):
+            assert "https://example.com" in r1, f"trailing URL lost in {name}: {r1!r}"
+
+    # Verify exact preservation of benign context alongside new guards.
+    benign_extra: dict[str, Any] = {
+        "localhost_port_at": "https://localhost:8080/@alice/post",
+        "dotted_handle_at": "https://example.com:8080/@alice.bsky.social/post",
+        "path_email": "https://example.com:8080/users/alice@example.com",
+        "cli_bearer_red_url": "curl --oauth2-bearer [REDACTED] https://example.com",
+        "nocolon_prose_key": "X-API-Key header missing",
+        "nocolon_prose_auth": "Authorization required",
+        "nocolon_prose_cookie": "Cookie policy updated",
+        "slash_prose": "/var/[REDACTED] failed",
+        "dbl_slash_prose": "// [REDACTED] was removed",
+        "bracketed_bearer": "[Bearer [REDACTED]]",
+        "scheme_path_red": "https://example.com/api/[REDACTED]/status",
+        "uri_at_var_run": "https://[REDACTED]@/var/run",
+    }
+    for label, sample in benign_extra.items():
+        got = mod.sanitize_diagnostic(sample)
+        assert got == sample, f"corrupted {label}: {sample!r} -> {got!r}"
+    assert mod.sanitize_diagnostic(_join("redis://:", sec, "@localhost:6379")) == "redis://[REDACTED]@localhost:6379"
+    assert (
+        mod.sanitize_diagnostic(_join("Bear", "er [RED", "ACTED] ", sec, " for call")) == "Bearer [REDACTED] for call"
+    )
 
 
 def test_format_diagnostic_sanitizes_before_truncation_and_avoids_splitting_marker() -> None:
@@ -934,6 +1091,15 @@ def test_format_diagnostic_sanitizes_before_truncation_and_avoids_splitting_mark
         ("eq_dbl_open_50k", _join("tok", "en", "=") + "[[" * 25000),
         ("nested_uri_bomb", _join("https:", "//", "u", ":", "p", "@") * 4000 + "example.com/path"),
         ("pem_unclosed_5k", _join("-----BEG", "IN ", "PRIV", "ATE KEY-----\n") * 5000),
+        ("50k_red_smug", _join("[RED", "ACTED] ") * 5000),
+        ("50k_dbl_slash_red", _join("// [RED", "ACTED] ") * 4000),
+        ("50k_unclosed_bracket_red", "[" * 25000 + "REDACTED"),
+        ("50k_nocolon_hdr", _join("X-API-", "Key ") * 5000),
+        ("50k_colon_bomb", ":" * 25000 + "x@"),
+        ("50k_at_slash", _join("https://", "alice@/") + "a" * 50000),
+        ("50k_colon_slash", _join("https://", "alice:/") + "a" * 50000),
+        ("50k_bare_at_slash", "a@/" * 16000),
+        ("50k_bare_slash_pw_at", "a:/@" * 12000),
     ],
 )
 def test_sanitizer_linear_time_and_idempotency(name: str, payload: str) -> None:
