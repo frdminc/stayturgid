@@ -219,6 +219,64 @@ def _build_secret_probes() -> list[tuple[str, str, str]]:
         ("key_npm", _join("err ", npm_key), npm_key),
         ("key_sendgrid", _join("err ", sg_key), sg_key),
         ("key_jwt", _join("err ", jwt), jwt),
+        ("q_key", _join("https://example.com/api?", "k", "ey=", "qkSec101", "&ok=1"), "qkSec101"),
+        ("q_key_amp", _join("https://example.com/api?a=1&", "k", "ey=", "qkSec102", "#frag"), "qkSec102"),
+        ("q_key_pct", _join("https://example.com/api?", "k", "ey%3D", "qkSec103", "%26ok%3D1"), "qkSec103"),
+        ("q_key_pct_all", _join("https://example.com/api%3F", "k", "ey%3D", "qkSec104", "%26ok%3D1"), "qkSec104"),
+        ("q_key_pct2", _join("https://example.com/api%253F", "k", "ey%253D", "qkSec105", "%2526ok%253D1"), "qkSec105"),
+        (
+            "q_key_dbl_brack",
+            _join("https://example.com/api?", "k", "ey=[[REDACTED]]", "qkSec106", "&ok=1"),
+            "qkSec106",
+        ),
+        (
+            "slk_hook_st",
+            _join("https://", "hooks", ".slack", ".com/", "services/", "T00001111/", "B00002222/", "fake", "Suffix11"),
+            "fakeSuffix11",
+        ),
+        (
+            "slk_hook_pct",
+            _join("hooks", ".slack", ".com%2F", "services%2F", "T00001111%2F", "B00002222%2F", "fake", "Suffix12"),
+            "B00002222",
+        ),
+        (
+            "slk_hook_dbl_brack",
+            _join("https://", "hooks", ".slack", ".com/", "services/", "[[REDACTED]]", "fake", "Suffix13"),
+            "fakeSuffix13",
+        ),
+        ("red_smug_at_slash", _join("[REDACTED]:", "atSlashTok1", "@/repo"), "atSlashTok1"),
+        ("red_smug_at_slash_dbl", _join("[[REDACTED]]:", "atSlashTok2", "@/repo"), "atSlashTok2"),
+        ("red_smug_at_slash_bare", _join("[REDACTED]", "atSlashTok3", "@/repo"), "atSlashTok3"),
+        ("red_smug_at_slash_at", _join("[REDACTED]@", "atSlashTok4", "@/repo"), "atSlashTok4"),
+        ("red_smug_proto_rel", _join("//[REDACTED]:", "protoSmugTok5", "@host.local/repo"), "protoSmugTok5"),
+        (
+            "st_hawk",
+            _join(
+                "Hawk ",
+                'id="id01", ts="1353832234", nonce="n1", ',
+                "ma",
+                'c="',
+                "hkVal1",
+                "+hkVal2",
+                '"',
+            ),
+            "hkVal1",
+        ),
+        (
+            "st_hawk_sq",
+            _join("Hawk id='id02', ", "ma", "c='", "hkSqVal", "'"),
+            "hkSqVal",
+        ),
+        (
+            "st_hawk_uq",
+            _join("Hawk id=id03, ", "ma", "c=", "hkUqVal"),
+            "hkUqVal",
+        ),
+        (
+            "auth_hawk",
+            _join('Authorization: Hawk id="id04", ', "ma", 'c="', "hkAuthVal", '"'),
+            "hkAuthVal",
+        ),
     ]
 
 
@@ -346,6 +404,29 @@ def test_sanitizer_redacted_auth_smuggling_no_double_brackets() -> None:
         ("https://app.local/cb?next=http%253A%252F%252F[REDACTED]%2540db.local", None),
         ("https://app.local/cb?next=[REDACTED]%40db.local", None),
         ("token=[REDACTED]]", None),
+        ("[REDACTED]@/repo", None),
+        (_join("to", "ken=[[REDACTED]]", "dblBrackTok1"), "dblBrackTok1"),
+        (_join("to", "ken=[[[REDACTED]]]", "dblBrackTok2"), "dblBrackTok2"),
+        (_join("to", "ken=//[[REDACTED]]", "dblBrackTok3"), "dblBrackTok3"),
+        (_join("https://example.com/?to", "ken=[[REDACTED]]", "dblBrackTok4", "&ok=1"), "dblBrackTok4"),
+        (_join("Authorization: [[REDACTED]] ", "dblBrackHdr1"), "dblBrackHdr1"),
+        (_join("Authorization: [[REDACTED]]", "dblBrackHdr2"), "dblBrackHdr2"),
+        (_join("X-API-Key: [[REDACTED]]", "dblBrackXapi1"), "dblBrackXapi1"),
+        (_join("Bearer [[REDACTED]]", "dblBrackBare1"), "dblBrackBare1"),
+        (_join("Bearer [[REDACTED]] ", "dblBrackBare2"), "dblBrackBare2"),
+        (_join('Bearer "[[REDACTED]]" ', "dblBrackBare3"), "dblBrackBare3"),
+        (_join("next=[[REDACTED]]%40", "dblBrackNext1", "%40db.local"), "dblBrackNext1"),
+        (_join("Hawk [[REDACTED]] ma", 'c="', "dblBrackHawk1", '"'), "dblBrackHawk1"),
+        (_join("Hawk [REDACTED], ma", 'c="', "dblBrackHawk2", '"'), "dblBrackHawk2"),
+        (_join("Authorization: [REDACTED]\n   ", "mlSmugTok1"), "mlSmugTok1"),
+        (_join("Authorization: [REDACTED]\r\n   ", "crlfSmugTok1"), "crlfSmugTok1"),
+        (_join("Authorization:\n  Bearer ", "mlSmugTok2", "\nHost: example.com"), "mlSmugTok2"),
+        (_join("Authorization:\r\n  Bearer ", "crlfSmugTok2", "\r\nHost: example.com"), "crlfSmugTok2"),
+        (_join("Authorization:\n   ", "mlSmugTok3"), "mlSmugTok3"),
+        (_join("Authorization:\r\n   ", "crlfSmugTok3"), "crlfSmugTok3"),
+        (_join("X-API-Key:\n  ", "mlSmugXapi1"), "mlSmugXapi1"),
+        (_join("Cookie:\n  session=", "mlSmugCookie1"), "mlSmugCookie1"),
+        (_join("Bearer\n  ", "mlSmugBare1"), "mlSmugBare1"),
     ]
     for raw, secret in cases:
         out = mod._sanitize_diag(raw)
@@ -423,6 +504,10 @@ def test_sanitizer_benign_preservation_probes() -> None:
         "git@github.com:frdminc/stayturgid.git",
         "Basic auth required; Authorization header missing",
         "Digest mismatch detected while verifying bundle",
+        "cache key=region",
+        '{"key": "cpu_usage"}',
+        "Hawk eye monitor ok",
+        "[REDACTED]@/repo",
     ]
     assert len(benign) >= 7
     for msg in benign:
@@ -434,6 +519,12 @@ def test_sanitizer_adversarial_large_inputs_under_100ms() -> None:
     adv_inputs = [
         "http://" * 9000,
         "http://" * 9000 + "@",
+        "https://@" * 5556,
+        "https://a@" * 5000,
+        "https://u:p@" * 4200,
+        "https://@" * 5556 + "%40%2540",
+        "https://u:p@" * 4200 + "%40%2540",
+        "https%3A%2F%2F@" * 3400,
         "http://a:" + "a" * 60000,
         "http://a:" + "/" * 60000 + "x",
         "http://a:" + "/" * 60000 + "@h",
@@ -448,12 +539,18 @@ def test_sanitizer_adversarial_large_inputs_under_100ms() -> None:
         '\\"Authorization\\": \\"' + "\\\\" * 30000,
         "Authorization: " + "[REDACTED] " * 5500,
         'Authorization: "[REDACTED]" ' + "a " * 26000,
+        "Authorization: tok\n" * 2700,
+        "X-API-Key: tok\n" * 3400,
         "Bearer " + "a" * 60000,
         "Bearer " + "[REDACTED] " * 5500,
         "Digest " + "a=b, " * 12000,
+        "Hawk " + 'a="b", ' * 8000,
+        "Hawk " + 'a="' * 18000,
         "a_" * 30000 + _join("to", "ken=") + "s" * 100,
         "a%5F" * 14000 + _join("to", "ken=") + "s" * 50,
         "%23id_to" + "ken=" + "a" * 60000,
+        _join("to", "ken=[REDACTED]") + "]" * 60000,
+        _join("to", "ken=") + "[" * 60000,
         "next=[REDACTED]" + "%40a" * 18000,
         "eyJ" * 20000,
         "user:pw@" * 8000,
@@ -469,6 +566,26 @@ def test_sanitizer_adversarial_large_inputs_under_100ms() -> None:
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.1, f"adversarial input {idx} took {elapsed:.4f}s"
         assert isinstance(out, str)
+
+
+def test_sanitizer_scheme_uri_linear_scaling() -> None:
+    variants = [
+        ("https_bare_at", "https://@" * 5556, "https://@" * 11112),
+        ("https_a_at", "https://a@" * 5000, "https://a@" * 10000),
+        ("https_ats_up", "https://u:p@" * 4167, "https://u:p@" * 8334),
+    ]
+    for name, p50, p100 in variants:
+        t0 = time.perf_counter()
+        o50 = mod._sanitize_diag(p50)
+        d50 = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        o100 = mod._sanitize_diag(p100)
+        d100 = time.perf_counter() - t1
+        assert d50 < 0.08, f"{name} 50k took {d50:.4f}s (expected <0.08s)"
+        ratio = d100 / max(d50, 1e-6)
+        assert ratio < 3.5, f"{name} superlinear scaling: 50k={d50:.4f}s 100k={d100:.4f}s ratio={ratio:.2f}"
+        assert mod._sanitize_diag(o50) == o50
+        assert mod._sanitize_diag(o100) == o100
 
 
 def test_sanitizer_truncation_after_redaction() -> None:

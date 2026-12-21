@@ -110,19 +110,23 @@ _PCT1_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})%3a%
 _PCT2_SCHEME_RE = re.compile(r"(?:\[REDACTED\]|[A-Za-z][A-Za-z0-9+.-]{0,31})%253a%252f%252f", re.IGNORECASE)
 _PROTO_REL_CREDS_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s=\"'(&?]))//"
-    r"(\[REDACTED\]@[^/\s?#\"'<>()\[\]{},;]{0,256}|[^/\s?#\"'<>()\[\]{},;:@]{0,128}:[^/\s?#\"'<>()\[\]{},;]{0,256})"
+    r"(\[{1,8}REDACTED\]+(?::[^/\s?#\"'<>()\[\]{},;]{0,256}|@[^/\s?#\"'<>()\[\]{},;]{0,256}"
+    r"|[^/\s?#\"'<>()\[\]{},;:@]{1,256})"
+    r"|[^/\s?#\"'<>()\[\]{},;:@]{0,128}:[^/\s?#\"'<>()\[\]{},;]{0,256})"
     r"@(?=[A-Za-z0-9\[/])"
 )
 _BARE_AT_SLASH_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])"
-    r"(\[REDACTED\]@[^\s/\"'<>()\[\]{},;]{0,128}|[^\s/:@\"'<>()\[\]{},;]{1,64}:[^\s/\"'<>()\[\]{},;]{0,128})@/"
+    r"(\[{1,8}REDACTED\]+(?::[^\s/\"'<>()\[\]{},;]{0,128}|@[^\s/\"'<>()\[\]{},;]{0,128}"
+    r"|[^\s/:@\"'<>()\[\]{},;]{1,128})"
+    r"|[^\s/:@\"'<>()\[\]{},;]{1,64}:[^\s/\"'<>()\[\]{},;]{0,128})@/"
 )
 _BARE_Q_NEXT_KEY_RE = re.compile(
     r"(?:(?<=^)|(?<=[?&;\s\"',({])|(?<=%2[36])|(?<=%3[bBfF])|(?<=%252[36])|(?<=%253[bBfF]))"
     r"((?:next|redirect|return|return_to|url|uri|target|dest|goto|continue|callback)(?:=|%(?:25)?3[dD]))",
     re.IGNORECASE,
 )
-_BARE_Q_NEXT_VAL_RE = re.compile(r"((?:\[REDACTED\]\]*|[^&\s\"'<>()\[\]{},;]){1,512})")
+_BARE_Q_NEXT_VAL_RE = re.compile(r"((?:\[{1,8}REDACTED\]+|[^&\s\"'<>()\[\]{},;]){1,512})")
 _ENC_COLON_RE = re.compile(r"%253a|%3a", re.IGNORECASE)
 _ENC_AT_RE = re.compile(r"%2540|%40|@", re.IGNORECASE)
 _ENC_SLASH_RE = re.compile(r"%252f|%2f|/", re.IGNORECASE)
@@ -151,6 +155,8 @@ _PCT1_BOUNDARY_TOKS = frozenset(
     }
 )
 _PCT2_BOUNDARY_TOKS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_BOUNDARY_TOKS)
+_PCT1_QUERY_TOKS = frozenset({"%23", "%26", "%3b", "%3f"})
+_PCT2_QUERY_TOKS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_QUERY_TOKS)
 _PCT1_VALUE_STOPS = frozenset({"%20", "%22", "%23", "%26", "%27", "%2c", "%3b", "%3f", "%0a", "%0d"})
 _PCT2_VALUE_STOPS = frozenset(f"%25{tok[1:]}" for tok in _PCT1_VALUE_STOPS)
 
@@ -175,7 +181,7 @@ _KV_KEY_RE = re.compile(
     r"(\\{0,3}[\"'])?[ \t]*([:=]|%(?:25)?3[dD])[ \t]*"
 )
 _SCHEME_RED_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(Bearer|Basic|Digest|AWS4-HMAC-SHA256)[ \t]+",
+    r"(?<![A-Za-z0-9_-])(Bearer|Basic|Digest|Hawk|AWS4-HMAC-SHA256)[ \t]+",
     re.IGNORECASE,
 )
 _KV_CONT_RE = re.compile(r"[ \t]*[A-Za-z_][A-Za-z0-9_-]{0,31}=")
@@ -191,7 +197,6 @@ _AUTH_HEADER_NAMES = frozenset(
         "x-amz-security-token",
     }
 )
-_SINGLE_TOKEN_HEADERS = frozenset({"x-api-key", "x-auth-token", "x-access-token", "x-amz-security-token"})
 _SECRET_KEY_EXACT = frozenset(
     {
         "password",
@@ -285,7 +290,13 @@ _BASIC_RE = re.compile(
 _DIGEST_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(Digest[ \t]+)"
     r"(?:\[REDACTED\]\]*|[A-Za-z_][A-Za-z0-9_-]{0,31}=(?:\\?\"[^\"\n]{0,512}\"|[^\s,\n]{1,512})"
-    r"(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_-]{0,31}=(?:\\?\"[^\"\n]{0,512}\"|[^\s,\n]{1,512})){0,32})",
+    r"(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_-]{0,31}=(?:\\?\"[^\"\n]{0,512}\"|[^\s,\n]{1,512}))*)",
+    re.IGNORECASE,
+)
+_HAWK_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(Hawk[ \t]+)"
+    r"(?:\[{1,8}REDACTED\]+|[A-Za-z_][A-Za-z0-9_-]{0,31}=(?:\\?\"[^\"\n]{0,512}\"|'[^'\n]{0,512}'|[^\s,\n]{1,512})"
+    r"(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_-]{0,31}=(?:\\?\"[^\"\n]{0,512}\"|'[^'\n]{0,512}'|[^\s,\n]{1,512}))*)",
     re.IGNORECASE,
 )
 _SIGV4_RE = re.compile(
@@ -296,6 +307,22 @@ _SIGV4_RE = re.compile(
 )
 _SIGV4_CRED_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(Credential=)[^,\s\"'&\n]{1,256}/aws4_request",
+    re.IGNORECASE,
+)
+_SLACK_HOOK_HINT = _join("hooks", ".slack")
+_SLACK_WEBHOOK_RE = re.compile(
+    _join(
+        r"(hooks",
+        r"\.slack",
+        r"(?:-gov)?\.com",
+        r"(?:/|%2[fF]|%252[fF])",
+        r"services",
+        r"(?:/|%2[fF]|%252[fF]))",
+        r"(?:\[{1,8}REDACTED\]+[A-Za-z0-9_-]{0,256}|",
+        r"[A-Za-z0-9_-]{1,64}(?:/|%2[fF]|%252[fF])",
+        r"[A-Za-z0-9_-]{1,64}(?:/|%2[fF]|%252[fF])",
+        r"[A-Za-z0-9_-]{1,256})",
+    ),
     re.IGNORECASE,
 )
 
@@ -447,6 +474,25 @@ def _find_uri_span_end(
     return end
 
 
+def _redacted_marker_prefix_end(text: str, start: int, *, allow_leading_slashes: bool = False) -> int:
+    """If text[start:] begins with (optional slashes and) '[+REDACTED]+', return index after closing ']' run."""
+    n = len(text)
+    i = start
+    if allow_leading_slashes:
+        while i < n and text[i] == "/":
+            i += 1
+    if i >= n or text[i] != "[":
+        return -1
+    while i < n and text[i] == "[":
+        i += 1
+    if not text.startswith("REDACTED]", i):
+        return -1
+    i += len("REDACTED]")
+    while i < n and text[i] == "]":
+        i += 1
+    return i
+
+
 def _redact_scheme_uris(
     text: str,
     scheme_re: re.Pattern[str],
@@ -457,8 +503,18 @@ def _redact_scheme_uris(
 ) -> str:
     at_low = tuple(a.lower() for a in at_tokens)
     text_low = text.lower()
-    if not any(tok in text_low for tok in at_low):
+    # Precompute next candidate offset per '@' token; drop absent tokens immediately (strict O(N)).
+    active_at: list[str] = []
+    at_next: list[int] = []
+    for tok in at_low:
+        pos = text_low.find(tok, 0)
+        if pos != -1:
+            active_at.append(tok)
+            at_next.append(pos)
+    if not at_next:
         return text
+    next_at_pos = min(at_next)
+    single_at = active_at[0] if len(active_at) == 1 else ""
 
     matches = list(scheme_re.finditer(text))
     if not matches:
@@ -470,6 +526,7 @@ def _redact_scheme_uris(
     idx = 0
     m_count = len(matches)
     slash_low = tuple(s.lower() for s in slash_tokens)
+    single_slash = slash_low[0] if len(slash_low) == 1 else ""
     colon_toks = (":", "%3a", "%253a") if encoded_stops else (":",)
 
     def _find_first(hay_low: str, toks: tuple[str, ...], start_off: int = 0) -> tuple[int, int]:
@@ -482,7 +539,7 @@ def _redact_scheme_uris(
                 best_len = len(tok)
         return best_pos, best_len
 
-    def _find_last(hay_low: str, toks: tuple[str, ...], end_off: int) -> int:
+    def _find_last(hay_low: str, toks: list[str], end_off: int) -> int:
         best_pos = -1
         for tok in toks:
             pos = hay_low.rfind(tok, 0, end_off)
@@ -490,20 +547,28 @@ def _redact_scheme_uris(
                 best_pos = pos
         return best_pos
 
-    # Precompute next candidate '@' offset via fast C-level str.find.
-    first_at_all, _ = _find_first(text_low, at_low, 0)
-    next_at_pos = first_at_all
-
     while idx < m_count:
         m = matches[idx]
         if m.start() < cursor:
             idx += 1
             continue
         auth_start = m.end()
-        if next_at_pos != -1 and next_at_pos < auth_start:
-            next_at_pos, _ = _find_first(text_low, at_low, auth_start)
-            if next_at_pos == -1:
-                break
+        if next_at_pos < auth_start:
+            if single_at:
+                next_at_pos = text_low.find(single_at, auth_start)
+                if next_at_pos == -1:
+                    break
+            else:
+                next_at_pos = -1
+                for t_i, tok in enumerate(active_at):
+                    cached = at_next[t_i]
+                    if cached != -1 and cached < auth_start:
+                        cached = text_low.find(tok, auth_start)
+                        at_next[t_i] = cached
+                    if cached != -1 and (next_at_pos == -1 or cached < next_at_pos):
+                        next_at_pos = cached
+                if next_at_pos == -1:
+                    break
 
         hard_limit = n
         if idx + 1 < m_count:
@@ -523,7 +588,7 @@ def _redact_scheme_uris(
                             break
                     if matched_slash:
                         continue
-                    for at in at_low:
+                    for at in active_at:
                         if nxt_after.startswith(at, pos_check):
                             is_scheme_before_at = True
                             break
@@ -545,12 +610,16 @@ def _redact_scheme_uris(
         span_low = text_low[auth_start:span_end]
         at_pos = next_at_pos - auth_start
 
-        slash_pos, slash_len = _find_first(span_low, slash_low)
+        if single_slash:
+            slash_pos = span_low.find(single_slash)
+            slash_len = 1 if slash_pos != -1 else 0
+        else:
+            slash_pos, slash_len = _find_first(span_low, slash_low)
         redact_end = -1
         if slash_pos == -1 or at_pos < slash_pos:
             # Standard authority userinfo, including '@' inside passwords and user:pw@/
             limit = len(span_low) if slash_pos == -1 else slash_pos
-            last_at = _find_last(span_low, at_low, limit)
+            last_at = span_low.rfind(single_at, 0, limit) if single_at else _find_last(span_low, active_at, limit)
             if last_at != -1:
                 redact_end = auth_start + last_at
         else:
@@ -574,14 +643,19 @@ def _redact_scheme_uris(
                     if adv == 0:
                         break
                     scan += adv
-                after_slashes_is_at = any(span_low.startswith(at, scan) for at in at_low)
+                after_slashes_is_at = any(span_low.startswith(at, scan) for at in active_at)
                 if pw_prefix == "" and after_slashes_is_at:
                     redact_end = auth_start + scan
                 elif not _is_valid_port_digits(pw_prefix):
                     # Non-port text after colon followed by slash and '@' before span end
-                    next_slash, _ns_len = _find_first(span_low, slash_low, at_pos + 1)
+                    if single_slash:
+                        next_slash = span_low.find(single_slash, at_pos + 1)
+                    else:
+                        next_slash, _ns_len = _find_first(span_low, slash_low, at_pos + 1)
                     limit = len(span_low) if next_slash == -1 else next_slash
-                    last_at = _find_last(span_low, at_low, limit)
+                    last_at = (
+                        span_low.rfind(single_at, 0, limit) if single_at else _find_last(span_low, active_at, limit)
+                    )
                     if last_at != -1 and slash_len > 0:
                         redact_end = auth_start + last_at
 
@@ -592,6 +666,8 @@ def _redact_scheme_uris(
             cursor = redact_end
         idx += 1
 
+    if cursor == 0:
+        return text
     parts.append(text[cursor:])
     return "".join(parts)
 
@@ -604,20 +680,21 @@ def _redact_uri_creds(text: str) -> str:
         at_tokens=("@", "%40", "%2540"),
         encoded_stops=(),
     )
-    text = _redact_scheme_uris(
-        text,
-        _PCT1_SCHEME_RE,
-        slash_tokens=("%2f", "/"),
-        at_tokens=("%40", "%2540", "@"),
-        encoded_stops=("%26", "&", "%3f", "%23"),
-    )
-    text = _redact_scheme_uris(
-        text,
-        _PCT2_SCHEME_RE,
-        slash_tokens=("%252f", "%2f", "/"),
-        at_tokens=("%2540", "%40", "@"),
-        encoded_stops=("%2526", "%26", "&", "%253f", "%2523", "%3f", "%23"),
-    )
+    if "%" in text:
+        text = _redact_scheme_uris(
+            text,
+            _PCT1_SCHEME_RE,
+            slash_tokens=("%2f", "/"),
+            at_tokens=("%40", "%2540", "@"),
+            encoded_stops=("%26", "&", "%3f", "%23"),
+        )
+        text = _redact_scheme_uris(
+            text,
+            _PCT2_SCHEME_RE,
+            slash_tokens=("%252f", "%2f", "/"),
+            at_tokens=("%2540", "%40", "@"),
+            encoded_stops=("%2526", "%26", "&", "%253f", "%2523", "%3f", "%23"),
+        )
 
     def _repl_proto_rel(match: re.Match[str]) -> str:
         userinfo = match.group(1)
@@ -631,8 +708,11 @@ def _redact_uri_creds(text: str) -> str:
             return match.group(0)
         return f"{_REDACTED}@/"
 
-    text = _PROTO_REL_CREDS_RE.sub(_repl_proto_rel, text)
-    text = _BARE_AT_SLASH_RE.sub(_repl_bare_at_slash, text)
+    if "@" in text:
+        if "//" in text:
+            text = _PROTO_REL_CREDS_RE.sub(_repl_proto_rel, text)
+        if "@/" in text:
+            text = _BARE_AT_SLASH_RE.sub(_repl_bare_at_slash, text)
     if "@" not in text and "%40" not in text.lower() and "%2540" not in text.lower():
         return text
     parts: list[str] = []
@@ -674,7 +754,7 @@ def _redact_uri_creds(text: str) -> str:
         if prefix == _REDACTED:
             continue
         has_colon = ":" in prefix or _ENC_COLON_RE.search(prefix) is not None
-        is_redacted_prefix = prefix.startswith(_REDACTED)
+        is_redacted_prefix = _redacted_marker_prefix_end(prefix, 0) != -1
         if not has_colon and not is_redacted_prefix and len(at_matches) < 2:
             continue
         parts.append(text[cursor : km.end()])
@@ -742,12 +822,11 @@ def _find_close_quote(text: str, start: int, qch: str, expected_bs: int) -> tupl
 def _consume_unquoted_value(text: str, start: int, *, single_token: bool) -> int:
     n = len(text)
     if single_token:
-        i = start
+        marker_end = _redacted_marker_prefix_end(text, start)
+        i = start if marker_end == -1 else marker_end
         while i < n:
             ch = text[i]
-            if ch in " \t\n&\"'<>(),;}\r":
-                break
-            if ch == "]" and not text[start : i + 1].startswith(_REDACTED):
+            if ch in " \t\n&\"'<>(),;}\r]":
                 break
             i += 1
         return i
@@ -770,6 +849,14 @@ def _has_encoded_boundary_before(text_low: str, pos: int) -> bool:
     return False
 
 
+def _has_encoded_query_boundary_before(text_low: str, pos: int) -> bool:
+    if pos >= 5 and text_low[pos - 5 : pos] in _PCT2_QUERY_TOKS:
+        return True
+    if pos >= 3 and text_low[pos - 3 : pos] in _PCT1_QUERY_TOKS:
+        return True
+    return False
+
+
 def _consume_kv_unquoted_value(
     text: str,
     text_low: str,
@@ -780,16 +867,15 @@ def _consume_kv_unquoted_value(
     stop_slash: bool,
 ) -> int:
     n = len(text)
-    i = start
+    marker_end = _redacted_marker_prefix_end(text, start, allow_leading_slashes=True)
+    i = start if marker_end == -1 else marker_end
     while i < n:
         ch = text[i]
-        if ch in " \t\n&\"'<>(),;}\r":
+        if ch in " \t\n&\"'<>(),;}\r]":
             break
         if stop_url_delims and ch in "?#":
             break
         if stop_slash and ch == "/":
-            break
-        if ch == "]" and not text[start : i + 1].lstrip("/").startswith(_REDACTED):
             break
         if stop_encoded and ch == "%":
             if i + 5 <= n and text_low[i : i + 5] in _PCT2_VALUE_STOPS:
@@ -859,12 +945,11 @@ def _consume_scheme_kv_value(text: str, pos: int) -> int:
     if vq:
         _, end = _find_close_quote(text, pos + len(vq), vqch, vbs)
         return end
-    i = pos
+    marker_end = _redacted_marker_prefix_end(text, pos)
+    i = pos if marker_end == -1 else marker_end
     while i < n:
         ch = text[i]
-        if ch in " \t\n,;})>\"'\\":
-            break
-        if ch == "]" and not text[pos : i + 1].startswith(_REDACTED):
+        if ch in " \t\n,;})>\"'\\]":
             break
         i += 1
     return i
@@ -876,22 +961,19 @@ def _consume_standalone_redacted_tail(text: str, pos: int, *, allow_kv_commas: b
     open_q, qch, open_bs = _match_open_quote(text, pos)
     if open_q:
         val_start = pos + len(open_q)
-        if not text.startswith(_REDACTED, val_start):
+        marker_end = _redacted_marker_prefix_end(text, val_start)
+        if marker_end == -1:
             return -1
-        i = val_start + len(_REDACTED)
-        while i < n and text[i] == "]":
-            i += 1
-        c_end, after_close = _find_close_quote(text, i, qch, open_bs)
-        if c_end != i:
+        c_end, after_close = _find_close_quote(text, marker_end, qch, open_bs)
+        if c_end != marker_end:
             return -1
         i = after_close
-    elif text.startswith(_REDACTED, pos):
-        open_bs = -1
-        i = pos + len(_REDACTED)
-        while i < n and text[i] == "]":
-            i += 1
     else:
-        return -1
+        marker_end = _redacted_marker_prefix_end(text, pos)
+        if marker_end == -1:
+            return -1
+        open_bs = -1
+        i = marker_end
 
     while i < n:
         j = i
@@ -906,8 +988,6 @@ def _consume_standalone_redacted_tail(text: str, pos: int, *, allow_kv_commas: b
                 if km is not None:
                     i = _consume_scheme_kv_value(text, km.end()) if km.end() < n else km.end()
                     continue
-            break
-        if j == i:
             break
         if ch == "\\":
             k = 0
@@ -949,7 +1029,7 @@ def _redact_standalone_redacted_schemes(text: str) -> str:
         end = _consume_standalone_redacted_tail(
             text,
             m.end(),
-            allow_kv_commas=scheme in ("digest", "aws4-hmac-sha256"),
+            allow_kv_commas=scheme in ("digest", "hawk", "aws4-hmac-sha256"),
         )
         if end != -1:
             parts.append(text[cursor : m.end()])
@@ -981,7 +1061,7 @@ def _redact_headers_and_kv(text: str) -> str:
             if m.start() < cursor:
                 continue
             header_raw = m.group(0).lower()
-            single_token = any(header_raw.startswith(h) for h in _SINGLE_TOKEN_HEADERS)
+            single_token = header_raw.startswith("x-")
             val_start = m.end()
             parts.append(text[cursor:val_start])
             open_q, qch, bs = _match_open_quote(text, val_start)
@@ -1030,12 +1110,20 @@ def _redact_headers_and_kv(text: str) -> str:
         key_low = _normalize_kv_key(m.group(1))
         if key_low in _AUTH_HEADER_NAMES:
             continue
-        if key_low not in _SECRET_KEY_EXACT and not key_low.endswith(_SECRET_KEY_SUFFIXES):
+        sep_low = m.group(3).lower()
+        enc_sep = sep_low.startswith("%")
+        is_q_key = (
+            enc_sep
+            or (m.start() > 0 and text[m.start() - 1] in "?&#;")
+            or _has_encoded_query_boundary_before(low, m.start())
+        )
+        if key_low == "key":
+            if not is_q_key:
+                continue
+        elif key_low not in _SECRET_KEY_EXACT and not key_low.endswith(_SECRET_KEY_SUFFIXES):
             continue
         val_start = m.end()
         parts.append(text[cursor:val_start])
-        sep_low = m.group(3).lower()
-        enc_sep = sep_low.startswith("%")
         enc_boundary = _has_encoded_boundary_before(low, m.start())
         is_matrix_sess = key_low in ("jsessionid", "phpsessid", "aspsessionid") or (
             m.start() > 0 and text[m.start() - 1] == ";"
@@ -1056,7 +1144,7 @@ def _redact_headers_and_kv(text: str) -> str:
                 low,
                 val_start,
                 stop_encoded=enc_sep or enc_boundary,
-                stop_url_delims=enc_sep or enc_boundary or is_matrix_sess,
+                stop_url_delims=enc_sep or enc_boundary or is_matrix_sess or is_q_key,
                 stop_slash=is_matrix_sess,
             )
             raw_val = text[val_start:val_end]
@@ -1066,10 +1154,7 @@ def _redact_headers_and_kv(text: str) -> str:
     return "".join(parts)
 
 
-def _sanitize_diag(value: object, *, max_len: int | None = None) -> str:
-    """Linear-time, idempotent diagnostic sanitizer for logs and error output."""
-    text = value if type(value) is str else str(value)
-    text = _strip_controls_keep_lf(text)
+def _redact_diag_pass(text: str) -> str:
     if "-----BEGIN " in text:
         text = _redact_pem_blocks(text)
     if "@" in text or "%" in text:
@@ -1078,22 +1163,34 @@ def _sanitize_diag(value: object, *, max_len: int | None = None) -> str:
     if ":" in text or "=" in text or "%3d" in low or "%253d" in low:
         text = _redact_headers_and_kv(text)
         low = text.lower()
-    if any(tok in low for tok in ("bearer", "basic", "digest", "aws4-hmac-sha256")):
-        text = _redact_standalone_redacted_schemes(text)
-        low = text.lower()
     if "bearer" in low:
         text = _BEARER_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     if "basic" in low:
         text = _BASIC_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     if "digest" in low:
         text = _DIGEST_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
+    if "hawk" in low:
+        text = _HAWK_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     if "aws4-hmac-sha256" in low:
         text = _SIGV4_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
+    if any(tok in low for tok in ("bearer", "basic", "digest", "hawk", "aws4-hmac-sha256")):
+        text = _redact_standalone_redacted_schemes(text)
     if "credential=" in low:
         text = _SIGV4_CRED_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}/aws4_request", text)
+    if _SLACK_HOOK_HINT in low:
+        text = _SLACK_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     text = _API_KEY_RE.sub(_REDACTED, text)
     if "[REDACTED]]" in text:
         text = _REDACTED_DOUBLE_BRACKET_RE.sub(_REDACTED, text)
+    return text
+
+
+def _sanitize_diag(value: object, *, max_len: int | None = None) -> str:
+    """Linear-time, idempotent diagnostic sanitizer for logs and error output."""
+    text = value if type(value) is str else str(value)
+    text = _strip_controls_keep_lf(text)
+    text = _redact_diag_pass(text)
+    had_lf = "\n" in text
 
     if text.isascii():
         out = _ASCII_CTRL_STRIP_RE.sub("", _ASCII_WS_TO_LF_RE.sub(" ", text).replace("\n", " ").replace("\t", " "))
@@ -1109,6 +1206,9 @@ def _sanitize_diag(value: object, *, max_len: int | None = None) -> str:
             else:
                 cleaned.append(ch)
         out = "".join(cleaned)
+    if had_lf:
+        # Re-run once after collapsing line breaks so folded headers/schemes redact cleanly on pass 1.
+        out = _redact_diag_pass(out)
     if max_len is not None and type(max_len) is int and max_len >= 0 and len(out) > max_len:
         if max_len > 3:
             return out[: max_len - 3] + "..."
