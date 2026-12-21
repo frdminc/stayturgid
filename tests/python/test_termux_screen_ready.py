@@ -1085,3 +1085,126 @@ def test_sanitizer_linear_time_under_60ms_on_stress_bombs() -> None:
         assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
         twice = mod._sanitize_diagnostic(once)
         assert twice == once, "%s is not idempotent" % name
+
+
+def test_sanitizer_closes_wave2_extra_smuggling_uri_header_and_cli_leaks() -> None:
+    sec = _join("Dyn", "Sec", "9482", "X7Q")
+    sec_lower = _join("dyn", "sec", "lower", "only")
+    red = _join("[", "REDACTED", "]")
+    dred = _join("[", "[", "REDACTED", "]", "]")
+    tred = _join("[", "[", "[", "REDACTED", "]", "]", "]")
+
+    cases: dict[str, str] = {
+        "red_smug_at_slash": _join(red, "@/", sec),
+        "red_smug_at_slash_uri": _join("https://", red, "@/", sec, "@example.com/a"),
+        "red_smug_colon_slash": _join(red, ":/", sec),
+        "red_smug_colon_slash_uri": _join("https://", red, ":/", sec, "@example.com/a"),
+        "red_smug_slash": _join(red, "/", sec),
+        "red_smug_slash_uri": _join("https://", red, "/", sec, "@example.com/a"),
+        "red_smug_pct_slash": _join(red, "%2F", sec),
+        "red_smug_tok_sp": _join("token", "=", red, " ", sec),
+        "red_smug_tok_sp_uri": _join("https://example.com/a?", "token", "=", red, " ", sec, "&ok=1"),
+        "dbl_bracket_red_sp": _join(dred, " ", sec),
+        "dbl_bracket_bearer": _join("Bearer ", dred, " ", sec),
+        "dbl_bracket_bearer_midline": _join("log Authorization: Bearer ", dred, " ", sec),
+        "dbl_bracket3_bearer": _join("Bearer ", tred, " ", sec),
+        "bearer_red_smug_tok": _join("Bearer ", red, "tok ", sec),
+        "bearer_red_smug_clean_sp": _join("Bearer ", red, " ", sec),
+        "bearer_red_red_smug": _join("Bearer ", red, " ", red, " ", sec),
+        "dbl_bracket_basic": _join("Basic ", dred, " ", sec),
+        "dbl_bracket_digest": _join("Digest ", dred, " ", sec),
+        "dbl_slash_red_sp": _join("// ", red, " ", sec),
+        "dbl_slash_red_sp2": _join("//", red, " ", sec),
+        "eq_dbl_slash_red_sp": _join("token", "=// ", red, " ", sec),
+        "eq_dbl_slash_red_red_sp": _join("token", "=// ", red, " ", red, " ", sec),
+        "slash_only_pw_colon_1": _join("https://:/", sec, "@example.com"),
+        "slash_only_pw_colon_2": _join(":/", sec, "@example.com"),
+        "slash_only_pw_colon_3": _join(":", sec, "@example.com"),
+        "slash_only_pw_empty_1": _join("/:", sec, "@"),
+        "slash_only_pw_empty_2": _join("///", sec, "@example.com"),
+        "slash_only_pw_empty_3": _join("/", sec, ":@example.com"),
+        "slash_only_pw_empty_pct": _join("http%3A%2F%2F%2F", sec, "%40example.com"),
+        "at_slash_bare_uri": _join("https://", "alice", "@/", sec, "@example.com/a"),
+        "at_slash_bare_pct_uri": _join("https%3A%2F%2F", "alice", "%40%2F", sec, "%40example.com%2Fa"),
+        "at_slash_bare_pct2_uri": _join("https%253A%252F%252F", "alice", "%2540%252F", sec, "%2540example.com%252Fa"),
+        "at_slash_bare_raw": _join("alice", "@/", sec, "@example.com/a"),
+        "hdr_api_key_nocolon": _join("API", "-", "Key ", sec),
+        "hdr_api_key_nocolon_sp": _join("API", " ", "Key ", sec),
+        "hdr_x_api_key_nocolon": _join("X-", "API-", "Key ", sec),
+        "hdr_x_api_key_nocolon_curl": _join("curl -H '", "X-", "API-", "Key ", sec, "' https://example.com"),
+        "eq_dbl_bracket_red_red": _join("token", "=", dred, " ", red, " ", sec),
+        "eq_dbl_slash_red_sp_red": _join("token", "=// ", red, " ", sec, " ", red),
+        "dbl_slash_eq_red_sp": _join("//=", red, " ", sec),
+        "dbl_slash_eq_sp_red_sp": _join("//= ", red, " ", sec),
+        "bearer_chain_3": _join("Bearer ", red, " ", red, " ", red, " ", sec),
+        "cli_bearer_dbl_brack": _join("curl --", "bearer ", dred, " ", sec, " https://example.com"),
+        "cli_bearer_eq_dbl_brack": _join("curl --", "bearer=", dred, " ", sec, " https://example.com"),
+        "cli_bearer_dbl_slash_red": _join("curl --", "bearer // ", red, " ", sec, " https://example.com"),
+        "cli_bearer_dbl_slash_red_red": _join("curl --", "bearer // ", red, " ", red, " ", sec, " https://example.com"),
+        "cli_u_dbl_brack_quoted_url": _join(
+            'python -u "script.py"; curl -', "u ", dred, " ", sec, ' "https://example.com"'
+        ),
+        "red_smug_tok_sp_lower": _join("token", "=", red, " ", sec_lower),
+    }
+
+    for name, raw in cases.items():
+        out = _assert_sanitized_and_idempotent(raw, [sec, sec_lower])
+        assert red in out, "%s missing marker: %r" % (name, out)
+        assert "[[" not in out and "]]" not in out, "%s left nested brackets: %r" % (name, out)
+
+    # Trailing URLs on CLI bearer flags are preserved without breaking idempotency.
+    cli_url = _join("curl --", "bearer=", dred, " ", sec, " https://example.com")
+    assert _assert_sanitized_and_idempotent(cli_url, [sec]) == "curl --bearer=[REDACTED] https://example.com"
+
+
+def test_sanitizer_redacts_short_slack_webhooks_and_preserves_benign_strings() -> None:
+    slack_short = _join("https://", "hooks.", "slack.com/", "services/", "T000AAA", "/B000BBB", "/XxYyZz", "123456")
+    slack_wf_short = _join(
+        "https://", "hooks.", "slack.com/", "workflows/", "T000AAA", "/A000BBB", "/12345678", "/XxYyZz", "123456"
+    )
+    slack_std = _join(
+        "https://", "hooks.", "slack.com/", "services/", "T01234567", "/B01234567", "/AaBbCcDd", "EeFf1122", "33445566"
+    )
+    for wh, marker in (
+        (slack_short, "XxYyZz123456"),
+        (slack_wf_short, "XxYyZz123456"),
+        (slack_std, "AaBbCcDdEeFf112233445566"),
+    ):
+        out = _assert_sanitized_and_idempotent("notify " + wh, [marker, "T000AAA", "T01234567"])
+        assert "[REDACTED]" in out
+
+    benign_cases = [
+        "https://hooks.slack.com/services/docs",
+        "https://hooks.slack.com/services/T123/B456/short",
+        "the api key is missing",
+        "API key required for access",
+        "see API-Key header docs",
+        "https://example.com/app;jsessionid=[REDACTED]/home?page=1",
+        "token=[REDACTED] status=ok",
+        "curl --bearer [REDACTED] https://example.com",
+        "curl --bearer=[REDACTED] https://example.com",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+    ]
+    for benign in benign_cases:
+        assert _assert_sanitized_and_idempotent(benign) == benign
+
+
+def test_sanitizer_wave2_linear_time_stress_bombs() -> None:
+    bombs: dict[str, str] = {
+        "https_ats_sp_4k": "https://" + ("@ " * 4000),
+        "https_ats_sp_8k": "https://" + ("@ " * 8000),
+        "https_ats_sp_16k": "https://" + ("@ " * 16000),
+        "50k_red_smug_sp": _join("[", "REDACTED", "] ") * 4500,
+        "eq_red_close_50k": _join("token", "=[", "REDACTED") + ("]" * 50000),
+        "50k_tok_dbl_brack": _join("token", "=") + ("[" * 25000) + "REDACTED" + ("]" * 25000),
+        "50k_api_key_sp": _join("api  ", "key ") * 5500,
+        "enc2_https_bare_at_100k": "https%253A%252F%252F" + ("@" * 100000),
+    }
+    for name, payload in bombs.items():
+        t0 = time.perf_counter()
+        once = mod._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
+        twice = mod._sanitize_diagnostic(once)
+        assert twice == once, "%s is not idempotent" % name
