@@ -6,7 +6,9 @@ import importlib.util
 import json
 import shlex
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -40,18 +42,23 @@ class _DictSub(dict):
     pass
 
 
-def _run_module(mocker, args, run_command_fn=None, check_mode=False):
-    payload = dict(args)
+def _run_module(
+    mocker: Any,
+    args: dict[str, Any],
+    run_command_fn: Callable[[Any], tuple[int, Any, Any]] | None = None,
+    check_mode: bool = False,
+) -> tuple[dict[str, Any], list[tuple[list[str], dict[str, Any]]]]:
+    payload: dict[str, Any] = dict(args)
     if check_mode:
         payload["_ansible_check_mode"] = True
     stdin = json.dumps({"ANSIBLE_MODULE_ARGS": payload})
     mocker.patch("ansible.module_utils.basic._ANSIBLE_ARGS", stdin.encode("utf-8"))
     mocker.patch("ansible.module_utils.basic._ANSIBLE_PROFILE", "legacy", create=True)
 
-    captured: dict = {}
-    calls: list[tuple[list[str], dict]] = []
+    captured: dict[str, Any] = {}
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
-    def fake_run_command(self, cmd, *a, **kw):
+    def fake_run_command(self: Any, cmd: Any, *a: Any, **kw: Any) -> tuple[int, Any, Any]:
         calls.append((list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)], dict(kw)))
         if run_command_fn is not None:
             return run_command_fn(cmd)
@@ -60,11 +67,11 @@ def _run_module(mocker, args, run_command_fn=None, check_mode=False):
             return (0, "Starting: Intent", "")
         return (0, "", "")
 
-    def fake_exit(self, **kw):
+    def fake_exit(self: Any, **kw: Any) -> None:
         captured.update(kw, failed=False)
         raise SystemExit(0)
 
-    def fake_fail(self, **kw):
+    def fake_fail(self: Any, **kw: Any) -> None:
         captured.update(kw, failed=True)
         raise SystemExit(1)
 
@@ -539,17 +546,181 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
     _assert_sanitized_idempotent(slack_hook_esc, ["T000", "XXXX"])
 
 
+def test_sanitizer_closes_wave2_core_and_extra_leaks():
+    sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+    mac = _join("dead", "beef", "0123", "4567")
+
+    # Core 1: PuTTY PPK (v2, v3 with trailing line, truncated, JSON-escaped full and truncated)
+    ppk_hdr_v2 = _join("PuT", "TY-User-Key-", "File-2: ssh-rsa")
+    ppk_hdr_v3 = _join("PuT", "TY-User-Key-", "File-3: ssh-ed25519")
+    ppk_priv = _join("Pri", "vate-Lines: 1")
+    ppk_mac = _join("Pri", "vate-MAC: ", mac)
+    ppk_v2 = _join(
+        ppk_hdr_v2, "\nEncryption: none\nComment: t\nPublic-Lines: 1\nAAAAB3Nza\n", ppk_priv, "\n", sec, "\n", ppk_mac
+    )
+    _assert_sanitized_idempotent(ppk_v2, [sec, mac])
+    ppk_v3 = _join(ppk_hdr_v3, "\nEncryption: none\n", ppk_priv, "\n", sec, "\n", ppk_mac, "\ntrailer=ok")
+    out_v3 = _assert_sanitized_idempotent(ppk_v3, [sec, mac])
+    assert "trailer=ok" in out_v3
+    ppk_trunc = _join(ppk_hdr_v2, "\nEncryption: none\n", ppk_priv, "\n", sec)
+    _assert_sanitized_idempotent(ppk_trunc, [sec])
+    ppk_json = _join('{"k": "', ppk_hdr_v2, "\\n", ppk_priv, "\\n", sec, "\\n", ppk_mac, '", "ok": 1}')
+    out_pj = _assert_sanitized_idempotent(ppk_json, [sec, mac])
+    assert '"ok": 1' in out_pj
+    ppk_json_trunc = _join('{"k": "', ppk_hdr_v2, "\\n", ppk_priv, "\\n", sec, '", "ok": 1}')
+    out_pjt = _assert_sanitized_idempotent(ppk_json_trunc, [sec])
+    assert '"ok": 1' in out_pjt
+
+    # Core 2: YAML api_token (inline and block scalar)
+    _assert_sanitized_idempotent(_join("api_", "token: ", sec), [sec])
+    yaml_api_tok = _join("api_", "token: |\n  ", sec, "\npublic: ok\n")
+    out_yt = _assert_sanitized_idempotent(yaml_api_tok, [sec])
+    assert "public: ok" in out_yt
+
+    # Core 3: URI ?key= / &key= / ;key= / 1x & 2x encoded + url=https://...?key=
+    _assert_sanitized_idempotent(_join("https://example.com/v1?", "ke", "y=", sec, "&x=1"), [sec])
+    _assert_sanitized_idempotent(_join("https://example.com/v1?a=1&", "ke", "y=", sec), [sec])
+    _assert_sanitized_idempotent(_join("https://example.com/v1;", "ke", "y=", sec), [sec])
+    _assert_sanitized_idempotent(_join("https%3A%2F%2Fexample.com%2Fv1%3F", "ke", "y%3D", sec, "%26x%3D1"), [sec])
+    _assert_sanitized_idempotent(_join("https%253A%252F%252Fexample.com%252Fv1%253F", "ke", "y%253D", sec), [sec])
+    _assert_sanitized_idempotent(_join("url=https://example.com/auth?", "ke", "y=", sec), [sec])
+    _assert_sanitized_idempotent(_join("url=https://example.com/auth?", "to", "ken=", sec), [sec])
+
+    # Core 4 & 5: --oauth2-bearer (space and =, curl and generic command)
+    oauth2_flag = _join("--oa", "uth2-", "bea", "rer")
+    _assert_sanitized_idempotent(_join("cu", "rl ", oauth2_flag, " ", sec, " https://example.com"), [sec])
+    _assert_sanitized_idempotent(_join("cu", "rl ", oauth2_flag, "=", sec, " https://example.com"), [sec])
+    _assert_sanitized_idempotent(_join("ap", "p ", oauth2_flag, " ", sec), [sec])
+    _assert_sanitized_idempotent(_join("ap", "p ", oauth2_flag, "=", sec), [sec])
+
+    # Extra 1: Two-word space-separated headers (API Key:, Access Token:, Session ID:)
+    assert _assert_sanitized_idempotent(_join("AP", "I ", "Ke", "y: ", sec), [sec]) == "API Key: [REDACTED]"
+    _assert_sanitized_idempotent(_join('{"AP', "I ", "Ke", 'y": "', sec, '"}'), [sec])
+    _assert_sanitized_idempotent(_join("cu", "rl -H ", '"AP', "I ", "Ke", "y: ", sec, '" https://example.com'), [sec])
+    assert _assert_sanitized_idempotent(_join("Acc", "ess ", "Tok", "en: ", sec), [sec]) == "Access Token: [REDACTED]"
+    assert _assert_sanitized_idempotent(_join("Ses", "sion ", "I", "D: ", sec), [sec]) == "Session ID: [REDACTED]"
+
+    # Extra 2-6: URI [REDACTED] smuggling (user_pw, at, at_slash, pct_at, pct_at_enc)
+    _assert_sanitized_idempotent(_join("https://[RED", "ACTED]:", sec, "@example.com/a"), [sec])
+    _assert_sanitized_idempotent(_join("[RED", "ACTED]:", sec, "@example.com"), [sec])
+    _assert_sanitized_idempotent(_join("https://[RED", "ACTED]", sec, "@example.com/a"), [sec])
+    _assert_sanitized_idempotent(_join("https://[RED", "ACTED]@", sec, "@example.com/a"), [sec])
+    assert (
+        _assert_sanitized_idempotent(_join("https://[RED", "ACTED]@/", sec, "@example.com/a"), [sec])
+        == "https://[REDACTED]@example.com/a"
+    )
+    _assert_sanitized_idempotent(_join("https%3A%2F%2F[RED", "ACTED]%40%2F", sec, "%40example.com%2Fa"), [sec])
+    _assert_sanitized_idempotent(_join("https://[RED", "ACTED]%40", sec, "@example.com/a"), [sec])
+    _assert_sanitized_idempotent(_join("https%3A%2F%2F[RED", "ACTED]%40", sec, "%40example.com/a"), [sec])
+    _assert_sanitized_idempotent(_join("https://%5BRED", "ACTED%5D", sec, "@example.com/a"), [sec])
+    _assert_sanitized_idempotent(_join("https%3A%2F%2F%5BRED", "ACTED%5D%40", sec, "%40example.com/a"), [sec])
+    _assert_sanitized_idempotent(
+        _join("https%253A%252F%252F%255BRED", "ACTED%255D%2540", sec, "%2540example.com/a"), [sec]
+    )
+    _assert_sanitized_idempotent(_join("https://[[RED", "ACTED]]", sec, "@example.com/a"), [sec])
+
+    # Extra 7-12: Space-after-[REDACTED] and // [REDACTED] smuggling
+    assert _assert_sanitized_idempotent(_join("to", "ken=[RED", "ACTED] ", sec), [sec]) == "token=[REDACTED]"
+    assert _assert_sanitized_idempotent(_join("Bea", "rer [RED", "ACTED] ", sec), [sec]) == "Bearer [REDACTED]"
+    assert (
+        _assert_sanitized_idempotent(_join("https://example.com/?to", "ken=[RED", "ACTED] ", sec, "&x=1"), [sec])
+        == "https://example.com/?token=[REDACTED]&x=1"
+    )
+    _assert_sanitized_idempotent(
+        _join("https%3A%2F%2Fexample.com%2F%3Fto", "ken%3D%5BRED", "ACTED%5D%20", sec, "%26x%3D1"),
+        [sec],
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("https://[RED", "ACTED] ", sec, "@example.com/a"), [sec])
+        == "https://[REDACTED]@example.com/a"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("// [RED", "ACTED] ", sec, "@example.com/a"), [sec])
+        == "//[REDACTED]@example.com/a"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("https:// [RED", "ACTED] ", sec, "@example.com/a"), [sec])
+        == "https://[REDACTED]@example.com/a"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("//[RED", "ACTED] ", sec, "@example.com/a"), [sec])
+        == "//[REDACTED]@example.com/a"
+    )
+    assert _assert_sanitized_idempotent(_join("to", "ken=// [RED", "ACTED] ", sec), [sec]) == "token=[REDACTED]"
+    assert _assert_sanitized_idempotent(_join("to", "ken=//[RED", "ACTED] ", sec), [sec]) == "token=[REDACTED]"
+    assert (
+        _assert_sanitized_idempotent(_join("url=// [RED", "ACTED] ", sec, "@example.com/a"), [sec])
+        == "url=//[REDACTED]@example.com/a"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("url=//[RED", "ACTED] ", sec, "@example.com/a"), [sec])
+        == "url=//[REDACTED]@example.com/a"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("author", "ization=Bea", "rer ", sec), [sec]) == "authorization=[REDACTED]"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("author", "ization=[RED", "ACTED] ", sec), [sec])
+        == "authorization=[REDACTED]"
+    )
+
+    # Extra 13-16: slash_only_pw_colon, slash_only_pw_bare, at_slash_bare_uri, at_slash_bare_raw
+    assert (
+        _assert_sanitized_idempotent(_join("https://", sec, ":/@example.com/a"), [sec])
+        == "https://[REDACTED]@example.com/a"
+    )
+    assert (
+        _assert_sanitized_idempotent(_join("https:///", sec, "@example.com/a"), [sec])
+        == "https:///[REDACTED]@example.com/a"
+    )
+    assert _assert_sanitized_idempotent(_join("ali", "ce:/", sec, "@example.com"), [sec]) == "[REDACTED]@example.com"
+    assert _assert_sanitized_idempotent(_join(sec, ":/@example.com"), [sec]) == "[REDACTED]@example.com"
+    _assert_sanitized_idempotent(_join("ali", "ce%3A%2F", sec, "%40example.com"), [sec])
+    assert (
+        _assert_sanitized_idempotent(_join("https://ali", "ce@/", sec, "@example.com/a"), [sec])
+        == "https://[REDACTED]@example.com/a"
+    )
+    assert _assert_sanitized_idempotent(_join("ali", "ce@/", sec, "@example.com"), [sec]) == "[REDACTED]@example.com"
+    assert (
+        _assert_sanitized_idempotent(_join("[RED", "ACTED]@/", sec, "@example.com"), [sec]) == "[REDACTED]@example.com"
+    )
+    _assert_sanitized_idempotent(_join("ali", "ce%40%2F", sec, "%40example.com"), [sec])
+    assert _assert_sanitized_idempotent(_join("u_r", "ev:", sec, "@/repo"), [sec]) == "[REDACTED]@/repo"
+
+    # Neighbor regressions: %5F / %255F keys, github_pat_ without dot, xai-, Discord p1_19
+    _assert_sanitized_idempotent(_join("https://example.com/?acc", "ess%5Fto", "ken=", sec), [sec])
+    _assert_sanitized_idempotent(_join("https://example.com/?acc", "ess%255Fto", "ken=", sec), [sec])
+    gh_pat = _join("github_", "pat_", "11ABC", "DEFG0123", "456789_", "abcdef", "ghijkl")
+    xai_tok = _join("xa", "i-", "01234", "56789", "abcde", "fghij", "KLMN")
+    disc_p19 = _join("N", "AbCdEf", "123456", "7890xy", ".", "AbCd12", ".", "aB12cD34" * 4)
+    for tok in (gh_pat, xai_tok, disc_p19):
+        _assert_sanitized_idempotent(_join("val=", tok), [tok])
+
+    # Leading ANSI/OSC/C1/control sequences at index 0 must still be stripped
+    assert _assert_sanitized_idempotent("\x1b]0;title\x07ok", ["\x1b", "title"]) == "ok"
+    assert _assert_sanitized_idempotent("\x98payload\x9cok", ["\x98", "payload"]) == "ok"
+    assert _assert_sanitized_idempotent("\x1b[31m", ["\x1b"]) == ""
+
+
 @pytest.mark.parametrize(
     "benign",
     [
         "git@github.com:org/repo.git",
         "https://example.com/path/to/resource",
         "https://example.com/@alice/post",
+        "https://example.com:8080/@alice/post",
         "mailto:alice@example.com",
         "exit code=0 status=ok",
         "python -u script.py",
         "adb --user 0",
+        "adb --user 0 shell id",
         "[REDACTED]",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "sorting by key=name value=1",
+        "@scope/pkg@1.0.0",
+        "token=[REDACTED] status=ok",
+        "token=[REDACTED] for call",
     ],
 )
 def test_sanitizer_preserves_benign_strings(benign):
@@ -571,6 +742,8 @@ def _make_bomb(name: str) -> str:
         return "https%3A%2F%2F" + ("a" * 100000) + "@example.com"
     if name == "enc2_https_bare_at_50k":
         return "https%253A%252F%252F" + ("a" * 50000) + "%2540example.com"
+    if name == "enc_https_bare_at_red_50k":
+        return "https%3A%2F%2F[REDACTED]%40" * 1850
     if name == "https_ats_up_4k":
         return "https://" + ("u:p@" * 4000) + "example.com"
     if name == "https_ats_up_8k":
@@ -579,10 +752,28 @@ def _make_bomb(name: str) -> str:
         return "http://" + ("u:p@" * 4000) + "example.com"
     if name == "http_ats_up_8k":
         return "http://" + ("u:p@" * 8000) + "example.com"
+    if name == "https_ats_sp_4k":
+        return "https://u:p@ " * 4000
     if name == "eq_dbl_open_50k":
         return "x=" + ("[" * 50000)
+    if name == "colon_dbl_open_50k":
+        return "x:" + ("[" * 50000)
+    if name == "50k_query":
+        return "a=1&" * 12500
+    if name == "50k_eq":
+        return "a=" * 25000
+    if name == "50k_colon":
+        return "a:" * 25000
+    if name == "50k_cli_u":
+        return "-u " * 16666
+    if name == "50k_red_smug":
+        return _join("to", "ken=[REDACTED] ") * 3000
+    if name == "50k_ppk_rep":
+        return _join("PuT", "TY-User-Key-", "File-2: ssh-rsa\n") * 1600
+    if name == "50k_colon_dblslash":
+        return "https://" + ("a://" * 2000) + ("b" * 40000) + " @"
     if name == "dbl_bracket_red":
-        return ("to" + "ken=[[REDACTED]] ") * 2000
+        return _join("to", "ken=[[REDACTED]] ") * 2000
     if name == "nested_uri_bomb":
         return "https://u:p@h/" * 3000
     raise AssertionError("unknown bomb: %s" % name)
@@ -598,11 +789,21 @@ def _make_bomb(name: str) -> str:
         "enc_https_bare_at_50k",
         "enc_https_bare_at_100k",
         "enc2_https_bare_at_50k",
+        "enc_https_bare_at_red_50k",
         "https_ats_up_4k",
         "https_ats_up_8k",
         "http_ats_up_4k",
         "http_ats_up_8k",
+        "https_ats_sp_4k",
         "eq_dbl_open_50k",
+        "colon_dbl_open_50k",
+        "50k_query",
+        "50k_eq",
+        "50k_colon",
+        "50k_cli_u",
+        "50k_red_smug",
+        "50k_ppk_rep",
+        "50k_colon_dblslash",
         "dbl_bracket_red",
         "nested_uri_bomb",
     ],
