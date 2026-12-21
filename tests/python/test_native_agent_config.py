@@ -628,6 +628,54 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
             assert needle not in once, f"leaked {needle!r} in {once!r}"
 
 
+def test_sanitizer_redacts_bare_token_prefixes_without_extra_triggers():
+    tok_gh_pat = _join("git", "hub_", "pat_", "11", "A" * 22, "_", "B" * 24)
+    assert "." not in tok_gh_pat
+    assert "gh" not in tok_gh_pat
+    assert mod._sanitize_diagnostic(tok_gh_pat) == "[REDACTED]"
+    assert mod._sanitize_diagnostic(f"val={tok_gh_pat}") == "val=[REDACTED]"
+
+    bare_tokens = [
+        tok_gh_pat,
+        _join("ey", "J", "hbGciOiJIUzI1NiJ9", ".ey", "J", "zdWIiOiIxMjM0NTYifQ", ".sig", "12345678"),
+        _join("xo", "xb-", "1234567890", "-", "a" * 12),
+        _join("gh", "p_", "A" * 28),
+        _join("AI", "za", "0" * 28),
+        _join("ya", "29.", "0" * 28),
+        _join("AK", "IA", "0123456789ABCDEF"),
+        _join("AS", "IA", "0123456789ABCDEF"),
+        _join("AG", "PA", "0123456789ABCDEF"),
+        _join("AI", "DA", "0123456789ABCDEF"),
+        _join("AR", "OA", "0123456789ABCDEF"),
+        _join("AI", "PA", "0123456789ABCDEF"),
+        _join("AN", "PA", "0123456789ABCDEF"),
+        _join("AN", "VA", "0123456789ABCDEF"),
+        _join("sk", "_li", "ve_", "A" * 20),
+        _join("rk", "_te", "st_", "B" * 20),
+        _join("pk", "_li", "ve_", "C" * 20),
+        _join("sk", "-pr", "oj-", "D" * 24),
+        _join("sk", "-an", "t-", "E" * 24),
+        _join("sk", "-", "F" * 24),
+        _join("gl", "pat-", "B" * 22),
+        _join("S", "G.", "A" * 18, ".", "B" * 18),
+        _join("np", "m_", "A" * 24),
+        _join("py", "pi-", "A" * 24),
+        _join("h", "f_", "A" * 24),
+        _join("mf", "a.", "Q" * 24),
+        _join("M", "a" * 18, ".Gh78_9.", "W" * 32),
+        _join("1234", "5678", ":A", "A", "A" * 32),
+        _join("ts", "key-", "auth-", "A" * 16),
+        _join("lin", "_ap", "i_", "A" * 24),
+        _join("dop", "_v", "1_", "a" * 64),
+        _join("sb", "p_", "b" * 40),
+    ]
+    for tok in bare_tokens:
+        once = mod._sanitize_diagnostic(tok)
+        twice = mod._sanitize_diagnostic(once)
+        assert once == "[REDACTED]", f"bare token leaked: {tok!r} -> {once!r}"
+        assert twice == once
+
+
 def test_sanitizer_cli_separator_tracking_across_commands():
     user = _join("ali", "ceU", "ser")
     pw = _join("s3cr", "3tP", "ass99")

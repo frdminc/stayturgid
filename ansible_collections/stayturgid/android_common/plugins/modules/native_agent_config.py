@@ -1865,6 +1865,7 @@ def _redact_token_prefixes(text: str) -> str:
         "eyJ" in text
         or "xox" in text
         or "gh" in text
+        or "github_pat_" in text
         or "AIza" in text
         or "ya29." in text
         or "sk" in text
