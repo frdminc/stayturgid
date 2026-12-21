@@ -318,25 +318,59 @@ def test_validate_port_rejects_invalid(bad_port):
 
 
 def test_validate_int_and_timeout():
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
     assert lc.validate_int("42", min_value=0, max_value=100) == 42
     assert lc.validate_int(-5, min_value=-10, max_value=0) == -5
     for bad in (True, False, "\u0661", "1 ", "1.0", "1\x00"):
         with pytest.raises(ValueError):
             lc.validate_int(bad)
     assert lc.validate_timeout(None) == lc.DEFAULT_COMMAND_TIMEOUT
+    assert lc.validate_timeout(5) == 5
     assert lc.validate_timeout(1.5) == 1.5
-    for bad_t in (True, False, 0, -1, float("nan"), float("inf"), lc.MAX_COMMAND_TIMEOUT + 1, "5"):
+    for bad_t in (
+        True,
+        False,
+        _IntSub(5),
+        _FloatSub(1.5),
+        0,
+        -1,
+        10**400,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        lc.MAX_COMMAND_TIMEOUT + 1,
+        "5",
+    ):
         with pytest.raises(ValueError):
             lc.validate_timeout(bad_t)
 
 
 def test_validate_home_dir(tmp_path, monkeypatch):
+    class _StrSub(str):
+        pass
+
     assert lc.validate_home_dir(str(tmp_path)) == str(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     assert lc.validate_home_dir() == str(tmp_path)
-    for bad_home in ("", "relative/dir", "-/opt/bad", "/opt/../etc", "/opt/a\x00b", "/opt/a\nb", "/opt/a\u202eb"):
+    for bad_home in (
+        "",
+        "relative/dir",
+        "-/opt/bad",
+        "/opt/../etc",
+        "/opt/a\x00b",
+        "/opt/a\nb",
+        "/opt/a\u202eb",
+        _StrSub(str(tmp_path)),
+    ):
         with pytest.raises(ValueError):
             lc.validate_home_dir(bad_home)
+    with pytest.raises(ValueError):
+        lc._validate_env({"HOME": _StrSub(str(tmp_path))})
     monkeypatch.delenv("HOME", raising=False)
     with pytest.raises(ValueError):
         lc.validate_home_dir()
@@ -436,6 +470,8 @@ def test_parse_json_strict_valid_and_rejections():
     parsed = lc.parse_json_strict('{"ok": true, "n": 42, "arr": [1, "a\\"b", null]}')
     assert parsed == {"ok": True, "n": 42, "arr": [1, 'a"b', None]}
     assert lc.parse_json_strict(b'{"k": "v"}') == {"k": "v"}
+    assert lc.parse_json_strict('{"e": "\\uD83D\\uDE00"}') == {"e": "\U0001f600"}
+    assert lc.parse_json_strict('{"lit": "\\\\uD800"}') == {"lit": "\\uD800"}
 
     for bad_json in (
         '{"a": 1, "a": 2}',
@@ -445,6 +481,16 @@ def test_parse_json_strict_valid_and_rejections():
         '{"v": -Infinity}',
         '{"s": "bad\x01ctrl"}',
         '{"s": "unterminated}',
+        '{"s": "trail\\"}',
+        '{"s": "\\uD800"}',
+        '{"s": "\\uDBFF"}',
+        '{"s": "\\uDC00"}',
+        '{"s": "\\uDFFF"}',
+        '{"s": "\\uD800\\u0041"}',
+        '{"s": "\\uD800\\uD800"}',
+        '{"\\uD800": 1}',
+        b'{"s": "\\uD800"}',
+        '{"s": "\ud800"}',
         '{"a": 1} trailing',
         "[1, 2]]",
         "[" * 40 + "]" * 40,
@@ -476,6 +522,15 @@ def test_sanitizer_core_vectors_46_plus():
     slack_hook = _join("https://hooks.", "slack.com/services/", "T00/B00/XXXX")
     goog_key = _join("AI", "za", "0123456789abcdefghijklmnopqrstuvwxyz")
     sk_key = _join("sk-", "proj-", "0123456789abcdefghijklmnop")
+    sk_live = _join("sk", "_live_", "0123456789abcdefghij1234")
+    rk_live = _join("rk", "_live_", "0123456789abcdefghij1234")
+    xai_tok = _join("xa", "i-", "0123456789abcdefghij1234")
+    glpat_tok = _join("gl", "pat-", "0123456789abcdefghij1234")
+    ya29_tok = _join("ya", "29.", "a0AfH6SMA0123456789abcdefghij")
+    hf_tok = _join("hf", "_", "0123456789abcdefghij1234")
+    npm_tok = _join("np", "m_", "0123456789abcdefghij1234")
+    discord_tok = _join("MTI", "zNDU2Nzg5MDEyMzQ1Njc4OTAx", ".", "G1a2b3", ".", "0123456789abcdefghij12345678")
+    discord_mfa = _join("mf", "a.", "0123456789abcdefghij1234567890")
     der_blob = _join("MI", "IE", "owIBAAKCAQEAv1234567890abcdef+/==")
     pem_hdr = _join("-----", "BEGIN ", _pem_label("RSA"), "-----")
     pem_ftr = _join("-----", "END ", _pem_label("RSA"), "-----")
@@ -491,6 +546,7 @@ def test_sanitizer_core_vectors_46_plus():
         ("ctrl_bidi", _join("Authorization: \u202eBearer ", s("V06")), s("V06")),
         ("ctrl_nul", _join("Bea\x00rer ", s("V07")), s("V07")),
         ("ctrl_ls", _join("line1\u2028Authorization: Bearer ", s("V08")), s("V08")),
+        ("ctrl_nel", _join("line1\x85Bearer ", s("V08B")), s("V08B")),
         # Auth schemes & headers
         ("bearer_hdr", _join("Authorization: Bearer ", s("V09")), s("V09")),
         ("basic_hdr", _join("Authorization: Basic ", s("V10")), s("V10")),
@@ -498,14 +554,20 @@ def test_sanitizer_core_vectors_46_plus():
         ("hawk_hdr", _join('Authorization: Hawk id="1", mac="', s("V12"), '"'), s("V12")),
         ("custom_hdr", _join("Authorization: CustomScheme ", s("V13")), s("V13")),
         ("proxy_auth", _join("Proxy-Authorization: Bearer ", s("V14")), s("V14")),
+        ("proxy_auth_hawk", _join('Proxy-Authorization: Hawk id="1", mac="', s("V14B"), '"'), s("V14B")),
         ("oauth_standalone", _join('OAuth oauth_signature="', s("V15"), '"'), s("V15")),
         ("dpop_standalone", _join("DPoP ", s("V16")), s("V16")),
         ("aws4_hdr", _join("Authorization: AWS4-HMAC-SHA256 Credential=a/b, Signature=", s("V17")), s("V17")),
+        ("aws4_standalone", _join("AWS4-HMAC-SHA256 Credential=a/b, Signature=", s("V17B")), s("V17B")),
         ("cookie_hdr", _join("Cookie: a=1; sessionid=", s("V18")), s("V18")),
         ("set_cookie_hdr", _join("Set-Cookie: sid=", s("V19"), "; HttpOnly"), s("V19")),
         ("x_api_key_hdr", _join("X-API-Key: ", s("V20")), s("V20")),
         ("x_amz_sec_tok", _join("X-Amz-Security-Token: ", s("V21")), s("V21")),
         ("custom_single_word_auth", _join("Authorization: ", s("V22")), s("V22")),
+        ("bearer_nl_folded", _join("Authorization: Bearer\n  ", s("V22B")), s("V22B")),
+        ("bearer_nl_folded_hdr", _join("Authorization:\n  Bearer ", s("V22C")), s("V22C")),
+        ("bearer_nl_folded_bare", _join("Bearer\n  ", s("V22D")), s("V22D")),
+        ("bearer_nl_folded_crlf", _join("Authorization: Bearer\r\n\t", s("V22E"), "\r\nX-Ok: 1"), s("V22E")),
         # auth_quoted
         ("auth_quoted_outer", _join('Authorization: "Bearer ', s("V23"), '"'), s("V23")),
         ("auth_quoted_inner", _join('Authorization: Bearer "', s("V24"), '"'), s("V24")),
@@ -521,12 +583,23 @@ def test_sanitizer_core_vectors_46_plus():
         ),
         ("auth_json_esc_custom", _join(r"{\"Authorization\":\"", s("V30"), r"\",\"x\":\"y\"}"), s("V30")),
         ("kv_json_esc", _join(r"{\"api_key\":\"p\\\"", s("V31"), r"\",\"ok\":\"1\"}"), s("V31")),
-        # URL userinfo & at_slash_bare
+        # URL userinfo, slash passwords, encoded URIs & at_slash_bare
         ("url_userinfo", _join("https://user:", s("V32"), "@example.com/path"), s("V32")),
         ("url_multi_at", _join("https://a@", s("V33"), "@evil.com/path"), s("V33")),
         ("url_pct40", _join("https://user:", s("V34"), "%40evil.com/path"), s("V34")),
         ("url_backslash_at", _join("https://user:", s("V35"), "\\@evil.com/path"), s("V35")),
         ("url_json_esc", _join(r"https:\/\/user:", s("V36"), "@evil.com/path"), s("V36")),
+        ("slash_only_pw", _join("https://", s("V36A"), ":/@example.com/path"), s("V36A")),
+        ("slash_only_pw_trailing", _join("https://user:", s("V36B"), "/@example.com/path"), s("V36B")),
+        ("empty_user_slash_pw", _join("https://:/", s("V36C"), "@example.com/path"), s("V36C")),
+        ("empty_user_slash_pw_dbl", _join("https://://", s("V36D"), "@example.com/path"), s("V36D")),
+        ("slash_in_pw", _join("https://user:ab/", s("V36E"), "@example.com/path"), s("V36E")),
+        ("slash_in_pw_json", _join(r"https:\/\/user:ab\/", s("V36F"), r"@example.com\/path"), s("V36F")),
+        ("slash_in_pw_proto", _join("//user:ab/", s("V36G"), "@example.com/path"), s("V36G")),
+        ("enc_uri_pct1", _join("https%3A%2F%2Fuser%3A", s("V36H"), "%40example.com%2Fp"), s("V36H")),
+        ("enc_uri_pct1_slash", _join("https%3a%2f%2fuser%3aab%2f", s("V36I"), "%40example.com%2fp"), s("V36I")),
+        ("enc_uri_pct2", _join("https%253A%252F%252Fuser%253A", s("V36J"), "%2540example.com%252Fp"), s("V36J")),
+        ("enc_uri_pct2_slash", _join("https%253a%252f%252fuser%253aab%252f", s("V36K"), "%2540example.com"), s("V36K")),
         ("at_slash_bare_scheme", _join("https://", s("V37"), "@/path"), s("V37")),
         ("at_slash_bare_proto", _join("//", s("V38"), "@/path"), s("V38")),
         ("at_slash_bare_plain", _join(s("V39"), "@/path"), s("V39")),
@@ -536,17 +609,36 @@ def test_sanitizer_core_vectors_46_plus():
         ("eq_dbl_slash_query", _join("redirect=//evil.com/?token=", s("V42")), s("V42")),
         ("eq_dbl_slash_tok", _join("token=//", s("V43")), s("V43")),
         ("eq_dbl_slash_apikey", _join("api_key=//seg/", s("V44")), s("V44")),
-        # q_pct5f / q_pct255f / matrix_jsess / bare_pct23 / bare_pct2523
+        # q_pct5f / q_pct255f / q_code / q_next_pct* / bare_q_enc_1 / matrix_jsess / bare_pct23
         ("q_pct5f", _join("https://example.com/?api%5fkey=", s("V45")), s("V45")),
         ("q_pct255f", _join("https://example.com/?access%255ftoken=", s("V46")), s("V46")),
+        ("q_code", _join("https://example.com/cb?code=", s("V46A"), "&state=1"), s("V46A")),
+        ("q_next_pct1", _join("https://example.com/?next=https%3A%2F%2Fa.example%2F%3Fcode%3D", s("V46B")), s("V46B")),
+        ("q_next_pct1_eq_tok", _join("https://example.com/?next=token%3D", s("V46C")), s("V46C")),
+        (
+            "q_next_pct2",
+            _join("https://example.com/?next=https%253A%252F%252Fa.example%252F%253Fcode%253D", s("V46D")),
+            s("V46D"),
+        ),
+        ("q_next_pct2_eq_tok", _join("https://example.com/?next=token%253D", s("V46E")), s("V46E")),
+        ("bare_q_enc_1_p2f", _join("err%2Ftoken%3D", s("V46F")), s("V46F")),
+        ("bare_q_enc_1_p3d", _join("err%3Dtoken%3D", s("V46G")), s("V46G")),
+        ("bare_q_enc_1_p20", _join("err%20token%3D", s("V46H")), s("V46H")),
+        ("bare_q_enc_1_p3a", _join("err%3Atoken%3D", s("V46I")), s("V46I")),
+        ("bare_q_enc_2_p2f", _join("err%252Ftoken%253D", s("V46J")), s("V46J")),
         ("matrix_jsess", _join("https://example.com/app;jsessionid=", s("V47"), "?v=1"), s("V47")),
         ("matrix_jsess_upper", _join("/api;JSESSIONID=", s("V48"), ";foo=bar"), s("V48")),
         ("bare_pct23", _join("https://example.com/p%23token=", s("V49")), s("V49")),
         ("bare_pct2523", _join("https://example.com/p%2523access%255ftoken%253d", s("V50")), s("V50")),
         ("consec_pct_delims", _join("foo%23%26token=", s("V51")), s("V51")),
         ("query_key_param", _join("https://example.com/api?key=", s("V52"), "&v=1"), s("V52")),
-        # red_smug_*
+        # red_smug_* & cli_token_flag
         ("red_smug_auth_quote", _join('Authorization: Bearer [REDACTED] "', s("V53"), '"'), s("V53")),
+        ("red_smug_bare_auth", _join("Bearer [REDACTED] ", s("V53B")), s("V53B")),
+        ("red_smug_bare_auth_dbl", _join("Bearer [[REDACTED]] ", s("V53C")), s("V53C")),
+        ("red_smug_bare_auth_quote", _join('Bearer "[REDACTED]" "', s("V53D"), '"'), s("V53D")),
+        ("red_smug_bare_auth_hawk", _join("Hawk [REDACTED] ", s("V53E")), s("V53E")),
+        ("red_smug_bare_auth_kv", _join("authorization=[REDACTED] ", s("V53F")), s("V53F")),
         ("red_smug_outer_quote", _join('Authorization: "[REDACTED]" "', s("V54"), '"'), s("V54")),
         ("red_smug_inner_quote", _join('Authorization: Bearer "[REDACTED]" ', s("V55")), s("V55")),
         ("red_smug_dbl_brack_auth", _join("Authorization: Bearer [[REDACTED]] ", s("V56")), s("V56")),
@@ -555,6 +647,13 @@ def test_sanitizer_core_vectors_46_plus():
         ("red_smug_kv_quote", _join('token="[REDACTED]"', s("V59")), s("V59")),
         ("red_smug_kv_extra_brack", _join("token=[REDACTED]]", s("V60")), s("V60")),
         ("red_smug_kv_two_brack", _join("token=[REDACTED][", s("V61"), "]"), s("V61")),
+        ("cli_token_flag", _join("cmd --token ", s("V62")), s("V62")),
+        ("cli_token_flag_q", _join('cmd --token "', s("V63"), '"'), s("V63")),
+        ("cli_token_flag_eq", _join("cmd --token=", s("V64")), s("V64")),
+        ("cli_api_key_flag", _join("cmd --api-key ", s("V65")), s("V65")),
+        ("cli_api_key_eq", _join("cmd --api-key=", s("V66")), s("V66")),
+        ("cli_pass_eq", _join("cmd --pass=", s("V67")), s("V67")),
+        ("cli_oauth2_bearer", _join("curl --oauth2-bearer ", s("V68"), " https://api.example.com"), s("V68")),
         # PEM & standalone tokens
         ("pem_complete", _join(pem_hdr, "\n", pem_body, "\n", pem_ftr), pem_body),
         ("pem_truncated", _join(pem_hdr, "\n", pem_body), pem_body),
@@ -568,6 +667,15 @@ def test_sanitizer_core_vectors_46_plus():
         ("slack_hook", _join("post ", slack_hook), slack_hook),
         ("goog_key", _join("k ", goog_key), goog_key),
         ("sk_key", _join("k ", sk_key), sk_key),
+        ("st_sk_live", _join("k ", sk_live), sk_live),
+        ("st_rk_live", _join("k ", rk_live), rk_live),
+        ("pfx_xai", _join("k ", xai_tok), xai_tok),
+        ("pfx_glpat", _join("k ", glpat_tok), glpat_tok),
+        ("pfx_ya29", _join("k ", ya29_tok), ya29_tok),
+        ("pfx_hf", _join("k ", hf_tok), hf_tok),
+        ("pfx_npm", _join("k ", npm_tok), npm_tok),
+        ("pfx_discord", _join("k ", discord_tok), discord_tok),
+        ("pfx_discord_mfa", _join("k ", discord_mfa), discord_mfa),
         ("der_blob", _join("raw ", der_blob), der_blob),
     ]
 
@@ -575,9 +683,24 @@ def test_sanitizer_core_vectors_46_plus():
         cleaned = lc.sanitize_diagnostic(raw)
         assert leaked not in cleaned, f"{name} leaked secret: {cleaned!r}"
         assert "[REDACTED" in cleaned, f"{name} did not emit redaction marker: {cleaned!r}"
+        assert lc.sanitize_diagnostic(cleaned) == cleaned, f"{name} is not idempotent: {cleaned!r}"
 
 
-def test_sanitizer_preserves_structure_and_non_secrets():
+def test_sanitizer_idempotency_redacted_markers_and_preservation():
+    for sample in (
+        "Proxy-Authorization: Bearer [REDACTED]",
+        "Proxy-Authorization: Hawk [REDACTED]",
+        "authorization=Bearer [REDACTED]",
+        "Hawk [REDACTED]",
+        "AWS4-HMAC-SHA256 [REDACTED]",
+        "Authorization: Bearer [REDACTED]",
+        "token=[REDACTED]",
+        "https://[REDACTED]@api.example.com/v1",
+    ):
+        once = lc.sanitize_diagnostic(sample)
+        assert once == sample, f"unexpected change for {sample!r}: {once!r}"
+        assert lc.sanitize_diagnostic(once) == once
+
     json_line = _join(r"{\"Authorization\":\"Bearer ", _syn_secret("J1"), r"\",\"next\":\"ok\"}")
     out_json = lc.sanitize_diagnostic(json_line)
     assert r"\"next\":\"ok\"" in out_json
@@ -587,9 +710,26 @@ def test_sanitizer_preserves_structure_and_non_secrets():
     assert '"ok": 1' in out_quoted
     assert "Bearer [REDACTED]" in out_quoted
 
+    q_code_out = lc.sanitize_diagnostic(_join("https://example.com/cb?code=", _syn_secret("C1"), "&state=1"))
+    assert q_code_out == "https://example.com/cb?code=[REDACTED]&state=1"
+    pct_tail = lc.sanitize_diagnostic(
+        _join("https://example.com/?next=https%3A%2F%2Fa.example%2F%3Ftoken%3D", _syn_secret("T1"), "%26x%3D1")
+    )
+    assert "%26x%3D1" in pct_tail
+
     assert lc.sanitize_diagnostic("Broadcast completed: result=1") == "Broadcast completed: result=1"
     assert lc.sanitize_diagnostic("contact alice@example.com") == "contact alice@example.com"
     assert lc.sanitize_diagnostic("mailto:alice@example.com") == "mailto:alice@example.com"
+    assert lc.sanitize_diagnostic("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
+    assert (
+        lc.sanitize_diagnostic("https://api.example.com/v1/items?page=2&limit=50")
+        == "https://api.example.com/v1/items?page=2&limit=50"
+    )
+    assert lc.sanitize_diagnostic('{"code": 200, "msg": "ok"}') == '{"code": 200, "msg": "ok"}'
+    assert (
+        lc.sanitize_diagnostic("am broadcast -a foo -p moe.shizuku.privileged.api")
+        == "am broadcast -a foo -p moe.shizuku.privileged.api"
+    )
     assert lc.sanitize_diagnostic(None) == ""
     assert lc.sanitize_diagnostic(b"token=" + _syn_secret("B1").encode()) == "token=[REDACTED]"
     assert lc.sanitize_diagnostic("hello " * 100, max_len=20).endswith("...[truncated]")
@@ -609,14 +749,20 @@ def test_sanitizer_redos_50k_under_100ms():
         "50k_query_empty": "?" + "x=" * 25000,
         "50k_auth_nl_tail": "Authorization: " + "\n" * 50000,
         "50k_auth_nl_repeat": "Authorization:\n" * 5000,
+        "50k_auth_nl_fold": "Authorization: " + "\n  " * 16600,
         "https_ats_raw": "https://" + "@" * 50000,
         "https_ats_alt": "https://" + "a@" * 25000,
+        "https_slash_colon": "https://a:b/" * 4166,
+        "enc_https_bare_at": "https%3a%2f%2f" * 3571 + "%40",
+        "enc_https_bare_at2": "https%3a%2f%2f%40" * 2941,
+        "enc_https_pct2": "https%253a%252f%252f%2540" * 2083,
         "50k_bare_ats": "a@" * 25000,
         "50k_bare_at_slash": "a" + "@" * 50000 + "/",
         "50k_ansi_csi": "\x1b[" * 25000,
         "50k_ansi_osc": "\x1b]" + "a" * 50000,
         "50k_quotes": 'Authorization: "' + "a" * 50000,
         "50k_json_esc": _join(r"\"token\":\"") + "\\\\" * 25000,
+        "50k_cli_flags": "--token " * 6250,
     }
     for name, payload in adversarial.items():
         t0 = time.perf_counter()

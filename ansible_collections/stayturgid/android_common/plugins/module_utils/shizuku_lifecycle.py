@@ -143,6 +143,7 @@ _STANDALONE_AUTH_SCHEMES = frozenset(("bearer", "basic", "dpop", "digest", "hawk
 
 _NON_CRED_SCHEMES = frozenset(("mailto", "tel", "urn", "data", "about", "javascript"))
 _AUTH_HEADERS = frozenset(("authorization", "proxy-authorization"))
+_AUTH_HEADERS_NORM = frozenset(("authorization", "proxy_authorization"))
 _FULL_LINE_HEADERS = frozenset(
     (
         "authorization",
@@ -186,6 +187,7 @@ _SENSITIVE_KEYS = frozenset(
         "session_token",
         "bearer",
         "bearer_token",
+        "oauth2_bearer",
         "client_secret",
         "app_secret",
         "private_key",
@@ -217,6 +219,9 @@ _SENSITIVE_KEYS = frozenset(
         "oauth_secret",
         "oauth_consumer_secret",
         "oauth_token_secret",
+        "auth_code",
+        "authorization_code",
+        "oauth_code",
         "x_api_key",
         "x_auth_token",
         "x_access_token",
@@ -287,11 +292,19 @@ _SLACK_TOKEN_PREFIX = "".join(("xox", "[baprs]", "-"))
 _SLACK_WEBHOOK_PREFIX = "".join(("https://hooks", r"\.slack", r"\.com/services/"))
 _GOOGLE_KEY_PREFIX = "".join(("AI", "za"))
 _SK_PREFIX = "".join(("sk", "-(?:proj-|ant-)?"))
+_STRIPE_KEY_PREFIX = "".join(("(?:sk|rk)", "_", "(?:live|test)", "_"))
+_XAI_PREFIX = "".join(("xa", "i-"))
+_GLPAT_PREFIX = "".join(("gl", "pat", "-"))
+_YA29_PREFIX = "".join(("ya", "29", r"\."))
+_HF_PREFIX = "".join(("hf", "_"))
+_NPM_PREFIX = "".join(("np", "m_"))
+_DISCORD_MFA_PREFIX = "".join(("mf", r"a\."))
 _DER_KEY_PREFIX = "".join(("MI", "(?:IE|IJ|IB)"))
 
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
 _AWS_KEY_RE = re.compile(r"\b(?:" + "|".join(_AWS_KEY_PREFIXES) + r")[0-9A-Z]{16}\b")
 _SLACK_WEBHOOK_RE = re.compile(_SLACK_WEBHOOK_PREFIX + r"[A-Za-z0-9/_-]+")
+_DISCORD_TOKEN_RE = re.compile(r"\b[MNO][A-Za-z0-9_-]{18,32}\.[A-Za-z0-9_-]{4,12}\.[A-Za-z0-9_-]{20,90}\b")
 _TOKEN_RE = re.compile(
     r"\b(?:"
     + _GH_CLASSIC_PREFIX
@@ -307,6 +320,27 @@ _TOKEN_RE = re.compile(
     + r"[0-9A-Za-z_-]{30,}"
     + r"|"
     + _SK_PREFIX
+    + r"[A-Za-z0-9_-]{20,}"
+    + r"|"
+    + _STRIPE_KEY_PREFIX
+    + r"[A-Za-z0-9_-]{16,}"
+    + r"|"
+    + _XAI_PREFIX
+    + r"[A-Za-z0-9_-]{16,}"
+    + r"|"
+    + _GLPAT_PREFIX
+    + r"[A-Za-z0-9_-]{16,}"
+    + r"|"
+    + _YA29_PREFIX
+    + r"[A-Za-z0-9._-]{16,}"
+    + r"|"
+    + _HF_PREFIX
+    + r"[A-Za-z0-9]{16,}"
+    + r"|"
+    + _NPM_PREFIX
+    + r"[A-Za-z0-9]{16,}"
+    + r"|"
+    + _DISCORD_MFA_PREFIX
     + r"[A-Za-z0-9_-]{20,}"
     + r"|"
     + _DER_KEY_PREFIX
@@ -412,12 +446,15 @@ def validate_timeout(timeout, default=DEFAULT_COMMAND_TIMEOUT, max_timeout=MAX_C
     """Validate a finite positive command timeout bounded by max_timeout."""
     if timeout is None:
         return default
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise ValueError("timeout must be a finite positive number")
-    val = float(timeout)
-    if val != val or val <= 0.0 or val == float("inf") or val > float(max_timeout):
-        raise ValueError("timeout must be in (0, %d]" % max_timeout)
-    return timeout if isinstance(timeout, int) else val
+    if type(timeout) is int:
+        if timeout <= 0 or timeout > max_timeout:
+            raise ValueError("timeout must be in (0, %d]" % max_timeout)
+        return timeout
+    if type(timeout) is float:
+        if timeout != timeout or timeout <= 0.0 or timeout == float("inf") or timeout > float(max_timeout):
+            raise ValueError("timeout must be in (0, %d]" % max_timeout)
+        return timeout
+    raise ValueError("timeout must be a finite positive number")
 
 
 def validate_adb_serial(device):
@@ -469,6 +506,8 @@ def validate_apk_path(apk):
 def validate_home_dir(home=None):
     """Validate HOME directory path (explicit or from environment)."""
     candidate = os.environ.get("HOME") if home is None else home
+    if type(candidate) is not str:
+        raise ValueError("HOME must be an exact str")
     path = _ensure_safe_str(candidate, "HOME", MAX_PATH_LEN)
     if path.startswith("-"):
         raise ValueError("HOME must not start with '-'")
@@ -536,6 +575,28 @@ def _scan_json_structure(text, max_depth, max_nodes):
             while i < n:
                 sc = text[i]
                 if sc == "\\":
+                    if i + 1 >= n:
+                        raise ValueError("unterminated escape in JSON string")
+                    if text[i + 1] == "u":
+                        hex_part = text[i + 2 : i + 6]
+                        if len(hex_part) != 4 or not all(hc in _HEX_BYTES for hc in hex_part):
+                            raise ValueError("invalid unicode escape in JSON string")
+                        code_unit = int(hex_part, 16)
+                        if 0xD800 <= code_unit <= 0xDBFF:
+                            if text[i + 6 : i + 8] != "\\u":
+                                raise ValueError("lone high surrogate in JSON string")
+                            low_hex = text[i + 8 : i + 12]
+                            if len(low_hex) != 4 or not all(hc in _HEX_BYTES for hc in low_hex):
+                                raise ValueError("invalid unicode escape in JSON string")
+                            low_unit = int(low_hex, 16)
+                            if not (0xDC00 <= low_unit <= 0xDFFF):
+                                raise ValueError("lone high surrogate in JSON string")
+                            i += 12
+                            continue
+                        if 0xDC00 <= code_unit <= 0xDFFF:
+                            raise ValueError("lone low surrogate in JSON string")
+                        i += 6
+                        continue
                     i += 2
                     continue
                 if sc == '"':
@@ -596,7 +657,10 @@ def parse_json_strict(
     elif isinstance(raw, str):
         if len(raw) > limit_bytes:
             raise ValueError("JSON payload exceeds maximum byte size (%d)" % limit_bytes)
-        encoded_len = len(raw.encode("utf-8"))
+        try:
+            encoded_len = len(raw.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("JSON payload is not valid UTF-8") from exc
         if encoded_len > limit_bytes:
             raise ValueError("JSON payload exceeds maximum byte size (%d)" % limit_bytes)
         text = raw
@@ -642,7 +706,7 @@ def strip_ansi_and_controls(text):
             if i + 1 < n and cleaned[i + 1] == "\n":
                 i += 1
             out.append("\n")
-        elif ch == "\x0b" or ch == "\x0c" or ch == "\u2028" or ch == "\u2029":
+        elif ch in ("\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
             out.append("\n")
         elif ch >= "\x7f" and unicodedata.category(ch) not in _FORBIDDEN_UNICODE_CATEGORIES:
             out.append(ch)
@@ -769,23 +833,116 @@ def _find_last_at_in_authority(text, start, end):
 
 
 _AUTH_STOP_CHARS = frozenset(("/", "?", "#", " ", "\t", "\n", '"', "'", "`", "<", ">"))
+_AUTH_EXT_STOP_CHARS = frozenset(("?", "#", " ", "\t", "\n", '"', "'", "`", "<", ">", ",", ";", ")", "}", "]"))
 _BARE_DELIMS = frozenset(
     (" ", "\t", "\n", "/", "\\", "?", "&", ";", "#", "=", '"', "'", "`", "(", ")", "[", "]", "{", "}", "<", ">", ",")
 )
 _PROTO_REL_PREFIXES = frozenset((" ", "\t", "\n", "=", "?", "&", ";", "#", "/", '"', "'", "(", "[", "{", ","))
+_ENC_SCHEME_SEP_RE = re.compile(r"(?i)%253a%252f%252f|%3a%2f%2f")
+_ENC_RAW_HARD_STOP = frozenset(("?", "#", " ", "\t", "\n", '"', "'", "`", "<", ">", ",", ";", ")", "}", "]", "&"))
+_PCT_QUERY_DELIMS = frozenset(("3f", "26", "3b", "23"))
+_PCT_BOUNDARY_TOKENS = frozenset(("20", "22", "23", "26", "27", "2b", "2c", "2f", "3a", "3b", "3d", "3f"))
+_PCT_VALUE_STOP_TOKENS = frozenset(("20", "22", "23", "26", "27", "3b", "3f"))
 
 
-def _scan_authority_end(text, start):
+def _is_host_port_prefix(prefix):
+    """True when prefix looks like hostname:port (e.g. example.com:8080 or localhost:8080)."""
+    if prefix.count(":") != 1:
+        return False
+    host, port = prefix.split(":", 1)
+    if not host or not port or not port.isascii() or not port.isdigit():
+        return False
+    port_num = int(port, 10)
+    if port_num < 1 or port_num > 65535:
+        return False
+    return host.lower() == "localhost" or "." in host
+
+
+def _looks_like_scheme_sep(text, colon_pos, min_start):
+    """True when text[colon_pos:colon_pos+3] == '://' preceded by a scheme token."""
+    if colon_pos <= min_start or text[colon_pos : colon_pos + 3] != "://":
+        return False
+    k = colon_pos - 1
+    limit = max(min_start - 1, colon_pos - 33)
+    while k > limit and (text[k].isalnum() or text[k] in ("+", "-", ".")):
+        k -= 1
+    return k + 1 < colon_pos and text[k + 1].isalpha()
+
+
+def _scan_scheme_authority(text, auth_start, json_esc=False):
+    """Return (scan_end, at_pos, at_len) for authority starting at auth_start.
+
+    Extends across '/' (or '\\/' when json_esc) when ':' appeared before the
+    first slash and the prefix is not a host:port, closing slash_only_pw,
+    empty_user_slash_pw, and slash_in_pw in a single forward pass.
+    """
     n = len(text)
-    i = start
+    i = auth_start
     while i < n:
         ch = text[i]
         if ch in _AUTH_STOP_CHARS:
-            return i
+            break
         if ch == "\\" and i + 1 < n and text[i + 1] == "/":
-            return i
+            break
         i += 1
-    return n
+    first_end = i
+    at_pos, at_len = _find_last_at_in_authority(text, auth_start, first_end)
+    if at_pos != -1:
+        return first_end, at_pos, at_len
+
+    at_slash = (first_end < n and text[first_end] == "/") or (
+        json_esc and first_end + 1 < n and text[first_end] == "\\" and text[first_end + 1] == "/"
+    )
+    if not at_slash:
+        return first_end, -1, 0
+    prefix = text[auth_start:first_end]
+    if ":" not in prefix or _is_host_port_prefix(prefix):
+        return first_end, -1, 0
+
+    j = first_end + (2 if (json_esc and text[first_end] == "\\") else 1)
+    while j < n:
+        seg_start = j
+        seg_at_pos = -1
+        seg_at_len = 0
+        hit_next_scheme = False
+        while j < n:
+            ch = text[j]
+            if ch in _AUTH_EXT_STOP_CHARS:
+                break
+            if ch == "/":
+                break
+            if ch == "\\" and j + 1 < n and text[j + 1] == "/":
+                break
+            if ch == ":" and j + 2 < n and _looks_like_scheme_sep(text, j, seg_start):
+                hit_next_scheme = True
+                break
+            if ch == "@":
+                seg_at_pos = j
+                seg_at_len = 1
+                j += 1
+                continue
+            if ch == "%" and j + 2 < n and text[j + 1 : j + 3] == "40":
+                seg_at_pos = j
+                seg_at_len = 3
+                j += 3
+                continue
+            j += 1
+        if seg_at_pos != -1:
+            return j, seg_at_pos, seg_at_len
+        if hit_next_scheme:
+            k = j - 1
+            limit = max(seg_start - 1, j - 33)
+            while k > limit and (text[k].isalnum() or text[k] in ("+", "-", ".")):
+                k -= 1
+            return k + 1, -1, 0
+        if j < n and text[j] == "/":
+            j += 1
+            continue
+        if json_esc and j + 1 < n and text[j] == "\\" and text[j + 1] == "/":
+            j += 2
+            continue
+        break
+    return j, -1, 0
 
 
 def _redact_url_userinfo(text):
@@ -799,36 +956,36 @@ def _redact_url_userinfo(text):
         # 1. Explicit scheme:// or JSON-escaped scheme:\/\/
         if text[i] == ":" and i + 2 < n:
             prefix_len = 0
+            json_esc = False
             if text[i + 1] == "/" and text[i + 2] == "/":
                 prefix_len = 3
             elif (
                 i + 4 < n and text[i + 1] == "\\" and text[i + 2] == "/" and text[i + 3] == "\\" and text[i + 4] == "/"
             ):
                 prefix_len = 5
+                json_esc = True
             if prefix_len:
                 auth_start = i + prefix_len
-                auth_end = _scan_authority_end(text, auth_start)
-                at_pos, at_len = _find_last_at_in_authority(text, auth_start, auth_end)
+                auth_end, at_pos, at_len = _scan_scheme_authority(text, auth_start, json_esc=json_esc)
                 if at_pos != -1:
                     out.append(text[idx:auth_start])
                     out.append(_REDACTED)
                     out.append(text[at_pos : at_pos + at_len])
                     idx = at_pos + at_len
-                i = auth_end
+                i = max(auth_end, auth_start)
                 continue
         # 2. Protocol-relative //authority
         if text[i] == "/" and i + 1 < n and text[i + 1] == "/":
             prev = text[i - 1] if i > 0 else " "
             if prev in _PROTO_REL_PREFIXES and prev != ":":
                 auth_start = i + 2
-                auth_end = _scan_authority_end(text, auth_start)
-                at_pos, at_len = _find_last_at_in_authority(text, auth_start, auth_end)
+                auth_end, at_pos, at_len = _scan_scheme_authority(text, auth_start, json_esc=False)
                 if at_pos != -1:
                     out.append(text[idx:auth_start])
                     out.append(_REDACTED)
                     out.append(text[at_pos : at_pos + at_len])
                     idx = at_pos + at_len
-                    i = auth_end
+                    i = max(auth_end, auth_start)
                     continue
         # 3. Bare user:pass@host or token@/ (at_slash_bare)
         if text[i] == "@":
@@ -871,18 +1028,154 @@ def _redact_url_userinfo(text):
     return "".join(out)
 
 
-def _match_pct_delim(text, pos):
-    """Return length of percent-encoded query/fragment delimiter at pos, else 0."""
+def _find_last_enc_at(text, start, end):
+    last_pos = -1
+    last_len = 0
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == "@":
+            last_pos = i
+            last_len = 1
+            i += 1
+        elif ch == "%":
+            if i + 3 <= end and text[i + 1 : i + 3] == "40":
+                last_pos = i
+                last_len = 3
+                i += 3
+            elif i + 5 <= end and text[i + 1 : i + 5] == "2540":
+                last_pos = i
+                last_len = 5
+                i += 5
+            else:
+                i += 1
+        else:
+            i += 1
+    return last_pos, last_len
+
+
+def _enc_delim_len(text, pos, end):
+    """Return (delim_len, is_slash) if text[pos:end] starts with a raw or pct-encoded URI stop."""
+    ch = text[pos]
+    if ch == "/":
+        return 1, True
+    if ch in _ENC_RAW_HARD_STOP or ch == "\\":
+        return 1, False
+    if ch == "%":
+        if pos + 3 <= end:
+            two = text[pos + 1 : pos + 3].lower()
+            if two == "2f":
+                return 3, True
+            if two in ("20", "22", "23", "26", "27", "2c", "3b", "3f"):
+                return 3, False
+            if two == "25" and pos + 5 <= end:
+                nxt = text[pos + 3 : pos + 5].lower()
+                if nxt == "2f":
+                    return 5, True
+                if nxt in ("20", "22", "23", "26", "27", "2c", "3b", "3f"):
+                    return 5, False
+    return 0, False
+
+
+def _has_colon_token(text, start, end):
+    low = text[start:end].lower()
+    return ":" in low or "%3a" in low or "%253a" in low
+
+
+def _redact_encoded_uri_userinfo(text):
+    """Redact userinfo inside single/double percent-encoded URIs in strictly O(N) time."""
+    if "%" not in text:
+        return text
+    low = text.lower()
+    if "%3a%2f%2f" not in low and "%253a%252f%252f" not in low:
+        return text
+    if "@" not in text and "%40" not in low and "%2540" not in low:
+        return text
+    n = len(text)
+    out = []
+    idx = 0
+    match = _ENC_SCHEME_SEP_RE.search(text, 0)
+    while match is not None:
+        auth_start = match.end()
+        nxt = _ENC_SCHEME_SEP_RE.search(text, auth_start)
+        bound = nxt.start() if nxt is not None else n
+
+        j = auth_start
+        delim_len = 0
+        is_slash = False
+        while j < bound:
+            dl, sl = _enc_delim_len(text, j, bound)
+            if dl:
+                delim_len = dl
+                is_slash = sl
+                break
+            j += 1
+        first_end = j
+        at_pos, at_len = _find_last_enc_at(text, auth_start, first_end)
+        if at_pos == -1 and is_slash and _has_colon_token(text, auth_start, first_end):
+            k = first_end + delim_len
+            while k < bound:
+                seg_at = -1
+                seg_at_len = 0
+                dl2 = 0
+                sl2 = False
+                while k < bound:
+                    dl2, sl2 = _enc_delim_len(text, k, bound)
+                    if dl2:
+                        break
+                    ch = text[k]
+                    if ch == "@":
+                        seg_at = k
+                        seg_at_len = 1
+                        k += 1
+                    elif ch == "%" and k + 3 <= bound and text[k + 1 : k + 3] == "40":
+                        seg_at = k
+                        seg_at_len = 3
+                        k += 3
+                    elif ch == "%" and k + 5 <= bound and text[k + 1 : k + 5] == "2540":
+                        seg_at = k
+                        seg_at_len = 5
+                        k += 5
+                    else:
+                        k += 1
+                if seg_at != -1:
+                    at_pos = seg_at
+                    at_len = seg_at_len
+                    break
+                if sl2:
+                    k += dl2
+                    continue
+                break
+            end_pos = k
+        else:
+            end_pos = first_end
+
+        if at_pos != -1:
+            out.append(text[idx:auth_start])
+            out.append(_REDACTED)
+            out.append(text[at_pos : at_pos + at_len])
+            idx = at_pos + at_len
+        next_pos = max(end_pos, auth_start)
+        if nxt is not None and next_pos <= nxt.start():
+            match = nxt
+        else:
+            match = _ENC_SCHEME_SEP_RE.search(text, next_pos)
+    out.append(text[idx:])
+    return "".join(out)
+
+
+def _match_pct_boundary(text, pos):
+    """Return (length, is_query_delim) for percent-encoded boundary at pos, else (0, False)."""
     n = len(text)
     if pos + 3 <= n and text[pos] == "%":
         two = text[pos + 1 : pos + 3].lower()
-        if two in ("3f", "26", "3b", "23"):
-            return 3
+        if two in _PCT_BOUNDARY_TOKENS:
+            return 3, (two in _PCT_QUERY_DELIMS)
         if two == "25" and pos + 5 <= n:
             nxt = text[pos + 3 : pos + 5].lower()
-            if nxt in ("3f", "26", "3b", "23"):
-                return 5
-    return 0
+            if nxt in _PCT_BOUNDARY_TOKENS:
+                return 5, (nxt in _PCT_QUERY_DELIMS)
+    return 0, False
 
 
 def _pct_decode_once(value):
@@ -931,7 +1224,13 @@ def _is_sensitive_key(norm_key, canonical_sep, is_query_delim):
         return True
     if norm_key == "key" and (canonical_sep == "=" or is_query_delim):
         return True
+    if norm_key == "code" and is_query_delim and canonical_sep == "=":
+        return True
     return False
+
+
+def _is_redaction_token(tok):
+    return tok.lstrip("[").startswith("REDACTED")
 
 
 def _is_word_char(ch):
@@ -945,6 +1244,35 @@ def _skip_hws(text, pos):
     return pos
 
 
+def _line_indent(text, pos):
+    """Return leading horizontal whitespace count of the line containing pos."""
+    nl = text.rfind("\n", 0, pos)
+    line_start = nl + 1
+    n = len(text)
+    ind = 0
+    while line_start + ind < n and text[line_start + ind] in (" ", "\t"):
+        ind += 1
+    return ind
+
+
+def _consume_folded_header_end(text, line_end, hdr_indent, allow_bare_scheme_fold):
+    """Extend line_end across HTTP obs-fold continuation lines in O(N) time."""
+    n = len(text)
+    pos = line_end
+    while pos < n and text[pos] == "\n":
+        next_start = pos + 1
+        content_start = _skip_hws(text, next_start)
+        fold_indent = content_start - next_start
+        if fold_indent == 0 or content_start >= n or text[content_start] == "\n":
+            break
+        if fold_indent <= hdr_indent and not allow_bare_scheme_fold:
+            break
+        allow_bare_scheme_fold = False
+        nxt_nl = text.find("\n", content_start)
+        pos = n if nxt_nl == -1 else nxt_nl
+    return pos
+
+
 def _format_auth_redaction(raw_body, allow_scheme):
     stripped = raw_body.lstrip(" \t")
     if not allow_scheme or not stripped:
@@ -953,7 +1281,7 @@ def _format_auth_redaction(raw_body, allow_scheme):
         return _REDACTED
     sp = 0
     n = len(stripped)
-    while sp < n and stripped[sp] not in (" ", "\t") and not (stripped[sp : sp + 3].lower() == "%20"):
+    while sp < n and stripped[sp] not in (" ", "\t", "\n") and not (stripped[sp : sp + 3].lower() == "%20"):
         sp += 1
     if sp == n:
         return _REDACTED
@@ -987,8 +1315,15 @@ def _consume_unquoted_value(text, start, stop_at_query_delims=True, allow_param_
                 i += 1
                 continue
             break
-        if stop_at_query_delims and ch in ("&", ";", "#", "?"):
-            break
+        if stop_at_query_delims:
+            if ch in ("&", ";", "#", "?"):
+                break
+            if ch == "%" and i + 3 <= n:
+                two = text[i + 1 : i + 3].lower()
+                if two in _PCT_VALUE_STOP_TOKENS:
+                    break
+                if two == "25" and i + 5 <= n and text[i + 3 : i + 5].lower() in _PCT_VALUE_STOP_TOKENS:
+                    break
         if ch in ('"', "'", ")", "}", ">"):
             break
         if ch == "," and not allow_param_commas:
@@ -1009,23 +1344,43 @@ def _consume_auth_scheme_value(text, start, is_param_scheme):
             return qend + 2
         return qend
     if text[start] in ('"', "'"):
-        qend, found = _find_quoted_end(text, start + 1, text[start])
+        qch = text[start]
+        qend, found = _find_quoted_end(text, start + 1, qch)
         if found:
             after = _skip_hws(text, qend + 1)
             if after < n and text[after] not in (",", "}", "]", ";", "&", "#", "?", ")", "\n", '"', "'"):
-                return text.find("\n", after) if "\n" in text[after:] else n
+                nl = text.find("\n", after)
+                return n if nl == -1 else nl
+            if after < n and text[after] in ('"', "'") and _is_redaction_token(text[start + 1 : min(qend, start + 17)]):
+                qend2, found2 = _find_quoted_end(text, after + 1, text[after])
+                return qend2 + 1 if found2 else qend2
             return qend + 1
         return qend
     # Unquoted token / redaction-marker smuggling / Digest-style k=v, k2="v2"
     if not is_param_scheme:
         end = _consume_unquoted_value(text, start)
-        if text[start:end].startswith("[REDACTED"):
+        cur_start = start
+        while _is_redaction_token(text[cur_start : min(end, cur_start + 16)]):
             after = _skip_hws(text, end)
-            if after < n and text[after] in ('"', "'"):
+            if after <= end or after >= n:
+                break
+            if text[after] in ('"', "'"):
                 qend, found = _find_quoted_end(text, after + 1, text[after])
                 return qend + 1 if found else qend
+            if text[after] in ("\n", ",", "}", "]", ";", "&", "#", "?", ")"):
+                break
+            nxt_end = _consume_unquoted_value(text, after)
+            if nxt_end <= after:
+                break
+            if _is_redaction_token(text[after : min(nxt_end, after + 16)]):
+                cur_start = after
+                end = nxt_end
+                continue
+            return nxt_end
         return end
     i = start
+    bracket_depth = 0
+    head_is_redacted = _is_redaction_token(text[start : min(n, start + 16)])
     while i < n:
         ch = text[i]
         if ch == "\n":
@@ -1038,6 +1393,20 @@ def _consume_auth_scheme_value(text, start, is_param_scheme):
             qend, found = _find_quoted_end(text, i + 1, "'")
             i = qend + 1 if found else qend
             continue
+        if ch == "[":
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            nxt_ch = text[i + 1] if i + 1 < n else ""
+            if bracket_depth > 0:
+                bracket_depth -= 1
+                i += 1
+                continue
+            if nxt_ch and nxt_ch not in (" ", "\t", "\n", ",", ";", "&", "#", "?", ")", "}", "]", '"', "'"):
+                i += 1
+                continue
+            break
         if ch == ",":
             nxt = _skip_hws(text, i + 1)
             # Continue if next item looks like key=value (Digest/Hawk/OAuth param).
@@ -1048,20 +1417,31 @@ def _consume_auth_scheme_value(text, start, is_param_scheme):
                 i = eq_scan + 1
                 continue
             break
-        if ch in (";", "&", "#", "?", "}", ")", "]"):
+        if ch in (";", "&", "#", "?", "}", ")"):
             break
         if ch in (" ", "\t"):
             nxt = _skip_hws(text, i)
             if nxt < n and text[nxt] == ",":
                 i = nxt
                 continue
-            # Continue only if next word is another param k=v.
+            # Continue if next word is another param k=v.
             eq_scan = nxt
             while eq_scan < n and _is_word_char(text[eq_scan]):
                 eq_scan += 1
             if eq_scan > nxt and eq_scan < n and text[eq_scan] == "=":
                 i = eq_scan + 1
                 continue
+            if head_is_redacted and nxt < n and text[nxt] not in ("\n", ",", ";", "&", "#", "?", "}", ")"):
+                if text[nxt] in ('"', "'"):
+                    qend, found = _find_quoted_end(text, nxt + 1, text[nxt])
+                    i = qend + 1 if found else qend
+                    continue
+                nxt_end = _consume_unquoted_value(text, nxt)
+                if nxt_end > nxt:
+                    if not _is_redaction_token(text[nxt : min(nxt_end, nxt + 16)]):
+                        return nxt_end
+                    i = nxt_end
+                    continue
             break
         i += 1
     return i
@@ -1190,10 +1570,21 @@ def _redact_headers_and_auth(text):
         if _is_sensitive_header(token_lower) and sep_pos < n and text[sep_pos] in (":", "="):
             sep_char = text[sep_pos]
             val_start = _skip_hws(text, sep_pos + 1)
+            is_auth_hdr = token_lower in _AUTH_HEADERS
             if val_start >= n or text[val_start] == "\n":
+                if sep_char == ":" and val_start < n and text[val_start] == "\n":
+                    hdr_indent = _line_indent(text, i)
+                    folded_end = _consume_folded_header_end(text, val_start, hdr_indent, True)
+                    if folded_end > val_start:
+                        raw_body = text[val_start:folded_end].lstrip(" \t\n")
+                        replacement = _format_auth_redaction(raw_body, is_auth_hdr)
+                        out.append(text[idx : sep_pos + 1])
+                        out.append(" " + replacement)
+                        idx = folded_end
+                        i = folded_end
+                        continue
                 i = val_start + 1 if val_start < n else n
                 continue
-            is_auth_hdr = token_lower in _AUTH_HEADERS
             if text[val_start : val_start + 2] == '\\"':
                 body_start = val_start + 2
                 qend, found = _find_json_string_end(text, body_start, True)
@@ -1239,12 +1630,16 @@ def _redact_headers_and_auth(text):
             if sep_char == ":":
                 nl = text.find("\n", val_start)
                 line_end = n if nl == -1 else nl
-                raw_body = text[val_start:line_end]
+                first_line = text[val_start:line_end]
+                is_bare_scheme = is_auth_hdr and first_line.strip(" \t").lower() in _KNOWN_AUTH_SCHEMES
+                hdr_indent = _line_indent(text, i)
+                folded_end = _consume_folded_header_end(text, line_end, hdr_indent, is_bare_scheme)
+                raw_body = text[val_start:folded_end]
                 replacement = _format_auth_redaction(raw_body, is_auth_hdr)
                 out.append(text[idx:val_start])
                 out.append(replacement)
-                idx = line_end
-                i = line_end
+                idx = folded_end
+                i = folded_end
                 continue
             # sep_char == '=' unquoted
             val_end = _consume_unquoted_value(text, val_start)
@@ -1259,6 +1654,30 @@ def _redact_headers_and_auth(text):
                     idx = scheme_end
                     i = scheme_end
                     continue
+            if is_auth_hdr and _is_redaction_token(raw_body[:16]):
+                after_sp = _skip_hws(text, val_end)
+                if (
+                    after_sp > val_end
+                    and after_sp < n
+                    and text[after_sp]
+                    not in (
+                        "\n",
+                        ",",
+                        "}",
+                        "]",
+                        ";",
+                        "&",
+                        "#",
+                        "?",
+                        ")",
+                    )
+                ):
+                    scheme_end = _consume_auth_scheme_value(text, val_start, False)
+                    out.append(text[idx:val_start])
+                    out.append(_REDACTED)
+                    idx = scheme_end
+                    i = scheme_end
+                    continue
             replacement = _format_auth_redaction(raw_body, is_auth_hdr)
             out.append(text[idx:val_start])
             out.append(replacement)
@@ -1269,11 +1688,21 @@ def _redact_headers_and_auth(text):
         # Case B: standalone auth scheme (Bearer, Basic, Digest, Hawk, OAuth, DPoP, AWS4-HMAC-SHA256)
         if not quote_mode and token_lower in _STANDALONE_AUTH_SCHEMES:
             sep_len = 0
+            is_nl_fold = False
             if text[j : j + 3].lower() == "%20":
                 sep_len = 3
             else:
                 hws_end = _skip_hws(text, j)
                 sep_len = hws_end - j
+                if hws_end < n and text[hws_end] == "\n":
+                    fold_start = _skip_hws(text, hws_end + 1)
+                    if (
+                        fold_start > hws_end + 1
+                        and fold_start < n
+                        and text[fold_start] not in ("\n", ",", "}", "]", ";", "&", "#", ")")
+                    ):
+                        sep_len = fold_start - j
+                        is_nl_fold = True
             if sep_len > 0:
                 val_start = j + sep_len
                 if val_start < n and text[val_start] not in ("\n", ",", "}", "]", ";", "&", "#", ")"):
@@ -1281,8 +1710,12 @@ def _redact_headers_and_auth(text):
                     is_param = token_lower in _PARAM_AUTH_SCHEMES
                     val_end = _consume_auth_scheme_value(text, val_start, is_param)
                     if val_end > val_start:
-                        out.append(text[idx:val_start])
-                        out.append(_REDACTED)
+                        if is_nl_fold:
+                            out.append(text[idx:j])
+                            out.append(" " + _REDACTED)
+                        else:
+                            out.append(text[idx:val_start])
+                            out.append(_REDACTED)
                         idx = val_end
                         i = val_end
                         continue
@@ -1294,13 +1727,13 @@ def _redact_headers_and_auth(text):
 
 _KV_SIMPLE_RE = re.compile(r"([A-Za-z0-9_.-]{1,128})(\\\"|[\"'])?[ \t]*([=:])")
 _KV_SCAN_RE = re.compile(
-    r"(?:^|(?<=[\s\"'?&;#(\[{,:/\\])"
-    r"|(?<=%23)|(?<=%26)|(?<=%3[bBfF])"
-    r"|(?<=%2523)|(?<=%2526)|(?<=%253[bBfF]))"
-    r"((?:[A-Za-z0-9_.-]|%(?!(?:23|26|3[bBfFdD]|25(?:23|26|3[bBfFdD])))[0-9A-Fa-f]{2}){1,128})"
+    r"(?:^|(?<=[\s\"'?&;#(\[{,:=+/\\])"
+    r"|(?<=%2[02367bBcCfF])|(?<=%3[aAbBdDfF])"
+    r"|(?<=%252[02367bBcCfF])|(?<=%253[aAbBdDfF]))"
+    r"((?:[A-Za-z0-9_.-]|%(?!(?:2[02367bBcCfF]|3[aAbBdDfF]|25(?:2[02367bBcCfF]|3[aAbBdDfF])))[0-9A-Fa-f]{2}){1,128})"
     r"(\\\"|[\"'])?[ \t]*(=|:|%3[dD]|%253[dD])"
 )
-_KV_BOUNDARY_CHARS = frozenset((" ", "\t", "\n", "(", "[", "{", ",", ":", "/", "\\"))
+_KV_BOUNDARY_CHARS = frozenset((" ", "\t", "\n", "(", "[", "{", ",", ":", "=", "+", "/", "\\"))
 
 
 def _redact_key_value_params(text):
@@ -1325,15 +1758,19 @@ def _redact_key_value_params(text):
         # Quick skip when the normalized key cannot possibly match a sensitive param.
         if not has_pct:
             rk_low = raw_key.lower()
-            if rk_low != "key" and rk_low not in _SENSITIVE_KEYS:
+            if rk_low.startswith("--") and len(rk_low) > 2:
+                rk_norm_cli = rk_low[2:].replace("-", "_").replace(".", "_")
+                if rk_norm_cli not in _SENSITIVE_KEYS and not rk_norm_cli.endswith(_SENSITIVE_KEY_SUFFIXES):
+                    i = sep_end
+                    continue
+            elif rk_low != "key" and rk_low != "code" and rk_low not in _SENSITIVE_KEYS:
                 if len(rk_low) <= 4 or ("_" not in rk_low and "-" not in rk_low and "." not in rk_low):
                     i = sep_end
                     continue
-                if not rk_low.replace("-", "_").replace(".", "_").endswith(_SENSITIVE_KEY_SUFFIXES):
-                    norm_check = rk_low.replace("-", "_").replace(".", "_")
-                    if norm_check not in _SENSITIVE_KEYS:
-                        i = sep_end
-                        continue
+                norm_check = rk_low.replace("-", "_").replace(".", "_")
+                if norm_check not in _SENSITIVE_KEYS and not norm_check.endswith(_SENSITIVE_KEY_SUFFIXES):
+                    i = sep_end
+                    continue
 
         is_query_delim = False
         quote_mode = ""
@@ -1345,10 +1782,10 @@ def _redact_key_value_params(text):
             quote_mode = text[key_start - 1]
         elif text[key_start - 1] in ("?", "&", ";", "#"):
             is_query_delim = True
-        elif has_pct and key_start >= 3 and _match_pct_delim(text, key_start - 3) == 3:
-            is_query_delim = True
-        elif has_pct and key_start >= 5 and _match_pct_delim(text, key_start - 5) == 5:
-            is_query_delim = True
+        elif has_pct and key_start >= 5 and _match_pct_boundary(text, key_start - 5)[0] == 5:
+            is_query_delim = _match_pct_boundary(text, key_start - 5)[1]
+        elif has_pct and key_start >= 3 and _match_pct_boundary(text, key_start - 3)[0] == 3:
+            is_query_delim = _match_pct_boundary(text, key_start - 3)[1]
         elif text[key_start - 1] in _KV_BOUNDARY_CHARS:
             pass
         else:
@@ -1369,7 +1806,11 @@ def _redact_key_value_params(text):
 
         canonical_sep = ":" if sep_text == ":" else "="
         norm_key = _normalize_param_key(raw_key)
-        if not _is_sensitive_key(norm_key, canonical_sep, is_query_delim):
+        if raw_key.startswith("--") and len(raw_key) > 2:
+            cli_key = norm_key.lstrip("_")
+        else:
+            cli_key = norm_key
+        if not _is_sensitive_key(cli_key, canonical_sep, is_query_delim):
             i = sep_end
             continue
 
@@ -1389,7 +1830,7 @@ def _redact_key_value_params(text):
                 idx = val_end
                 i = val_end
                 continue
-            if norm_key in _AUTH_HEADERS and _is_already_clean_redacted_auth(text[body_start:qend]):
+            if cli_key in _AUTH_HEADERS_NORM and _is_already_clean_redacted_auth(text[body_start:qend]):
                 i = qend + 2 if found else qend
                 continue
             out.append(text[idx:body_start])
@@ -1410,7 +1851,7 @@ def _redact_key_value_params(text):
                 idx = val_end
                 i = val_end
                 continue
-            if norm_key in _AUTH_HEADERS and _is_already_clean_redacted_auth(text[body_start:qend]):
+            if cli_key in _AUTH_HEADERS_NORM and _is_already_clean_redacted_auth(text[body_start:qend]):
                 i = qend + 1 if found else qend
                 continue
             out.append(text[idx:body_start])
@@ -1423,7 +1864,7 @@ def _redact_key_value_params(text):
         if val_end == val_start:
             i = val_start + 1 if val_start < n else n
             continue
-        if norm_key in _AUTH_HEADERS and canonical_sep == ":":
+        if cli_key in _AUTH_HEADERS_NORM and canonical_sep == ":":
             nl = text.find("\n", val_start)
             line_end = n if nl == -1 else nl
             if _is_already_clean_redacted_auth(text[val_start:line_end]):
@@ -1434,6 +1875,127 @@ def _redact_key_value_params(text):
             idx = line_end
             i = line_end
             continue
+        if cli_key in _AUTH_HEADERS_NORM and canonical_sep == "=":
+            after_sp = _skip_hws(text, val_end)
+            if after_sp > val_end and after_sp < n and text[val_start:val_end].lower() in _KNOWN_AUTH_SCHEMES:
+                scheme_end = _consume_auth_scheme_value(
+                    text, after_sp, text[val_start:val_end].lower() in _PARAM_AUTH_SCHEMES
+                )
+                if _is_already_clean_redacted_auth(text[val_start:scheme_end]):
+                    i = scheme_end
+                    continue
+                out.append(text[idx:after_sp])
+                out.append(_REDACTED)
+                idx = scheme_end
+                i = scheme_end
+                continue
+        out.append(text[idx:val_start])
+        out.append(_REDACTED)
+        idx = val_end
+        i = val_end
+    out.append(text[idx:])
+    return "".join(out)
+
+
+_CLI_SENSITIVE_FLAGS = frozenset(
+    (
+        "token",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "auth_token",
+        "session_token",
+        "bearer",
+        "bearer_token",
+        "oauth2_bearer",
+        "client_secret",
+        "app_secret",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "passphrase",
+        "private_key",
+        "secret_key",
+        "access_key",
+        "access_key_id",
+        "secret_access_key",
+        "auth_key",
+        "signing_key",
+        "encryption_key",
+        "master_key",
+        "bot_token",
+        "webhook_secret",
+        "oauth_token",
+        "oauth_secret",
+        "csrf_token",
+        "xsrf_token",
+        "credential",
+        "credentials",
+        "auth",
+        "authorization",
+        "proxy_authorization",
+        "jwt",
+        "session_id",
+        "sessionid",
+        "cookie",
+    )
+)
+_CLI_FLAG_RE = re.compile(r"(?:^|(?<=[\s\"'(\[{;&|]))--([A-Za-z][A-Za-z0-9_-]{0,63})[ \t]+")
+
+
+def _redact_cli_flags(text):
+    """Redact space-separated sensitive CLI flags (e.g. --token <secret>) in O(N) time."""
+    if "--" not in text:
+        return text
+    n = len(text)
+    out = []
+    idx = 0
+    i = 0
+    while i < n:
+        match = _CLI_FLAG_RE.search(text, i)
+        if match is None:
+            break
+        flag_norm = match.group(1).lower().replace("-", "_")
+        val_start = match.end()
+        if flag_norm not in _CLI_SENSITIVE_FLAGS and not flag_norm.endswith(_SENSITIVE_KEY_SUFFIXES):
+            i = val_start
+            continue
+        if val_start >= n or text[val_start] == "\n":
+            i = val_start
+            continue
+        if text[val_start : val_start + 2] == "--":
+            i = val_start
+            continue
+        if text[val_start : val_start + 2] == '\\"':
+            body_start = val_start + 2
+            qend, found = _find_json_string_end(text, body_start, True)
+            out.append(text[idx:body_start])
+            out.append(_REDACTED)
+            idx = qend
+            i = qend + 2 if found else qend
+            continue
+        if text[val_start] in ('"', "'"):
+            qch = text[val_start]
+            body_start = val_start + 1
+            qend, found = _find_quoted_end(text, body_start, qch)
+            out.append(text[idx:body_start])
+            out.append(_REDACTED)
+            idx = qend
+            i = qend + 1 if found else qend
+            continue
+        val_end = _consume_unquoted_value(text, val_start)
+        if val_end <= val_start:
+            i = val_start
+            continue
+        val_head = text[val_start : min(val_end, val_start + 20)]
+        if val_head.lower() in _KNOWN_AUTH_SCHEMES:
+            after = _skip_hws(text, val_end)
+            if after > val_end and after < n and text[after] not in ("\n", ",", ";", "&", "#", ")", "}", "]"):
+                val_end = _consume_auth_scheme_value(text, after, val_head.lower() in _PARAM_AUTH_SCHEMES)
         out.append(text[idx:val_start])
         out.append(_REDACTED)
         idx = val_end
@@ -1456,6 +2018,16 @@ _TOK_HINTS = (
     "".join(("xox", "s-")),
     "".join(("AI", "za")),
     "sk-",
+    "".join(("sk", "_live", "_")),
+    "".join(("sk", "_test", "_")),
+    "".join(("rk", "_live", "_")),
+    "".join(("rk", "_test", "_")),
+    "".join(("xa", "i-")),
+    "".join(("gl", "pat", "-")),
+    "".join(("ya", "29", ".")),
+    "".join(("hf", "_")),
+    "".join(("np", "m_")),
+    "".join(("mf", "a.")),
     "".join(("MI", "IE")),
     "".join(("MI", "IJ")),
     "".join(("MI", "IB")),
@@ -1469,6 +2041,8 @@ def _redact_standalone_tokens(text):
         text = _JWT_RE.sub(_REDACTED_JWT, text)
     if any(p in text for p in _AWS_KEY_PREFIXES):
         text = _AWS_KEY_RE.sub(_REDACTED_KEY, text)
+    if text.count(".") >= 2 and len(text) >= 44:
+        text = _DISCORD_TOKEN_RE.sub(_REDACTED_TOKEN, text)
     if any(p in text for p in _TOK_HINTS):
         text = _TOKEN_RE.sub(_REDACTED_TOKEN, text)
     return text
@@ -1485,8 +2059,10 @@ def sanitize_diagnostic(text, max_len=None):
     s = strip_ansi_and_controls(s)
     s = _redact_pem_blocks(s)
     s = _redact_url_userinfo(s)
+    s = _redact_encoded_uri_userinfo(s)
     s = _redact_headers_and_auth(s)
     s = _redact_key_value_params(s)
+    s = _redact_cli_flags(s)
     s = _redact_standalone_tokens(s)
     if max_len is not None:
         limit = validate_int(max_len, min_value=1, max_value=MAX_ALLOWED_OUTPUT_BYTES, name="max_len")
@@ -1523,6 +2099,8 @@ def _validate_env(env):
         clean_key = _ensure_safe_str(key, "env key", MAX_ARG_LEN)
         if "=" in clean_key:
             raise ValueError("env key must not contain '='")
+        if clean_key == "HOME" and type(val) is not str:
+            raise ValueError("HOME must be an exact str")
         clean_val = _ensure_safe_str(val, "env value", MAX_ARG_LEN, allow_empty=True)
         clean[clean_key] = clean_val
     if "HOME" in clean:
