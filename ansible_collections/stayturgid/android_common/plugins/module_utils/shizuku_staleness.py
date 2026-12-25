@@ -189,13 +189,14 @@ _PPK_META_RE = re.compile(
         r"(?:Encryption|Comment|Public-",
         r"Lines|Private-",
         r"Lines|Private-",
-        r"MAC|Key-Derivation|Argon2-[A-Za-z]+):.*",
+        r"MAC|Private-",
+        r"Hash|Key-Derivation|Argon2-[A-Za-z]+):.*",
     ),
     re.IGNORECASE,
 )
 _PPK_PRIVATE_LINES_RE = re.compile(_join(r"Private", r"-Lines:\s*[0-9]+"), re.IGNORECASE)
 _PPK_PRIVATE_MAC_RE = re.compile(
-    _join(r"(Private", r"-MAC)(\s*:\s*)([^\s\\]+)"),
+    _join(r"(Private", r"-(?:MAC|Hash))(\s*:\s*)([^\s\\]+)"),
     re.IGNORECASE,
 )
 _B64_TAIL_RE = re.compile(r"\A[A-Za-z0-9+/=]{8,}\Z")
@@ -258,6 +259,7 @@ _KEY_EXACT_SECRET = frozenset(
         _join("s", "ig"),
         _join("sign", "ature"),
         _join("s", "as"),
+        _join("x-amz-sign", "ature"),
     )
 )
 _QUERY_EXACT_SECRET = _KEY_EXACT_SECRET | frozenset((_join("k", "ey"), _join("co", "de")))
@@ -1369,7 +1371,12 @@ def _redact_ppk_blocks(text: str) -> str:
     if "-" not in text:
         return text
     low = text.lower()
-    if _join("pu", "tty-") not in low and _join("pri", "vate-lines") not in low and _join("pri", "vate-mac") not in low:
+    if (
+        _join("pu", "tty-") not in low
+        and _join("pri", "vate-lines") not in low
+        and _join("pri", "vate-mac") not in low
+        and _join("pri", "vate-hash") not in low
+    ):
         return text
     allow_lit = _LIT_NEWLINE_RE.search(text) is not None
     lines = _split_lines_preserving_lit(text, allow_lit_escapes=allow_lit)
@@ -1829,6 +1836,7 @@ def _is_complete_benign_host(segment: str) -> bool:
 
 
 _UI_BREAK_RE = re.compile(r"[ \t\n\"'<>\\/?#]")
+_UI_STOP_RE = re.compile(r"[ \t\n\"'<>\\]")
 _AT_SLASH_STOP_RE = re.compile(r"[ \t\n\"'<>\\/?#,;)}\]]")
 _URL_BARE_PW_HINT_RE = re.compile(r"//[^\s\"'<>\\?#]*(?::|%3a|%253a)", re.IGNORECASE)
 
@@ -1851,6 +1859,31 @@ def _redact_url_userinfo(text: str) -> str:
             return text
     next_scheme = text.find("://")
     red_len = len(_RED)
+    peek_at = next_at
+    peek_e1 = next_e1
+    peek_e2 = next_e2
+    # Lazy monotonic outer caches (-2 = uninitialized, -1 = exhausted) keep prefix checks O(1) amortized.
+    next_eq = -2
+    next_red = -2
+    next_raw_colon = -2
+    next_pct = -2
+    next_dot = -2
+    next_close_br = -2
+    next_enc_colon_start = -2
+    next_enc_colon_end = -1
+    next_ui_stop = -2
+    ui_stop_from = 0
+    last_br_enc_key = -1
+    last_br_enc_start = -1
+    last_br_enc_end = -1
+    last_rest_br = -1
+    last_rest_digits_end = -1
+    last_port_colon = -1
+    last_port_digits_end = -1
+    last_pw_key = -1
+    last_pw_red_end = -1
+    last_pw_clean_end = -1
+    last_pw_digits_end = -1
 
     def _next_delim_multi(pos: int) -> Tuple[int, int]:
         nonlocal next_at, next_e1, next_e2
@@ -1871,20 +1904,214 @@ def _redact_url_userinfo(text: str) -> str:
         return best_idx, best_len
 
     def _peek_delim_after(pos: int, lim: int) -> int:
+        nonlocal peek_at, peek_e1, peek_e2
         best = -1
         if next_at != -1:
-            cand = next_at if next_at >= pos else text.find("@", pos, lim)
-            if cand != -1 and cand < lim:
-                best = cand
+            if peek_at != -1 and peek_at < pos:
+                peek_at = text.find("@", pos)
+            if peek_at != -1 and peek_at < lim:
+                best = peek_at
         if has_e1:
-            cand = next_e1 if next_e1 >= pos else low.find("%40", pos, lim)
-            if cand != -1 and cand < lim and (best == -1 or cand < best):
-                best = cand
+            if peek_e1 != -1 and peek_e1 < pos:
+                peek_e1 = low.find("%40", pos)
+            if peek_e1 != -1 and peek_e1 < lim and (best == -1 or peek_e1 < best):
+                best = peek_e1
         if has_e2:
-            cand = next_e2 if next_e2 >= pos else low.find("%2540", pos, lim)
-            if cand != -1 and cand < lim and (best == -1 or cand < best):
-                best = cand
+            if peek_e2 != -1 and peek_e2 < pos:
+                peek_e2 = low.find("%2540", pos)
+            if peek_e2 != -1 and peek_e2 < lim and (best == -1 or peek_e2 < best):
+                best = peek_e2
         return best
+
+    def _has_ui_stop(pos: int, end: int) -> bool:
+        nonlocal next_ui_stop, ui_stop_from
+        if next_ui_stop == -2 or (next_ui_stop != -1 and next_ui_stop < pos):
+            ui_m = _UI_STOP_RE.search(text, pos)
+            next_ui_stop = ui_m.start() if ui_m is not None else -1
+            ui_stop_from = pos
+        elif pos < ui_stop_from:
+            ui_m = _UI_STOP_RE.search(text, pos, ui_stop_from)
+            if ui_m is not None:
+                return ui_m.start() < end
+            ui_stop_from = pos
+        return next_ui_stop != -1 and next_ui_stop < end
+
+    auth_cache_start = -1
+    auth_is_bracket = False
+    auth_close_br = -1
+    auth_enc_start = -1
+    auth_enc_end = -1
+    auth_pw_red_end = -1
+    auth_pw_clean_end = -1
+    auth_pw_digits_end = -1
+    auth_rest_digits_end = -1
+    auth_port_digits_end = -1
+
+    def _ensure_auth_cache(a_start: int, h_limit: int) -> None:
+        nonlocal next_eq, next_red, next_raw_colon, next_pct, next_dot, next_close_br
+        nonlocal next_enc_colon_start, next_enc_colon_end
+        nonlocal last_br_enc_key, last_br_enc_start, last_br_enc_end
+        nonlocal last_rest_br, last_rest_digits_end, last_port_colon, last_port_digits_end
+        nonlocal last_pw_key, last_pw_red_end, last_pw_clean_end, last_pw_digits_end
+        nonlocal auth_cache_start, auth_is_bracket, auth_close_br
+        nonlocal auth_enc_start, auth_enc_end, auth_pw_red_end, auth_pw_clean_end
+        nonlocal auth_pw_digits_end, auth_rest_digits_end, auth_port_digits_end
+        if auth_cache_start == a_start:
+            return
+        auth_cache_start = a_start
+        if next_eq == -2 or (next_eq != -1 and next_eq < a_start):
+            next_eq = text.find("=", a_start)
+        if has_red and (next_red == -2 or (next_red != -1 and next_red < a_start)):
+            next_red = text.find(_RED, a_start)
+        if next_pct == -2 or (next_pct != -1 and next_pct < a_start):
+            next_pct = text.find("%", a_start)
+        if next_dot == -2 or (next_dot != -1 and next_dot < a_start):
+            next_dot = text.find(".", a_start)
+        auth_is_bracket = text[a_start] == "["
+        if auth_is_bracket:
+            if next_close_br == -2 or (next_close_br != -1 and next_close_br < a_start):
+                next_close_br = text.find("]", a_start)
+            auth_close_br = next_close_br if next_close_br != -1 and next_close_br < h_limit else -1
+            if auth_close_br != -1:
+                if auth_close_br == last_br_enc_key:
+                    auth_enc_start = last_br_enc_start
+                    auth_enc_end = last_br_enc_end
+                else:
+                    br_m = _ENC_COLON_RE.search(text, auth_close_br + 1)
+                    if br_m is not None:
+                        auth_enc_start, auth_enc_end = br_m.start(), br_m.end()
+                    else:
+                        auth_enc_start, auth_enc_end = -1, -1
+                    last_br_enc_key = auth_close_br
+                    last_br_enc_start = auth_enc_start
+                    last_br_enc_end = auth_enc_end
+                if auth_close_br + 1 < n and text[auth_close_br + 1] == ":":
+                    if auth_close_br == last_rest_br:
+                        auth_rest_digits_end = last_rest_digits_end
+                    else:
+                        rd = auth_close_br + 2
+                        while rd < n and text[rd].isdigit():
+                            rd += 1
+                        last_rest_br = auth_close_br
+                        last_rest_digits_end = rd
+                        auth_rest_digits_end = rd
+                else:
+                    auth_rest_digits_end = -1
+            else:
+                auth_enc_start = -1
+                auth_enc_end = -1
+                auth_rest_digits_end = -1
+            auth_port_digits_end = -1
+        else:
+            auth_close_br = -1
+            auth_rest_digits_end = -1
+            if next_enc_colon_start == -2 or (next_enc_colon_start != -1 and next_enc_colon_start < a_start):
+                enc_m = _ENC_COLON_RE.search(text, a_start)
+                if enc_m is not None:
+                    next_enc_colon_start, next_enc_colon_end = enc_m.start(), enc_m.end()
+                else:
+                    next_enc_colon_start, next_enc_colon_end = -1, -1
+            auth_enc_start = next_enc_colon_start
+            auth_enc_end = next_enc_colon_end
+            if next_raw_colon == -2 or (next_raw_colon != -1 and next_raw_colon < a_start):
+                next_raw_colon = text.find(":", a_start)
+            if next_raw_colon != -1 and next_raw_colon < h_limit:
+                if next_raw_colon == last_port_colon:
+                    auth_port_digits_end = last_port_digits_end
+                else:
+                    pd = next_raw_colon + 1
+                    while pd < n and text[pd].isdigit():
+                        pd += 1
+                    last_port_colon = next_raw_colon
+                    last_port_digits_end = pd
+                    auth_port_digits_end = pd
+            else:
+                auth_port_digits_end = -1
+        if auth_enc_start != -1 and auth_enc_end < h_limit:
+            pw_s = auth_enc_end
+            if pw_s == last_pw_key:
+                auth_pw_red_end = last_pw_red_end
+                auth_pw_clean_end = last_pw_clean_end
+                auth_pw_digits_end = last_pw_digits_end
+            else:
+                pw_red_end = -1
+                pw_clean_end = -1
+                if has_red:
+                    p = pw_s
+                    while p < n and text[p].isspace():
+                        p += 1
+                    while p < n and text[p] in "\"'":
+                        p += 1
+                    if text.startswith(_RED, p):
+                        pw_red_end = p + red_len
+                        q = pw_red_end
+                        while q < n and text[q] in "\"'":
+                            q += 1
+                        while q < n and text[q].isspace():
+                            q += 1
+                        pw_clean_end = q
+                dd = pw_s
+                while dd < n and text[dd].isdigit():
+                    dd += 1
+                last_pw_key = pw_s
+                last_pw_red_end = pw_red_end
+                last_pw_clean_end = pw_clean_end
+                last_pw_digits_end = dd
+                auth_pw_red_end = pw_red_end
+                auth_pw_clean_end = pw_clean_end
+                auth_pw_digits_end = dd
+        else:
+            auth_pw_red_end = -1
+            auth_pw_clean_end = -1
+            auth_pw_digits_end = -1
+
+    def _has_colon_cred_hint_at(a_start: int, j_pos: int) -> bool:
+        if j_pos <= a_start:
+            return False
+        if auth_is_bracket and (auth_close_br == -1 or auth_close_br >= j_pos):
+            return False
+        if auth_enc_start == -1 or auth_enc_end > j_pos:
+            return False
+        if auth_enc_start > a_start and text[auth_enc_start - 1] == " ":
+            return False
+        if auth_enc_end == j_pos:
+            return True
+        if has_red and auth_pw_red_end != -1 and auth_pw_red_end <= j_pos <= auth_pw_clean_end:
+            return True
+        if j_pos <= auth_pw_digits_end:
+            return False
+        return text[auth_enc_end] != " "
+
+    def _is_complete_benign_host_at(a_start: int, j_pos: int, colon_hint: Optional[bool] = None) -> bool:
+        if j_pos <= a_start or text[a_start] in " \t=":
+            return False
+        if next_eq != -1 and next_eq < j_pos:
+            return False
+        if has_red and next_red != -1 and next_red + red_len <= j_pos:
+            return False
+        if colon_hint if colon_hint is not None else _has_colon_cred_hint_at(a_start, j_pos):
+            return False
+        if auth_is_bracket:
+            if auth_close_br == -1 or auth_close_br >= j_pos:
+                return False
+            rest_start = auth_close_br + 1
+            if rest_start == j_pos:
+                return True
+            return text[rest_start] == ":" and rest_start + 1 < j_pos and j_pos <= auth_rest_digits_end
+        if next_raw_colon != -1 and next_raw_colon < j_pos:
+            port_start = next_raw_colon + 1
+            if port_start == j_pos or j_pos > auth_port_digits_end:
+                return False
+            host_end = next_raw_colon
+        else:
+            host_end = j_pos
+        if host_end == a_start:
+            return False
+        if next_pct != -1 and next_pct < host_end:
+            return False
+        if next_dot != -1 and next_dot < host_end:
+            return True
+        return host_end - a_start == 9 and low[a_start:host_end] == "localhost"
 
     out: List[str] = []
     cursor = 0
@@ -2062,6 +2289,7 @@ def _redact_url_userinfo(text: str) -> str:
         # Scan authority from auth_start using cached quick_m for the first break.
         first_slash = -1
         space_hops = 0
+        auth_ready = False
         j = auth_start
         brk_m = quick_m
         while j < hard_limit:
@@ -2083,14 +2311,21 @@ def _redact_url_userinfo(text: str) -> str:
                     brk_m = _UI_BREAK_RE.search(text, j, hard_limit)
                     continue
                 if first_d > sp and first_slash == -1:
-                    lead_seg = text[auth_start:j]
+                    if j > auth_start and not auth_ready:
+                        _ensure_auth_cache(auth_start, hard_limit)
+                        auth_ready = True
+                    colon_hint = j > auth_start and _has_colon_cred_hint_at(auth_start, j)
                     allow_space = (
-                        not lead_seg
-                        or (has_red and _RED in lead_seg)
-                        or "=" in lead_seg
-                        or _has_colon_cred_hint(lead_seg)
+                        j <= auth_start
+                        or (has_red and next_red != -1 and next_red + red_len <= j)
+                        or (next_eq != -1 and next_eq < j)
+                        or colon_hint
                     )
-                    if not allow_space and not _is_complete_benign_host(lead_seg) and space_hops < 3:
+                    if (
+                        not allow_space
+                        and not _is_complete_benign_host_at(auth_start, j, colon_hint)
+                        and space_hops < 3
+                    ):
                         next_brk = _UI_BREAK_RE.search(text, sp, hard_limit)
                         next_tok_end = next_brk.start() if next_brk is not None else hard_limit
                         next_tok = text[sp:next_tok_end]
@@ -2104,12 +2339,10 @@ def _redact_url_userinfo(text: str) -> str:
                         continue
                 if first_d < j and j == first_d + first_d_len:
                     d_more = _peek_delim_after(sp, hard_limit)
-                    if d_more != -1 and d_more > sp:
-                        between = text[sp:d_more]
-                        if not any(sc in between for sc in _UI_STOP_CHARS):
-                            j = sp
-                            brk_m = _UI_BREAK_RE.search(text, j, hard_limit)
-                            continue
+                    if d_more != -1 and d_more > sp and not _has_ui_stop(sp, d_more):
+                        j = sp
+                        brk_m = _UI_BREAK_RE.search(text, j, hard_limit)
+                        continue
                 break
             if ch in _UI_STOP_CHARS:
                 break
@@ -2121,14 +2354,28 @@ def _redact_url_userinfo(text: str) -> str:
                 d_after = first_d if first_d > j else _peek_delim_after(j + 1, hard_limit)
                 if d_after == -1 or d_after >= hard_limit:
                     break
-                seg = text[auth_start:j]
-                cross_slash = (not seg and not scheme_is_file) or (has_red and _RED in seg) or _has_colon_cred_hint(seg)
-                if not cross_slash and d_after > j + 1 and not _is_complete_benign_host(seg):
-                    between = text[j + 1 : d_after]
-                    if not any(sc in between for sc in _UI_STOP_CHARS):
-                        cross_slash = True
+                if j > auth_start and not auth_ready:
+                    _ensure_auth_cache(auth_start, hard_limit)
+                    auth_ready = True
+                colon_hint = j > auth_start and _has_colon_cred_hint_at(auth_start, j)
+                cross_slash = (
+                    (j <= auth_start and not scheme_is_file)
+                    or (has_red and j > auth_start and next_red != -1 and next_red + red_len <= j)
+                    or colon_hint
+                )
+                if (
+                    not cross_slash
+                    and d_after > j + 1
+                    and not _is_complete_benign_host_at(auth_start, j, colon_hint)
+                    and not _has_ui_stop(j + 1, d_after)
+                ):
+                    cross_slash = True
                 if not cross_slash:
                     break
+                if j > auth_start:
+                    lim_sl = d_after - 1
+                    while j + 1 < lim_sl and text[j + 1] == "/":
+                        j += 1
                 j += 1
                 brk_m = _UI_BREAK_RE.search(text, j, hard_limit)
                 continue
@@ -2138,8 +2385,14 @@ def _redact_url_userinfo(text: str) -> str:
                 d_after = first_d if first_d > j else _peek_delim_after(j + 1, hard_limit)
                 if d_after == -1 or d_after >= hard_limit:
                     break
-                seg = text[auth_start:j]
-                if not seg or (has_red and _RED in seg) or _has_colon_cred_hint(seg):
+                if j > auth_start and not auth_ready:
+                    _ensure_auth_cache(auth_start, hard_limit)
+                    auth_ready = True
+                if (
+                    j <= auth_start
+                    or (has_red and next_red != -1 and next_red + red_len <= j)
+                    or _has_colon_cred_hint_at(auth_start, j)
+                ):
                     j += 1
                     brk_m = _UI_BREAK_RE.search(text, j, hard_limit)
                     continue
@@ -2206,10 +2459,9 @@ def _redact_url_userinfo(text: str) -> str:
                         host_m = _UI_BREAK_RE.search(text, after, hard_limit)
                         host_end = host_m.start() if host_m is not None else hard_limit
                     host_tok = text[after:host_end]
-                    followed_by_slash = host_end < hard_limit and text[host_end] == "/"
-                    if (ui_empty and host_tok and not (has_red and _is_already_redacted(host_tok))) or (
-                        not followed_by_slash and _is_bare_token_host(host_tok)
-                    ):
+                    if (
+                        ui_empty and host_tok and not (has_red and _is_already_redacted(host_tok))
+                    ) or _is_bare_token_host(host_tok):
                         extra_replace = (host_end, _RED)
 
             ui_already_red = ui_empty or (has_red and _is_already_redacted(userinfo))

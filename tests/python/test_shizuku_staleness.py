@@ -328,6 +328,17 @@ def test_sanitize_diag_pem_and_ppk_variants():
     assert "deadbeefcafebabe" not in out_mac_only
     assert _RED in out_mac_only
 
+    ppk_hash_val = _join("cafebabe", "12345678")
+    ppk_hash_line = _join("Pri", "vate-Hash: ", ppk_hash_val)
+    assert _idem(ppk_hash_line) == _join("Pri", "vate-Hash: ", _RED)
+    assert _idem(_join(ppk_hash_line, "\\rnext")) == _join("Pri", "vate-Hash: ", _RED, "\\rnext")
+    out_hash_meta = _idem(_join("Argon2-Salt: ", _SYNTH_VAL, "\\r", pem_body, "\\r", ppk_hash_line))
+    assert _SYNTH_VAL not in out_hash_meta
+    assert pem_body not in out_hash_meta
+    assert ppk_hash_val not in out_hash_meta
+    assert _RED in out_hash_meta
+    assert _idem(_join("Pri", "vate-Hash: ", _RED)) == _join("Pri", "vate-Hash: ", _RED)
+
 
 def test_sanitize_diag_der_and_token_prefixes():
     der80 = _join("M", "II", "A" * 77)
@@ -568,8 +579,16 @@ def test_sanitize_diag_url_edge_cases():
         (_join(scheme, _RED, " ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
         # redacted @ bare token & secret containing @
         (_join(scheme, _RED, "@", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, _RED, "@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "%40", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "%2540", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
         (_join(_RED, "@", _SYNTH_VAL), _SYNTH_VAL),
         (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@", _SYNTH_VAL), _SYNTH_VAL),
+        # query signature param redaction (X-Amz-Signature)
+        (_join("?X-Amz-Sign", "ature=", _SYNTH_VAL, "&ok=1"), _SYNTH_VAL),
+        (_join(scheme, "s3.example.com/o?ok=1&X-Amz-Sign", "ature=", _SYNTH_VAL, "&foo=bar"), _SYNTH_VAL),
+        (_join("?x-amz-sign", "ature=", _SYNTH_VAL), _SYNTH_VAL),
         # https:// space before userinfo/@ (https_sp_at)
         (_join(scheme, " ", _SYNTH_USER, ":", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
         (_join(scheme, " ", _SYNTH_VAL, " @example.com"), _SYNTH_VAL),
@@ -648,6 +667,10 @@ def test_sanitize_diag_url_edge_cases():
     assert _idem(_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@localhost:8080/api")) == _join(
         scheme, _RED, "@localhost:8080/api"
     )
+    assert _idem(_join(scheme, _RED, "@example.com/p")) == _join(scheme, _RED, "@example.com/p")
+    assert _idem(_join(scheme, _RED, "@localhost/p")) == _join(scheme, _RED, "@localhost/p")
+    assert _idem(_join(scheme, _RED, "@myhost:8080/p")) == _join(scheme, _RED, "@myhost:8080/p")
+    assert _idem(_join("?X-Amz-Sign", "ature-Version=4&ok=1")) == _join("?X-Amz-Sign", "ature-Version=4&ok=1")
     assert _idem("shizuku_server_stale=yes") == "shizuku_server_stale=yes"
 
 
@@ -674,6 +697,10 @@ def test_sanitize_diag_50k_linear_timings():
         "many_schemes_at": _join(scheme, "a ") * 4999 + "@",
         "many_schemes_tight": scheme * 6250,
         "https_bare_at_50k": _join(scheme, "@") * 5555,
+        "https_bare_a_slash_50k": _join(scheme, "a/" * 25000, "@"),
+        "https_bare_slashes_50k": _join(scheme, "/" * 50000, "@"),
+        "https_bare_abcd_slash_50k": _join(scheme, "a/b/c/d/" * 6250, "@"),
+        "https_colon_sp_50k": _join(scheme, "a:b " * 12500, "@"),
         "https_bare_at_user_50k": _join(scheme, "a@") * 5000,
         "https_ats_sp_50k": scheme + "@ " * 25000,
         "https_ats_sp_rep_50k": _join(scheme, "a @ ") * 4166,
@@ -713,6 +740,10 @@ def test_sanitize_diag_50k_linear_timings():
 
     # Non-flaky O(N) scaling check (25k vs 50k median-of-3 with floor for low-ms jitter).
     scaling_cases = {
+        "https_bare_a_slash": (_join(scheme, "a/" * 12500, "@"), _join(scheme, "a/" * 25000, "@")),
+        "https_bare_slashes": (_join(scheme, "/" * 25000, "@"), _join(scheme, "/" * 50000, "@")),
+        "https_bare_abcd_slash": (_join(scheme, "a/b/c/d/" * 3125, "@"), _join(scheme, "a/b/c/d/" * 6250, "@")),
+        "https_colon_sp": (_join(scheme, "a:b " * 6250, "@"), _join(scheme, "a:b " * 12500, "@")),
         "https_ats_sp": (scheme + "@ " * 12500, scheme + "@ " * 25000),
         "pct_mixed": (
             (_join("%40%3a%2540%253a/", scheme, "a") * 1000)[:25000],
@@ -725,7 +756,7 @@ def test_sanitize_diag_50k_linear_timings():
     for name, (small, large) in scaling_cases.items():
         t_small, _ = _median_sanitize_sec(small)
         t_large, _ = _median_sanitize_sec(large)
-        limit = max(t_small * 5.0, 0.05)
+        limit = max(t_small * 4.0, 0.05)
         assert t_large < limit, (
             f"{name} scaling regressed: 25k={t_small:.4f}s -> 50k={t_large:.4f}s (limit {limit:.4f}s)"
         )
