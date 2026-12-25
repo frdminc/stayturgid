@@ -842,6 +842,7 @@ def test_sanitize_diagnostic_linear_performance_and_scaling() -> None:
         ("json_esc_rep", _join('{\\"to', 'ken\\":\\"') * 1_000, _join('{\\"to', 'ken\\":\\"') * 4_000),
         ("cli_u", "-u " * 5_000, "-u " * 20_000),
         ("https_bare_at", _join("ht", "tps://", "a@" * 5_000), _join("ht", "tps://", "a@" * 20_000)),
+        ("https_ats_sp", _join("ht", "tps://", "@ " * 6_250), _join("ht", "tps://", "@ " * 25_000)),
         ("at_slash", "a@/" * 4_000, "a@/" * 16_000),
     ]
     for name, small, large in scaling_pairs:
@@ -850,3 +851,110 @@ def test_sanitize_diagnostic_linear_performance_and_scaling() -> None:
         ratio = t_large / t_small
         assert t_large < 0.30, f"{name}: t_large={t_large:.4f}s"
         assert ratio < 8.0, f"{name}: non-linear scaling ratio={ratio:.2f} (small={t_small:.4f}s large={t_large:.4f}s)"
+
+
+def test_wave3_residual_vectors_and_idempotency() -> None:
+    sec = _join("S3cr", "3tVal", "9876X")
+    sec2 = _join("Z9y8", "X7w6V", "5432Q")
+    ed_body = _join("BQYDK2Vw", "BCIEI", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v")
+    ed_key = _join("MC4C", "AQAw", ed_body)
+    assert len(ed_key) == 64
+
+    leak_cases = [
+        # 1. slash_only_pw_bare_colon1 and slash-colon variants
+        ("slash_colon1_red", _join("u/", sec, ":[REDACTED]@example.com/p"), (sec,)),
+        ("slash_colon1_pair", _join("u/", sec, ":", sec2, "@example.com/p"), (sec, sec2)),
+        ("slash_colon1_empty_sec", _join("u/", sec, ":@example.com/p"), (sec,)),
+        ("slash_colon1_seg_pair", _join("u/", sec, ":p/x@example.com/p"), (sec,)),
+        ("slash_colon1_seg_trail_c", _join("u/", sec, ":/x@example.com/p"), (sec,)),
+        ("slash_colon1_seg_trail_red", _join("u/", sec, ":/[REDACTED]@example.com/p"), (sec,)),
+        ("slash_colon1_root_red", _join("/", sec, ":[REDACTED]@example.com/p"), (sec,)),
+        ("slash_colon1_root_pair", _join("/", sec, ":", sec2, "@example.com/p"), (sec, sec2)),
+        ("slash_colon1_root_seg_red", _join("/", sec, ":/[REDACTED]@example.com/p"), (sec,)),
+        ("slash_colon1_root_u_colon", _join("/u:", sec, ":/x@example.com/p"), (sec,)),
+        ("slash_colon1_pct_at", _join("u/", sec, ":[REDACTED]%40example.com/p"), (sec,)),
+        # 2. cli_u_attached (pass-1 full redaction and idempotency)
+        ("cli_u_att_pair", _join("cu", "rl -u", sec, ":", sec2, " https://example.com"), (sec, sec2)),
+        ("cli_u_att_user_sec", _join("cu", "rl -u", "alice:", sec, " https://example.com"), (sec,)),
+        ("cli_u_att_red_sec", _join("cu", "rl -u[REDACTED]:", sec, " https://example.com"), (sec,)),
+        ("cli_u_att_quoted", _join("cu", 'rl -u"alice:', sec, '" https://example.com'), (sec,)),
+        ("cli_u_att_punct", _join("cu", "rl -ualice:", sec, ", next"), (sec,)),
+        ("cli_u_att_wget", _join("wg", "et -ualice:", sec, " https://example.com"), (sec,)),
+        ("cli_u_att_empty_user", _join("cu", "rl -u:", sec, " https://example.com"), (sec,)),
+        ("cli_u_att_at_in_pass", _join("cu", "rl -ualice:p@", sec, " https://example.com"), (sec,)),
+        # 3. der_b64_ed25519 (MC4CAQAw, real 64-char and wrapped/shorter >=40 forms)
+        ("der_ed25519_64", ed_key, (ed_body,)),
+        ("der_ed25519_48", _join("MC4C", "AQAw", "B" * 40), ("B" * 20,)),
+        ("der_ed25519_40", _join("MC4C", "AQAw", "C" * 32), ("C" * 20,)),
+        ("der_ed25519_wrapped", _join("MC4C", "AQAw", "D" * 20, "\\n", "E" * 36), ("E" * 20,)),
+        ("der_x25519_64", _join("MC4C", "AQAw", "BQYDK2VuBCIEI", "F" * 43), ("F" * 20,)),
+        # 4. enc2_tok (2x percent-encoded KV forms)
+        ("enc2_tok_eq", _join("to", "ken%253D", sec, "%2526next%253D1"), (sec,)),
+        ("enc2_tok_short", _join("t", "ok%253D", sec, "%2526next%253D1"), (sec,)),
+        ("enc2_tok_colon_sp", _join("to", "ken%253A%2520", sec, "%2526next%253D1"), (sec,)),
+        ("enc2_tok_json_q", _join("%2522to", "ken%2522%253A%2522", sec, "%2522"), (sec,)),
+        ("enc1_tok_json_q", _join("%22to", "ken%22%3A%22", sec, "%22"), (sec,)),
+        ("enc2_pw_eq_sp", _join("pass", "word%253D", sec, "%2520ok"), (sec,)),
+        ("enc2_apikey_colon", _join("api_", "key%253A", sec, "%2523frag"), (sec,)),
+        ("enc2_query_sp", _join("ht", "tps://example.com/f%253Fto", "ken%253D", sec, "%2520next"), (sec,)),
+        # 5. enc2_bearer (2x percent-encoded Bearer/Authorization forms)
+        ("enc2_bearer_hdr", _join("Author", "ization%253A%2520Bea", "rer%2520", sec), (sec,)),
+        ("enc2_bearer_hdr_nosp", _join("Author", "ization%253ABea", "rer%2520", sec), (sec,)),
+        ("enc2_bearer_mixed", _join("Author", "ization: Bea", "rer%2520", sec), (sec,)),
+        ("enc2_bearer_bare", _join("Bea", "rer%2520", sec), (sec,)),
+        ("enc2_bearer_proxy", _join("Proxy-Author", "ization%253A%2520Bea", "rer%2520", sec), (sec,)),
+        (
+            "enc2_bearer_crlf",
+            _join("Author", "ization%253A%2520Bea", "rer%2520", sec, "%250D%250AX-Ok%253A%25201"),
+            (sec,),
+        ),
+        ("enc2_bearer_lower", _join("bea", "rer%2520", sec), (sec,)),
+        (
+            "enc2_bearer_json_q",
+            _join("%2522Author", "ization%2522%253A%2520%2522Bea", "rer%2520", sec, "%2522"),
+            (sec,),
+        ),
+    ]
+    for name, raw, leaks in leak_cases:
+        once = grant_shizuku.sanitize_diagnostic(raw, limit=1_000_000)
+        twice = grant_shizuku.sanitize_diagnostic(once, limit=1_000_000)
+        for leak in leaks:
+            assert leak not in once, f"leak:{name}: {once!r}"
+        assert "[REDACTED]" in once, f"missing_marker:{name}: {once!r}"
+        assert twice == once, f"idem:{name}: {once!r} != {twice!r}"
+
+    exact_cases = [
+        (_join("cu", "rl -ualice:", sec, " https://example.com"), _join("cu", "rl -u[REDACTED] https://example.com")),
+        (
+            _join("cu", "rl -u[REDACTED]:", sec, " https://example.com"),
+            _join("cu", "rl -u[REDACTED] https://example.com"),
+        ),
+        (
+            _join("cu", 'rl -u"alice:', sec, '" https://example.com'),
+            _join("cu", 'rl -u"[REDACTED]" https://example.com'),
+        ),
+        (_join("cu", "rl -ualice:", sec, ", next"), _join("cu", "rl -u[REDACTED], next")),
+        (_join("u/", sec, ":[REDACTED]@example.com/p"), "u/[REDACTED]:[REDACTED]@example.com/p"),
+        (_join("to", "ken%253D", sec, "%2526next%253D1"), "token%253D[REDACTED]%2526next%253D1"),
+        (
+            _join("Author", "ization%253A%2520Bea", "rer%2520", sec),
+            "Authorization%253A%2520Bearer%2520[REDACTED]",
+        ),
+    ]
+    for raw, expected in exact_cases:
+        once = grant_shizuku.sanitize_diagnostic(raw, limit=1_000_000)
+        assert once == expected
+        assert grant_shizuku.sanitize_diagnostic(once, limit=1_000_000) == expected
+
+    preserve_cases = [
+        "token_ttl%253D3600",
+        "token%253Dexpired",
+        "https://example.com/users/alice@example.com",
+        _join("cu", "rl -u alice:[REDACTED] https://example.com"),
+        _join("cu", "rl -u [REDACTED] https://example.com"),
+        _join("cu", "rl -u[REDACTED] https://example.com"),
+        _join("cu", "rl -u=alice:[REDACTED] https://example.com"),
+        "u/[REDACTED]:[REDACTED]@example.com/p",
+    ]
+    for text in preserve_cases:
+        assert grant_shizuku.sanitize_diagnostic(text, limit=1_000_000) == text

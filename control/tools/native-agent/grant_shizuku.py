@@ -199,18 +199,20 @@ _DIGEST_BARE_RE = re.compile(r"(?<![A-Za-z0-9_])(Digest[ \t]+)([A-Za-z0-9+/=_-]{
 _DIGEST_PARAM_KEYS = frozenset({"nonce", "cnonce", "response", "opaque", "username", "realm"})
 
 _AUTH_HEADER_RE = re.compile(
-    r"([\"']?(?:Proxy-)?Authorization[\"']?[ \t]*(?::|%3[Aa])[ \t]*[\"']?)"
+    r"((?:[\"']|%(?:25)?2[27])?(?:Proxy-)?Authorization(?:[\"']|%(?:25)?2[27])?"
+    r"[ \t]*(?::|%253[Aa]|%3[Aa])(?:[ \t]|%(?:25)?20)*(?:[\"']|%(?:25)?2[27])?)"
     r"(Bearer|Basic|Digest|Token|Bot|ApiKey|OAuth|Hawk|DPoP|Negotiate|NTLM|AWS4-HMAC-SHA256|Signature)"
-    r"([ \t]+|%20)([^\r\n\"';}]+)",
+    r"([ \t]+|%(?:25)?20)([^\r\n\"';}]+)",
     re.IGNORECASE,
 )
 _AUTH_HEADER_ANY_RE = re.compile(
-    r"([\"']?(?:Proxy-)?Authorization[\"']?[ \t]*(?::|%3[Aa])[ \t]*[\"']?)([^\r\n\"';}]+)",
+    r"((?:[\"']|%(?:25)?2[27])?(?:Proxy-)?Authorization(?:[\"']|%(?:25)?2[27])?"
+    r"[ \t]*(?::|%253[Aa]|%3[Aa])(?:[ \t]|%(?:25)?20)*(?:[\"']|%(?:25)?2[27])?)([^\r\n\"';}]+)",
     re.IGNORECASE,
 )
 _AUTH_SCHEME_REDACTED_RE = re.compile(
     r"\A(?:Bearer|Basic|Digest|Token|Bot|ApiKey|OAuth|Hawk|DPoP|Negotiate|NTLM|AWS4-HMAC-SHA256|Signature)"
-    r"(?:[ \t]+|%20)\[REDACTED\]\Z",
+    r"(?:[ \t]+|%(?:25)?20)\[REDACTED\]\Z",
     re.IGNORECASE,
 )
 _WWW_AUTH_DIGEST_RE = re.compile(
@@ -230,7 +232,11 @@ _SENSITIVE_HEADER_RE = re.compile(
     r"[\"']?[ \t]*(?::|=|%3[AaDd])[ \t]*[\"']?)([^\r\n\"';,}]+)",
     re.IGNORECASE,
 )
-_BARE_BEARER_RE = re.compile(r"(?<![A-Za-z0-9_])(Bearer(?:[ \t]+|%20))([^\s\"'<>|,;)}\\]+)", re.IGNORECASE)
+_BARE_BEARER_RE = re.compile(
+    r"((?:(?<![A-Za-z0-9_])|(?<=%22)|(?<=%27)|(?<=%2522)|(?<=%2527))Bearer(?:[ \t]+|%(?:25)?20))"
+    r"([^\s\"'<>|,;)}\\]+)",
+    re.IGNORECASE,
+)
 _BEARER_PROSE_WORDS = frozenset(
     {
         "a",
@@ -509,7 +515,8 @@ _CLI_USER_NO_COLON_RE = re.compile(
     re.IGNORECASE,
 )
 _CURL_U_ATTACHED_RE = re.compile(
-    r"((?<![A-Za-z0-9_-])-u)([^\s\"':;|&)@]+)",
+    r"((?<![A-Za-z0-9_-])-u)"
+    r'("(?:[^"\\]|\\.)*(?:"|\Z)|\'[^\']*(?:\'|\Z)|[^\s"\';|&)=][^\s"\';|&)]*)',
 )
 _SAFE_CLI_U_CMD_RE = re.compile(
     r"(?:\A|[;|&(\n])[ \t]*(?:git|sudo|su|mysql(?:dump)?|mariadb|psql|pg_dump|pg_restore)\b",
@@ -602,14 +609,14 @@ _QUERY_KV_RE = re.compile(
     r"(\?|&|%3[Ff]|%26|%253[Ff]|%2526)"
     r"([A-Za-z0-9_.-]{1,64})"
     r"(=|%3[Dd]|%253[Dd])"
-    r"((?:[^%\s\"'<>&#;,)}]|%(?!26|2526|20|0[AaDd]|3[Bb]|23))+)",
+    r"((?:[^%\s\"'<>&#;,)}]|%(?!26|2526|20|2520|0[AaDd]|250[AaDd]|3[Bb]|253[Bb]|23|2523))+)",
     re.IGNORECASE,
 )
 _KV_PCT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
+    r"(%(?:25)?(?:2[0267Cc]|3[FfBb]|0[AaDd]|7[Bb])|(?<![A-Za-z0-9_.%-]))"
     r"([A-Za-z0-9_.-]{1,64})"
-    r"(%3[AaDd])"
-    r"((?:[^%\s\"'<>&#;,)}]|%(?!26|20|0[AaDd]|3[Bb]))+)",
+    r"((?:%(?:25)?2[27])?(?:%(?:25)?3[Aa](?:[ \t]+|%(?:25)?20)?|%(?:25)?3[Dd])(?:%(?:25)?2[27])?)"
+    r"((?:[^%\s\"'<>&#;,)}]|%(?!26|2526|20|2520|0[AaDd]|250[AaDd]|3[Bb]|253[Bb]|23|2523|22|2522|27|2527))+)",
     re.IGNORECASE,
 )
 _JSON_ESC_PREFIX_RE = re.compile(
@@ -918,6 +925,8 @@ def _strip_outer_quotes(val: str) -> tuple[str, str, str]:
 def _sub_der_b64(match: re.Match[str]) -> str:
     raw = match.group(0)
     compact = raw.replace("\r", "").replace("\n", "").replace("\\n", "")
+    if compact.startswith("MC4CAQAw") and len(compact) >= 40:
+        return _REDACTED
     return _REDACTED if len(compact) >= 80 else raw
 
 
@@ -1476,45 +1485,43 @@ def _redact_bare_at_uris(text: str, lower: str, has_pct: bool) -> str:
             seg = text[seg_start : left - 1]
             if "://" not in seg:
                 if not seg or seg.endswith(":"):
-                    if not _is_placeholder(userinfo):
-                        if seg.startswith("/") and len(seg) > 2:
-                            inner_seg = seg[1:-1]
-                            if ":" in inner_seg:
-                                sc = inner_seg.find(":")
-                                seg_repl = f"/{inner_seg[:sc]}:{_REDACTED}"
-                            elif not _is_placeholder(inner_seg):
-                                seg_repl = f"/{_REDACTED}:"
-                            else:
-                                seg_repl = seg
-                            out.append(text[pos:seg_start])
-                            out.append(f"{seg_repl}/{_REDACTED}{at_tok}{host_and_path}")
-                            pos = end
-                            search_from = end
-                            continue
-                        if ":" in userinfo:
-                            cpos = userinfo.find(":")
-                            user, sec = userinfo[:cpos], userinfo[cpos + 1 :]
-                            if sec and not _is_placeholder(sec):
-                                out.append(text[pos:left])
-                                out.append(f"{user}:{_REDACTED}{at_tok}{host_and_path}")
-                                pos = end
-                                search_from = end
-                                continue
-                            if not sec and user and not _is_placeholder(user):
-                                out.append(text[pos:left])
-                                out.append(f"{_REDACTED}:{at_tok}{host_and_path}")
-                                pos = end
-                                search_from = end
-                                continue
-                        else:
-                            out.append(text[pos:left])
-                            out.append(f"{_REDACTED}{at_tok}{host_and_path}")
-                            pos = end
-                            search_from = end
-                            continue
+                    seg_repl = seg
+                    if seg.endswith(":") and "/" in seg[:-1]:
+                        before_c = seg[:-1]
+                        sl = before_c.rfind("/")
+                        s_tail = before_c[sl + 1 :]
+                        if ":" in s_tail:
+                            sc = s_tail.find(":")
+                            su, ss = s_tail[:sc], s_tail[sc + 1 :]
+                            new_su = _REDACTED if (su and not _is_placeholder(su)) else su
+                            new_ss = _REDACTED if (ss and not _is_placeholder(ss)) else ss
+                            seg_repl = f"{before_c[: sl + 1]}{new_su}:{new_ss}:"
+                        elif s_tail and not _is_placeholder(s_tail):
+                            seg_repl = f"{before_c[: sl + 1]}{_REDACTED}:"
+                    if ":" in userinfo:
+                        cpos = userinfo.find(":")
+                        user, sec = userinfo[:cpos], userinfo[cpos + 1 :]
+                        new_user = _REDACTED if (user and not _is_placeholder(user)) else user
+                        new_sec = _REDACTED if (sec and not _is_placeholder(sec)) else sec
+                        ui_repl = f"{new_user}:{new_sec}"
+                    elif userinfo and not _is_placeholder(userinfo):
+                        ui_repl = _REDACTED
+                    else:
+                        ui_repl = userinfo
+                    if seg_repl != seg or ui_repl != userinfo:
+                        out.append(text[pos:seg_start])
+                        out.append(f"{seg_repl}/{ui_repl}{at_tok}{host_and_path}")
+                        pos = end
+                        search_from = end
+                        continue
                 elif ":" in seg and _HOST_PORT_NUM_RE.fullmatch(seg) is None:
                     cpos = seg.find(":")
                     user = seg[:cpos]
+                    if "/" in user:
+                        sl = user.rfind("/")
+                        u_tail = user[sl + 1 :]
+                        if u_tail and not _is_placeholder(u_tail):
+                            user = f"{user[: sl + 1]}{_REDACTED}"
                     out.append(text[pos:seg_start])
                     out.append(f"{user}:{_REDACTED}{at_tok}{host_and_path}")
                     pos = end
@@ -1523,9 +1530,11 @@ def _redact_bare_at_uris(text: str, lower: str, has_pct: bool) -> str:
                 elif ":" in userinfo:
                     cpos = userinfo.find(":")
                     user, sec = userinfo[:cpos], userinfo[cpos + 1 :]
-                    if sec and not _is_placeholder(sec):
+                    new_user = _REDACTED if (user and not _is_placeholder(user)) else user
+                    new_sec = _REDACTED if (sec and not _is_placeholder(sec)) else sec
+                    if new_user != user or new_sec != sec:
                         out.append(text[pos:left])
-                        out.append(f"{user}:{_REDACTED}{at_tok}{host_and_path}")
+                        out.append(f"{new_user}:{new_sec}{at_tok}{host_and_path}")
                         pos = end
                         search_from = end
                         continue
@@ -1692,13 +1701,16 @@ def _sub_cli_user_no_colon(match: re.Match[str]) -> str:
 
 def _sub_curl_u_attached(match: re.Match[str]) -> str:
     prefix, raw_val = match.group(1), match.group(2)
-    val, trail = _peel_trailing_punct(raw_val)
-    if not val or _is_placeholder(val) or ":" in val:
+    open_q, inner, close_q = _strip_outer_quotes(raw_val)
+    trail = ""
+    if not open_q:
+        inner, trail = _peel_trailing_punct(inner)
+    if not inner or _is_placeholder(inner):
         return match.group(0)
     ctx = match.string[max(0, match.start() - 48) : match.start()]
     if _CURL_U_CTX_RE.search(ctx) is None:
         return match.group(0)
-    return f"{prefix}{_REDACTED}{trail}"
+    return f"{prefix}{open_q}{_REDACTED}{close_q}{trail}"
 
 
 _KV_EXACT_FAST = frozenset(
@@ -1798,7 +1810,7 @@ def _sub_query_kv(match: re.Match[str]) -> str:
 
 
 def _sub_kv_pct(match: re.Match[str]) -> str:
-    key_name, sep, raw_val = match.group(1), match.group(2), match.group(3)
+    prefix, key_name, sep, raw_val = match.group(1), match.group(2), match.group(3), match.group(4)
     base_key = _classify_kv_key(key_name)
     if base_key is None:
         return match.group(0)
@@ -1807,7 +1819,7 @@ def _sub_kv_pct(match: re.Match[str]) -> str:
         return match.group(0)
     if base_key in _KV_LENIENT_KEYS and inner.lower() in _KV_STATUS_WORDS:
         return match.group(0)
-    return f"{key_name}{sep}{_REDACTED}{trail}"
+    return f"{prefix}{key_name}{sep}{_REDACTED}{trail}"
 
 
 def _redact_json_esc_kv(text: str) -> str:
@@ -2065,7 +2077,7 @@ def sanitize_diagnostic(value: object, *, limit: int = MAX_DIAG_LEN) -> str:
         ) and ("=" in text or "%3d" in lower or "%253d" in lower):
             text = _QUERY_KV_RE.sub(_sub_query_kv, text)
             lower = text.lower()
-        if "%3" in lower:
+        if "%3" in lower or "%253" in lower:
             text = _KV_PCT_RE.sub(_sub_kv_pct, text)
             lower = text.lower()
         if ('\\"' in text or "\\'" in text) and (":" in text or "=" in text):
