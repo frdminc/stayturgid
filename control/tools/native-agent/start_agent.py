@@ -602,6 +602,7 @@ _SCHEME_SEP_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,20}(?:://|%3a%2f%2f|%253a%2
 _UI_STOP_CHARS = frozenset(" \t\r\n<>\"'();,?#")
 _UI_STOP_SLASH_CHARS = _UI_STOP_CHARS | {"/"}
 _BARE_STOP_BEFORE = frozenset(" \t\r\n<>\"'();,?#=/\\")
+_BARE_STOP_BEFORE_NOSLASH = _BARE_STOP_BEFORE - {"/"}
 _BARE_LIMIT_CHARS = frozenset(" \t\r\n\"'`,;!?()<>")
 _BARE_LIMIT_RE = re.compile(r"""[\s"'`,;!?()<>]""")
 _BARE_LIMIT_PCT_RE = re.compile(r"""[\s"'`,;!?()<>]|%2f|%252f""")
@@ -1706,12 +1707,80 @@ def _redact_scheme_userinfo(text: str) -> str:
     return "".join(out)
 
 
+def _find_smuggled_redacted_slash_start(
+    text: str,
+    start: int,
+    floor: int,
+    *,
+    has_pct: bool,
+    lower: str,
+    allow_lead_ws: bool = False,
+) -> int:
+    """Walk backward across slash-separated segments to an earlier [REDACTED] marker."""
+    p = start
+    saw_slash = False
+    found = -1
+    if allow_lead_ws:
+        while p > floor and text[p - 1] in (" ", "\t"):
+            p -= 1
+    while p > floor:
+        if p >= floor + _RED_LEN and text[p - _RED_LEN : p] == _RED:
+            p -= _RED_LEN
+            if saw_slash:
+                found = p
+            continue
+        ch = text[p - 1]
+        if ch == "/":
+            if (p >= 3 and text[p - 3 : p] in ("://", "=//")) or (
+                p >= 2 and text[p - 2 : p] == "//" and (p == 2 or text[p - 3] in _UI_STOP_CHARS)
+            ):
+                break
+            saw_slash = True
+            p -= 1
+            while p > floor and text[p - 1] in (" ", "\t"):
+                p -= 1
+            continue
+        if has_pct and p >= floor + 3 and lower[p - 3 : p] == "%2f":
+            if p >= 9 and lower[p - 9 : p] == "%3a%2f%2f":
+                break
+            saw_slash = True
+            p -= 3
+            while p > floor and text[p - 1] in (" ", "\t"):
+                p -= 1
+            continue
+        if has_pct and p >= floor + 5 and lower[p - 5 : p] == "%252f":
+            if p >= 15 and lower[p - 15 : p] == "%253a%252f%252f":
+                break
+            saw_slash = True
+            p -= 5
+            while p > floor and text[p - 1] in (" ", "\t"):
+                p -= 1
+            continue
+        if ch in (" ", "\t"):
+            ws = p
+            while ws > floor and text[ws - 1] in (" ", "\t"):
+                ws -= 1
+            if ws > floor and (
+                text[ws - 1] == "/"
+                or (has_pct and ws >= floor + 3 and lower[ws - 3 : ws] == "%2f")
+                or (has_pct and ws >= floor + 5 and lower[ws - 5 : ws] == "%252f")
+            ):
+                p = ws
+                continue
+            break
+        if ch in _BARE_STOP_BEFORE_NOSLASH:
+            break
+        p -= 1
+    return found
+
+
 def _redact_bare_at_slash(text: str) -> str:
     """Linear O(N) redactor for bare @, %40, %2540, and smuggled [REDACTED] prefixes."""
     if "@" not in text and "%40" not in text.lower() and "%2540" not in text.lower():
         return text
     n = len(text)
     has_pct = "%" in text
+    has_red = _RED in text
     lower = text.lower() if has_pct else text
     limit_re = _BARE_LIMIT_PCT_RE if has_pct else _BARE_LIMIT_RE
     limit_hay = lower if has_pct else text
@@ -1900,6 +1969,24 @@ def _redact_bare_at_slash(text: str) -> str:
                     tok_start = slash_end
                     tok = text[tok_start:last_marker_pos]
 
+        if has_red and (tok or smug_redacted_start != -1 or tok_prefix_redacted):
+            slash_anchor = (
+                smug_redacted_start
+                if smug_redacted_start != -1
+                else (tok_start - _RED_LEN if tok_prefix_redacted and tok_start >= _RED_LEN else tok_start)
+            )
+            if slash_anchor > floor:
+                smug_slash_start = _find_smuggled_redacted_slash_start(
+                    text,
+                    slash_anchor,
+                    floor,
+                    has_pct=has_pct,
+                    lower=lower,
+                    allow_lead_ws=(smug_redacted_start == -1 and tok == _RED),
+                )
+                if smug_slash_start != -1:
+                    smug_redacted_start = smug_slash_start
+
         host_part = text[after_last : (slash_pos if slash_pos != -1 else full_end)]
         tok_is_enc_slash = (
             has_pct and (last_marker_pos - tok_start) in (3, 5) and lower[tok_start:last_marker_pos] in ("%2f", "%252f")
@@ -1943,6 +2030,8 @@ def _redact_bare_at_slash(text: str) -> str:
                         or (has_pct and scan_uri >= 15 and lower[scan_uri - 15 : scan_uri] == "%253a%252f%252f")
                     ):
                         replace_start = scan_uri
+                if replace_start >= 3 and text[replace_start - 3 : replace_start] == "//=":
+                    replace_start -= 1
             elif tok_prefix_redacted and tok_start >= _RED_LEN:
                 replace_start = tok_start - _RED_LEN
             else:
@@ -2476,7 +2565,11 @@ def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
     s = _redact_cli_flags(s)
     s = _redact_query_params(s)
     s = _redact_scheme_userinfo(s)
+    s_before_bare = s
     s = _redact_bare_at_slash(s)
+    if s != s_before_bare and "%" in s_before_bare:
+        s = _redact_scheme_userinfo(s)
+        s = _redact_bare_at_slash(s)
     s = _redact_uri_tails(s)
     s = _redact_kv(s)
     s = _redact_prose(s)
@@ -2486,7 +2579,12 @@ def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
         if "@" in s or "%" in s:
             s_low = s.lower()
             if "@" in s or "%40" in s_low or "%2540" in s_low:
-                s = _redact_red_at_bare(s)
+                s_after = _redact_red_at_bare(s)
+                if s_after != s:
+                    s = _redact_bare_at_slash(s_after)
+                    if s != s_after:
+                        s = _redact_scheme_userinfo(s)
+                        s = _redact_bare_at_slash(s)
     if max_len is not None:
         s = _truncate_non_splitting(s, max_len)
     return s
@@ -2577,8 +2675,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(raw_argv, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(raw_argv, Sequence):
         sys.stderr.write(_USAGE)
         return 2
-    args = list(raw_argv)
-    if not args or len(args) > 2:
+    try:
+        argc = len(raw_argv)
+        if argc == 0 or argc > 2:
+            sys.stderr.write(_USAGE)
+            return 2
+        args = [raw_argv[i] for i in range(argc)]
+    except (TypeError, LookupError, ValueError, RuntimeError):
         sys.stderr.write(_USAGE)
         return 2
 

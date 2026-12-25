@@ -7,6 +7,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -95,12 +96,23 @@ def test_sys_path_insertion_is_idempotent() -> None:
         {"target": "s24"},
         {"s24"},
         123,
+        range(10**9),
     ],
 )
 def test_main_rejects_invalid_argv(bad_argv: Any, capsys: pytest.CaptureFixture[str]) -> None:
     assert start_agent.main(bad_argv) == 2
     err = capsys.readouterr().err
     assert "usage: start_agent.py" in err
+
+    class _BadSeq(Sequence[str]):
+        def __getitem__(self, index: Any) -> Any:
+            raise IndexError("boom")
+
+        def __len__(self) -> int:
+            return 1
+
+    assert start_agent.main(_BadSeq()) == 2
+    assert "usage: start_agent.py" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -498,6 +510,53 @@ def test_sanitize_diagnostic_secrets_ppk_ovh_der_uri_and_tokens() -> None:
         ("smug_bearer", _join(_BEARER, " //", _RED, " ", _RED, " ", _SYNTH), [_SYNTH]),
         ("smug_tok_is", _join(_TOK_WORD, " is ", _RED, "/", _SYNTH), [_SYNTH]),
         ("smug_pct_slash", _join(_RED, "%2f", _TOK, "%40example.com/p"), [_TOK]),
+        ("red_smug_slash", _join("ht", "tps://", _RED, "/", _SYNTH, "/", _RED, "@example.com/p"), [_SYNTH]),
+        (
+            "red_smug_slash_multi",
+            _join("ht", "tps://", _RED, "/", _SYNTH, "/", _TOK, "/", _RED, "@example.com/p"),
+            [_SYNTH, _TOK],
+        ),
+        (
+            "red_smug_slash_unred_tail",
+            _join("ht", "tps://", _RED, "/", _SYNTH, "/", _TOK, "@example.com/p"),
+            [_SYNTH, _TOK],
+        ),
+        ("red_smug_slash_pct_at", _join("ht", "tps://", _RED, "/", _SYNTH, "/", _RED, "%40example.com/p"), [_SYNTH]),
+        (
+            "red_smug_slash_pct25_at",
+            _join("ht", "tps://", _RED, "/", _SYNTH, "/", _RED, "%2540example.com/p"),
+            [_SYNTH],
+        ),
+        (
+            "red_smug_slash_pct_mixed",
+            _join("ht", "tps://", _RED, "%2f", _SYNTH, "/", _RED, "@example.com/p"),
+            [_SYNTH],
+        ),
+        ("red_smug_slash_bare_pct", _join(_RED, "%2f", _SYNTH, "%2f", _RED, "@example.com/p"), [_SYNTH]),
+        ("red_smug_slash_ws", _join("ht", "tps://", _RED, " /", _SYNTH, "/ ", _RED, "@example.com/p"), [_SYNTH]),
+        ("red_smug_slash_space_tail", _join("ht", "tps://", _RED, "/", _SYNTH, " ", _RED, "@example.com/p"), [_SYNTH]),
+        ("red_smug_slash_eq", _join("//=", _RED, "/", _SYNTH, "/", _RED, "@example.com/p"), [_SYNTH]),
+        ("red_smug_slash_host_secret", _join("ht", "tps://", _RED, "/", _SYNTH, "/", _RED, "@", _TOK), [_SYNTH, _TOK]),
+        (
+            "red_smug_slash_user_red",
+            _join("ht", "tps://", _USER, ":", _RED, "/", _SYNTH, "/", _RED, "@example.com/p"),
+            [_USER, _SYNTH],
+        ),
+        (
+            "red_smug_slash_enc1",
+            _join("ht", "tps%3a%2f%2f", _RED, "%2f", _SYNTH, "/", _RED, "@example.com/p"),
+            [_SYNTH],
+        ),
+        (
+            "red_smug_slash_chained_pct",
+            _join(_RED, "@", _RED, "%2F", _RED, "@example.com/p"),
+            ["%2F"],
+        ),
+        (
+            "red_smug_slash_after_red_at",
+            _join("ht", "tp://", _RED, "@", _SYNTH, "/", _TOK, "/", _RED, "@example.com/p"),
+            [_SYNTH, _TOK],
+        ),
         ("token_ttl_secret", _join(_TOK_WORD, "_ttl=", _SYNTH), [_SYNTH]),
         ("json_pw", _join('{"', _PW_WORD, '":"', _PW, '"}'), [_PW]),
         (
@@ -603,6 +662,10 @@ def test_sanitize_diagnostic_trail_cli_and_preservation() -> None:
         "alice@example.com",
         "git@github.com:org/repo",
         "@scope/pkg",
+        _join("ht", "tps://example.com/users/", _RED, "/profile/@alice"),
+        _join("path/", _RED, "/file.txt and alice@example.com"),
+        _join("msg=", _RED, " user=alice@example.com"),
+        _join("url=ht", "tps://", _RED, "/doc?email=alice@example.com"),
     ]
     for sample in preserved:
         assert _idem(sample) == sample
@@ -639,6 +702,8 @@ def test_sanitizer_50k_linear_timings_and_scaling() -> None:
         "pct_at_slash": "%40%2f" * 8_333,
         "pct25_at_slash": "%2540%252f" * 5_000,
         "crlf_hdr": _join(_HDR_AUTH, ": [REDACTED] X-Next: ok ") * 1_200,
+        "smug_red_slash_50k": _join(_RED, "/a/") * 3_800 + _join(_RED, "@example.com/p"),
+        "smug_red_slash_pct_50k": _join("ht", "tps://", _RED) + "%2fa" * 12_000 + _join("%2f", _RED, "@example.com/p"),
         "plain_100k": "rc=0 path=/opt/app ok:true " * 3_700,
     }
     slow: list[str] = []
@@ -662,6 +727,11 @@ def test_sanitizer_50k_linear_timings_and_scaling() -> None:
         ),
         ("https_ats_sp", _join("ht", "tps://") + "@ " * 6_250, _join("ht", "tps://") + "@ " * 25_000),
         ("pct_at_slash", "%40%2f" * 2_000, "%40%2f" * 8_000),
+        (
+            "smug_red_slash",
+            _join(_RED, "/a/") * 950 + _join(_RED, "@example.com/p"),
+            _join(_RED, "/a/") * 3_800 + _join(_RED, "@example.com/p"),
+        ),
     ]
     superlinear: list[str] = []
     for name, small, big in scaling_pairs:
