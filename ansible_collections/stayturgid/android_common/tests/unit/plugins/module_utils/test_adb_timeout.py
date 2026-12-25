@@ -865,3 +865,141 @@ def test_sanitize_wave3_residuals():
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.30, "%s took %.4fs" % (name, elapsed)
         assert at._sanitize_diagnostic(res) == res, "%s not idempotent" % name
+
+
+def test_sanitize_wave4_residuals():
+    sec = _j("s", "E", "c", "R", "3t", "99", "xy")
+    tok_lbl = _j("to", "ken")
+    auth_lbl = _j("Auth", "orization")
+    b_lbl = _j("Bea", "rer")
+    ck_lbl = _j("Coo", "kie")
+    red = "[REDACTED]"
+
+    # eq_dbl_slash_red_red_sp (with and without '@', plus slash bridge)
+    for sample, expected in (
+        (_j("=//", red, " ", red, " ", sec), _j("=//", red)),
+        (_j("url=//", red, " ", red, " ", sec, " next=1"), _j("url=//", red, " next=1")),
+        (_j("ht", "tps://=", red, " ", red, " ", sec), _j("ht", "tps://", red)),
+        (_j("//=", red, " ", red, " ", sec), _j("//", red)),
+        (_j("=//", red, " ", red, " ", sec, "/x@example.com/p"), _j("=//", red, "@example.com/p")),
+        (_j("=//", red, " ", red, " expired"), _j("=//", red, " expired")),
+    ):
+        assert _assert_idempotent(sample) == expected, (sample, expected)
+
+    # slash_only_pw_bare_colon2
+    for sample, expected in (
+        (_j("u:", sec, "/x@example.com/p"), _j(red, "@example.com/p")),
+        (_j("u:", sec, "/a/b@example.com/p"), _j(red, "@example.com/p")),
+        (_j("/u:", sec, "/x@example.com/p"), _j("/", red, "@example.com/p")),
+        (_j("ht", "tps://u:", sec, "/x@example.com/p"), _j("ht", "tps://", red, "@example.com/p")),
+        (_j("url=u:", sec, "/x@example.com/p"), _j("url=", red, "@example.com/p")),
+        (_j("u%3a", sec, "/x%40example.com/p"), _j(red, "%40example.com/p")),
+        ("visit https://example.com:8443/x@example.com/p", "visit https://example.com:8443/x@example.com/p"),
+        ("visit https://localhost:8080/x@example.com/p", "visit https://localhost:8080/x@example.com/p"),
+        ("visit https://example.com/a:b/c@example.com/p", "visit https://example.com/a:b/c@example.com/p"),
+    ):
+        assert _assert_idempotent(sample) == expected, (sample, expected)
+
+    # cli_bearer_dbl_slash_red_red (must collapse on pass 1 and stay idempotent)
+    for sample, expected in (
+        (_j("curl --oauth2-", b_lbl.lower(), "=//", red, " ", red, " ", sec), _j("curl --oauth2-bearer=", red)),
+        (
+            _j("curl --oauth2-", b_lbl.lower(), "=//", red, " ", red, " ", sec, " --verbose"),
+            _j("curl --oauth2-bearer=", red, " --verbose"),
+        ),
+        (_j("curl --", b_lbl.lower(), "=//", red, " ", red, " ", sec), _j("curl --bearer=", red)),
+        (_j(b_lbl, "=//", red, " ", red, " ", sec), _j("Bearer=", red)),
+        (_j(tok_lbl, "=//", red, " ", red, " ", sec), _j("token=", red)),
+        (_j("curl --oauth2-", b_lbl.lower(), " //", red, " ", red, " ", sec), _j("curl --oauth2-bearer ", red)),
+    ):
+        out = _assert_idempotent(sample)
+        assert sec not in out, (sample, out)
+        assert out == expected, (sample, out, expected)
+
+    # der_b64_ed25519 (48-byte PKCS#8 Ed25519 -> 64 base64 chars prefixed with MC4CAQAw)
+    ed_64 = _j("MC4", "CAQAw", "BQYDK2VwBCIEI", "A" * 40, "AAA")
+    ed_pad = _j("MC4", "CAQAw", "B" * 54, "==")
+    ed_short = _j("MC4", "CAQAw", "A" * 20)
+    assert _assert_idempotent(_j("err ", ed_64, " end")) == _j("err ", red, " end")
+    assert _assert_idempotent(_j("key=", ed_64, " ok")) == _j("key=", red, " ok")
+    assert _assert_idempotent(_j('{"k":"', ed_64, '"}')) == _j('{"k":"', red, '"}')
+    assert _assert_idempotent(ed_pad) == red
+    assert _assert_idempotent(ed_short) == ed_short
+
+    # Expanded-battery 1x and 2x percent-encoded KV, Bearer, and Cookie forms
+    for sample, expected in (
+        (_j(tok_lbl, "%3D", sec), _j(tok_lbl, "%3D", red)),
+        (_j(tok_lbl, "%3d", sec), _j(tok_lbl, "%3d", red)),
+        (
+            _j("ht", "tps://example.com/p%3F", tok_lbl, "%3D", sec, "%26ok%3D1"),
+            _j("ht", "tps://example.com/p%3F", tok_lbl, "%3D", red, "%26ok%3D1"),
+        ),
+        (_j("%22", tok_lbl, "%22%3A%22", sec, "%22"), _j("%22", tok_lbl, "%22%3A%22", red, "%22")),
+        (_j(tok_lbl, "%3D", red, "%20", sec), _j(tok_lbl, "%3D", red)),
+        (_j("foo%26", tok_lbl, "=", sec, "&ok=1"), _j("foo%26", tok_lbl, "=", red, "&ok=1")),
+        (_j(tok_lbl, "%253D", sec), _j(tok_lbl, "%253D", red)),
+        (
+            _j("ht", "tps://example.com/p%253F", tok_lbl, "%253D", sec, "%2526ok%253D1"),
+            _j("ht", "tps://example.com/p%253F", tok_lbl, "%253D", red, "%2526ok%253D1"),
+        ),
+        (_j("%2522", tok_lbl, "%2522%253A%2522", sec, "%2522"), _j("%2522", tok_lbl, "%2522%253A%2522", red, "%2522")),
+        (_j(tok_lbl, "%253D%255BREDACTED%255D%2520", sec), _j(tok_lbl, "%253D", red)),
+        (_j(b_lbl, "%20", sec), _j(b_lbl, "%20", red)),
+        (_j(b_lbl, "+", sec), _j(b_lbl, "+", red)),
+        (_j(auth_lbl, "%3A%20", b_lbl, "%20", sec), _j(auth_lbl, "%3A%20", red)),
+        (_j(auth_lbl, "%3A+", b_lbl, "+", sec), _j(auth_lbl, "%3A+", red)),
+        (_j(b_lbl, "%20", red, "%20", sec), _j(b_lbl, "%20", red)),
+        (_j(b_lbl, "%2520", sec), _j(b_lbl, "%2520", red)),
+        (_j(auth_lbl, "%253A%2520", b_lbl, "%2520", sec), _j(auth_lbl, "%253A%2520", red)),
+        (_j(b_lbl, "%2520", red, "%2520", sec), _j(b_lbl, "%2520", red)),
+        (_j(ck_lbl, "%3A%20sid%3D", sec), _j(ck_lbl, "%3A%20", red)),
+        (_j(ck_lbl, "%3Dsid%3D", sec), _j(ck_lbl, "%3D", red)),
+        (_j(ck_lbl, "%3A%20sid%3D", sec, "%3B%20HttpOnly"), _j(ck_lbl, "%3A%20", red)),
+        (_j(ck_lbl, "%3A%20sid%3D", sec, "%0D%0AX-Next%3A%20ok"), _j(ck_lbl, "%3A%20", red, "%0D%0AX-Next%3A%20ok")),
+        (_j("Set-", ck_lbl, "%3A%20sid%3D", sec, "%3B%20Secure"), _j("Set-", ck_lbl, "%3A%20", red)),
+        (_j(ck_lbl, "%253A%2520sid%253D", sec), _j(ck_lbl, "%253A%2520", red)),
+        (_j(ck_lbl, "%253Dsid%253D", sec), _j(ck_lbl, "%253D", red)),
+        (
+            _j("ht", "tps://example.com/?h=", ck_lbl, "%3A%20sid%3D", sec, "%26ok%3D1"),
+            _j("ht", "tps://example.com/?h=", ck_lbl, "%3A%20", red, "%26ok%3D1"),
+        ),
+    ):
+        out = _assert_idempotent(sample)
+        assert sec not in out, (sample, out)
+        assert out == expected, (sample, out, expected)
+
+    # Benign percent-encoded keys, prose, and already-redacted forms stay intact.
+    for keep in (
+        "foo%3Dbar",
+        "max_tokens%3D512",
+        "token_ttl%3D3600",
+        "ovh_region%3Deu",
+        "https%3A%2F%2Fexample.com%2Fp%3Fa%3D1%26b%3D2",
+        _j(b_lbl, "%20expired"),
+        _j(b_lbl, "%20", red),
+        _j(tok_lbl, "%3D", red),
+        _j(tok_lbl, "%253D", red),
+        _j(tok_lbl, "%3D%5BREDACTED%5D"),
+        _j(ck_lbl, "%3A%20", red),
+        _j(auth_lbl, "%3A%20", red),
+        _j(tok_lbl, "%3D", red, "%20expired"),
+        _j(tok_lbl, "%3D", red, "%20next%3D1"),
+    ):
+        assert _assert_idempotent(keep) == keep
+
+    # Ensure new paths stay strictly linear at ~50k chars.
+    for name, payload in (
+        ("ed25519_rep_50k", _j("MC4", "CAQAw") * 6250),
+        ("enc_pct3d_50k", "%3d" * 17000),
+        ("enc_delim_raw_50k", "%26a" * 12500),
+        ("enc_bearer_50k", _j(b_lbl, "%20") * 5500),
+        ("enc_cookie_50k", _j(ck_lbl, "%3A%20") * 4100),
+        ("eq_dbl_red_noat_50k", _j("=//", red, " ") * 3500 + "s"),
+        ("slash_colon_many_at_50k", "u:p/x@e.com " * 4000),
+        ("cli_bearer_50k", _j("curl --oauth2-", b_lbl.lower(), "=//", red, " ") * 1400 + "s"),
+    ):
+        t0 = time.perf_counter()
+        res = at._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.30, "%s took %.4fs" % (name, elapsed)
+        assert at._sanitize_diagnostic(res) == res, "%s not idempotent" % name

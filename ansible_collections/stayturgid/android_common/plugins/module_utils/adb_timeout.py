@@ -90,7 +90,10 @@ _PPK_MAC_INLINE_RE = re.compile(
 )
 
 # Exclude '=' from the lookbehind so assignments like key=MII... are matched.
-_DER_PKCS8_RE = re.compile(r"(?<![A-Za-z0-9+/])(?:MII|MIG|MC4)[A-Za-z0-9+/]{77,}={0,2}(?![A-Za-z0-9+/])")
+# Include 48-byte (64-char base64) Ed25519/X25519 PKCS#8 keys prefixed with MC4CAQAw.
+_DER_PKCS8_RE = re.compile(
+    r"(?<![A-Za-z0-9+/])(?:(?:MII|MIG|MC4)[A-Za-z0-9+/]{77,}|MC4CAQAw[A-Za-z0-9+/]{48,})={0,2}(?![A-Za-z0-9+/])"
+)
 
 _TOKEN_GUARDED_PATTERNS = (
     # age secret key
@@ -590,6 +593,87 @@ _SECRET_KEY_PAIR_SUFFIXES = (
 
 _AT_SEPS = ("@", "%40", "%2540")
 _AT_SEP_LENS = (1, 3, 5)
+_EQ_DBL_SLASH_RED_RE = re.compile(r"(://=|//=|=//)\[REDACTED\]")
+_ENC_KV_SEP_RE = re.compile(r"(?i)%(?:25)?3[ad]")
+_ENC_DELIM_RAW_KV_RE = re.compile(
+    r"(?i)%(?:25)?(?:0[9ad]|2[023678cf]|3[abcdef]|5[bcd]|7[bd])([A-Za-z_][A-Za-z0-9_.-]*)(?:\\*[\"'])?[ \t]*([:=])"
+)
+_ENC_BEARER_SEP_RE = re.compile(_join(r"(?i)bea", r"rer(?:%(?:25)?20|\+)(?:to", r"ken(?:%(?:25)?20|\+))?"))
+_ENC_HEADER_KEYS = frozenset(
+    (
+        _join("auth", "orization"),
+        _join("proxy-auth", "orization"),
+        _join("set-coo", "kie"),
+        _join("coo", "kie"),
+        _join("x-auth-to", "ken"),
+        _join("x-api-k", "ey"),
+        _join("x-api-to", "ken"),
+        _join("x-access-to", "ken"),
+        _join("x-session-to", "ken"),
+        _join("x-sec", "ret-key"),
+        _join("x-csrf-to", "ken"),
+        _join("x-xsrf-to", "ken"),
+        _join("x-github-to", "ken"),
+        _join("x-vault-to", "ken"),
+        _join("x-amz-sec", "urity-token"),
+        _join("x-goog-api-k", "ey"),
+        _join("api-k", "ey"),
+        _join("pri", "vate-token"),
+        _join("job-to", "ken"),
+        _join("deploy-to", "ken"),
+        _join("ocp-apim-sub", "scription-key"),
+        _join("x-o", "vh-application"),
+        _join("x-o", "vh-consumer"),
+        _join("x-o", "vh-signature"),
+        _join("x-o", "vh-token"),
+        _join("x-o", "vh-key"),
+    )
+)
+_ENC1_DELIMS = frozenset(
+    (
+        "%09",
+        "%0a",
+        "%0d",
+        "%20",
+        "%22",
+        "%23",
+        "%26",
+        "%27",
+        "%28",
+        "%2c",
+        "%2f",
+        "%3a",
+        "%3b",
+        "%3c",
+        "%3d",
+        "%3e",
+        "%3f",
+        "%5b",
+        "%5c",
+        "%5d",
+        "%7b",
+        "%7d",
+    )
+)
+_ENC2_DELIMS = frozenset("%25" + d[1:] for d in _ENC1_DELIMS)
+_ENC1_SP_TOKENS = frozenset(("%20",))
+_ENC2_SP_TOKENS = frozenset(("%2520",))
+_ENC1_QUOTE_TOKENS = frozenset(("%22", "%27"))
+_ENC2_QUOTE_TOKENS = frozenset(("%2522", "%2527"))
+_ENC1_KV_STOPS = frozenset(
+    ("%09", "%0a", "%0d", "%20", "%22", "%23", "%26", "%27", "%29", "%2c", "%3b", "%3e", "%5c", "%5d", "%7d")
+)
+_ENC2_KV_STOPS = frozenset("%25" + s[1:] for s in _ENC1_KV_STOPS)
+_ENC1_HDR_STOPS = frozenset(("%0a", "%0d", "%23", "%26", "%29", "%3e", "%5c", "%5d", "%7d"))
+_ENC2_HDR_STOPS = frozenset("%25" + s[1:] for s in _ENC1_HDR_STOPS)
+_ENC_HDR_RAW_STOPS = frozenset("\r\n\"'\\&#)>]")
+_ENC_KV_RAW_STOPS = frozenset(" \t\r\n,;}\"'\\&#)>]")
+_ENC1_NL_TOKENS = frozenset(("%0a", "%0d"))
+_ENC2_NL_TOKENS = frozenset(("%250a", "%250d"))
+_ENC_RED_TOKEN = "%5bredacted%5d"
+_ENC_RED_TOKEN_LEN = len(_ENC_RED_TOKEN)
+_ENC2_RED_TOKEN = "%255bredacted%255d"
+_ENC2_RED_TOKEN_LEN = len(_ENC2_RED_TOKEN)
 
 
 def _to_text(value):
@@ -1066,6 +1150,93 @@ def _is_host_preserved(host):
     return False
 
 
+def _is_red_slash_bridge_ok(text, start, end):
+    if text.find("://", start, end) != -1:
+        return False
+    if _SLASH_PATH_STOP_RE.search(text, start, end) is None:
+        return True
+    saw_non_red = False
+    i = start
+    while i < end:
+        while i < end and text[i] in " \t/":
+            i += 1
+        if i >= end:
+            break
+        j = i
+        while j < end:
+            ch = text[j]
+            if ch == "[" and j + _REDACTED_LEN <= end and text[j : j + _REDACTED_LEN] == _REDACTED:
+                j += _REDACTED_LEN
+                continue
+            if ch in " \t/":
+                break
+            if ch in _UI_STOP_CHARS or ch in "?#":
+                return False
+            j += 1
+        tok = text[i:j]
+        if _REDACTED not in tok:
+            if saw_non_red or "=" in tok or tok.startswith("-") or "." in tok or tok.lower() == "localhost":
+                return False
+            saw_non_red = True
+        i = j
+    return True
+
+
+def _find_slash_userinfo_colon_start(text, before_slash, floor, has_pct):
+    """Walk back across slash-separated segments to detect bare `u:pw/x@host`."""
+    seg_end = before_slash
+    while seg_end > floor:
+        seg_start = seg_end
+        while seg_start > floor:
+            cch = text[seg_start - 1]
+            if cch in _UI_STOP_CHARS or cch in "/?#=&":
+                break
+            if (
+                has_pct
+                and cch in "fF"
+                and seg_start - floor >= 9
+                and (text[seg_start - 3] == "%" or text[seg_start - 5] == "%")
+                and _ends_with_scheme(text, seg_start, floor) > 0
+            ):
+                break
+            seg_start -= 1
+        if seg_start == seg_end:
+            return -1
+        seg = text[seg_start:seg_end]
+        colon_idx = seg.find(":")
+        colon_len = 1
+        if colon_idx == -1 and has_pct and "%" in seg:
+            seg_low = seg.lower()
+            colon_idx = seg_low.find("%3a")
+            colon_len = 3
+            if colon_idx == -1:
+                colon_idx = seg_low.find("%253a")
+                colon_len = 5
+        if colon_idx != -1:
+            left = seg[:colon_idx]
+            right = seg[colon_idx + colon_len :]
+            if not right:
+                return -1
+            if "." in left or (left and left[0] in "lL" and left.lower() == "localhost"):
+                return -1
+            at_bound = (
+                seg_start == floor
+                or text[seg_start - 1] in _UI_STOP_CHARS
+                or text[seg_start - 1] in "=&"
+                or _ends_with_scheme(text, seg_start, floor) > 0
+                or _ends_with_double_slash(text, seg_start, floor)
+                or (text[seg_start - 1] == "/" and (seg_start - 1 == floor or text[seg_start - 2] in " \t\r\n=\"'([<&"))
+            )
+            return seg_start if at_bound else -1
+        if seg_start > floor and text[seg_start - 1] == "/":
+            if _ends_with_scheme(text, seg_start, floor) > 0 or _ends_with_double_slash(text, seg_start, floor):
+                return -1
+            seg_end = seg_start - 1
+            continue
+        return -1
+    return -1
+
+
 def _redact_url_userinfo(text):
     if "@" not in text and "%40" not in text and "%2540" not in text:
         return text
@@ -1200,10 +1371,7 @@ def _redact_url_userinfo(text):
                         red_pos = text.rfind(_REDACTED, floor, ui_start)
                         while red_pos != -1:
                             seg_check_start = red_pos + _REDACTED_LEN
-                            if (
-                                _SLASH_PATH_STOP_RE.search(text, seg_check_start, checked_up_to) is not None
-                                or text.find("://", seg_check_start, checked_up_to) != -1
-                            ):
+                            if not _is_red_slash_bridge_ok(text, seg_check_start, checked_up_to):
                                 break
                             if red_pos > floor and text[red_pos - 1] == "=":
                                 cand = red_pos - 1
@@ -1236,6 +1404,10 @@ def _redact_url_userinfo(text):
                                 break
                             colon_walk -= 1
                         ui_start = colon_walk
+                    elif before_slash > floor:
+                        colon_start = _find_slash_userinfo_colon_start(text, before_slash, floor, has_pct)
+                        if colon_start != -1:
+                            ui_start = colon_start
 
                 if ui_start > floor + 1 and text[ui_start - 1] in " \t":
                     sp_left = ui_start
@@ -1603,6 +1775,10 @@ def _redact_kv_assignments(text, lower=None):
         trimmed, _trail = _strip_trail_punct(raw_val)
         if trimmed and trimmed != _REDACTED:
             end = val_start + len(trimmed)
+            if has_red and not _trail and _REDACTED in trimmed and end < n and text[end] in " \t":
+                scan_end = _scan_smuggled_follow_end(text, end)
+                if scan_end > end:
+                    end = scan_end
             out.append(text[cursor:val_start])
             out.append(_REDACTED)
             cursor = end
@@ -1712,6 +1888,464 @@ def _collapse_redacted_brackets(text):
     return "".join(out)
 
 
+def _redact_eq_dbl_slash_red(text):
+    if _REDACTED not in text or ("=//" not in text and "//=" not in text and "://=" not in text):
+        return text
+    out = []
+    cursor = 0
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _EQ_DBL_SLASH_RED_RE.search(text, pos)
+        if match is None:
+            break
+        red_end = match.end()
+        if red_end >= n or text[red_end] not in " \t":
+            pos = red_end
+            continue
+        scan_end = _scan_smuggled_follow_end(text, red_end)
+        if scan_end <= red_end:
+            pos = red_end
+            continue
+        marker = match.group(1)
+        prefix = "://" if marker == "://=" else ("//" if marker == "//=" else "=//")
+        out.append(text[cursor : match.start()])
+        out.append(prefix)
+        out.append(_REDACTED)
+        cursor = scan_end
+        pos = scan_end
+    if not out:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _enc_delim_len_before(low, idx, delims1, delims2):
+    if idx >= 3 and low[idx - 3 : idx] in delims1:
+        return 3
+    if idx >= 5 and low[idx - 5 : idx] in delims2:
+        return 5
+    return 0
+
+
+def _enc_token_len_at(low, idx, tok1, tok2):
+    if idx >= len(low) or low[idx] != "%":
+        return 0
+    if idx + 3 <= len(low) and low[idx : idx + 3] in tok1:
+        return 3
+    if idx + 5 <= len(low) and low[idx : idx + 5] in tok2:
+        return 5
+    return 0
+
+
+def _skip_enc_spaces(text, low, idx, allow_plus=False):
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch in " \t" or (allow_plus and ch == "+"):
+            idx += 1
+            continue
+        if ch == "%":
+            step = _enc_token_len_at(low, idx, _ENC1_SP_TOKENS, _ENC2_SP_TOKENS)
+            if step:
+                idx += step
+                continue
+        break
+    return idx
+
+
+def _is_enc_redacted_at(text, low, idx):
+    n = len(text)
+    if text[idx : idx + _REDACTED_LEN] == _REDACTED:
+        return _REDACTED_LEN
+    if idx + _ENC_RED_TOKEN_LEN <= n and low[idx : idx + _ENC_RED_TOKEN_LEN] == _ENC_RED_TOKEN:
+        return _ENC_RED_TOKEN_LEN
+    if idx + _ENC2_RED_TOKEN_LEN <= n and low[idx : idx + _ENC2_RED_TOKEN_LEN] == _ENC2_RED_TOKEN:
+        return _ENC2_RED_TOKEN_LEN
+    return 0
+
+
+def _is_enc_word_boundary_before(text, low, idx):
+    if idx <= 0:
+        return True
+    ch = text[idx - 1]
+    if not (ch.isalnum() or ch == "_"):
+        return True
+    return _enc_delim_len_before(low, idx, _ENC1_DELIMS, _ENC2_DELIMS) > 0
+
+
+def _contains_any_red(text, low):
+    return _REDACTED in text or _ENC_RED_TOKEN in low or _ENC2_RED_TOKEN in low
+
+
+def _scan_enc_smuggled_follow_end(text, low, red_end):
+    n = len(text)
+    if red_end >= n or _skip_enc_spaces(text, low, red_end) == red_end:
+        return red_end
+    scan_end = red_end
+    p = red_end
+    while p < n:
+        tok_start = _skip_enc_spaces(text, low, p)
+        if tok_start == p or tok_start >= n or text[tok_start] in "\r\n":
+            break
+        tok_end = tok_start
+        while tok_end < n:
+            red_len = _is_enc_redacted_at(text, low, tok_end)
+            if red_len:
+                tok_end += red_len
+                continue
+            ch = text[tok_end]
+            if ch in _ENC_KV_RAW_STOPS:
+                break
+            if ch == "%" and _enc_token_len_at(low, tok_end, _ENC1_KV_STOPS, _ENC2_KV_STOPS):
+                break
+            tok_end += 1
+        if tok_end == tok_start:
+            break
+        raw_next = text[tok_start:tok_end]
+        next_trimmed, _next_trail = _strip_trail_punct(raw_next)
+        if not next_trimmed:
+            break
+        next_low = next_trimmed.lower()
+        if _is_enc_redacted_at(next_trimmed, next_low, 0) == len(next_trimmed):
+            scan_end = tok_start + len(next_trimmed)
+            p = scan_end
+            continue
+        has_at = "@" in next_trimmed or "%40" in next_low or "%2540" in next_low
+        if not has_at:
+            if next_trimmed.startswith("-") or next_trimmed.startswith("/"):
+                break
+            if ("://" in next_trimmed and _URL_SCHEME_PREFIX_RE.match(next_trimmed)) or (
+                "%3a%2f%2f" in next_low or "%253a%252f%252f" in next_low
+            ):
+                break
+            if next_trimmed.endswith(":") or next_low.endswith("%3a") or next_low.endswith("%253a"):
+                break
+            eq_pos = next_trimmed.find("=")
+            if eq_pos > 0 and next_trimmed[eq_pos + 1 :].strip("="):
+                break
+            if next_low.find("%3d") > 0 or next_low.find("%253d") > 0:
+                break
+            if next_low in _KV_BENIGN_FOLLOW_WORDS or next_low == _join("bea", "rer"):
+                break
+        scan_end = tok_start + len(next_trimmed)
+        p = scan_end
+    return scan_end
+
+
+def _enc_key_before_sep(text, low, sep_start, floor_pos):
+    p = sep_start
+    while p > floor_pos:
+        if text[p - 1] in " \t":
+            p -= 1
+            continue
+        step = _enc_delim_len_before(low, p, _ENC1_SP_TOKENS, _ENC2_SP_TOKENS)
+        if step:
+            p -= step
+            continue
+        break
+    if p > floor_pos and text[p - 1] in ("'", '"'):
+        p -= 1
+    else:
+        qstep = _enc_delim_len_before(low, p, _ENC1_QUOTE_TOKENS, _ENC2_QUOTE_TOKENS)
+        if qstep:
+            p -= qstep
+    key_end = p
+    ks = key_end
+    while ks > floor_pos:
+        ch = text[ks - 1]
+        if ch.isalnum() or ch in "_.-":
+            ks -= 1
+        else:
+            break
+    if ks > floor_pos and text[ks - 1] == "%":
+        if ks + 4 <= key_end and low[ks - 1 : ks + 4] in _ENC2_DELIMS:
+            ks += 4
+        elif ks + 2 <= key_end and low[ks - 1 : ks + 2] in _ENC1_DELIMS:
+            ks += 2
+    if ks >= key_end or not (text[ks].isalpha() or text[ks] == "_"):
+        return "", -1
+    return text[ks:key_end], ks
+
+
+def _scan_enc_quoted_value_end(text, low, quote_tok, inner_start):
+    n = len(text)
+    qlen = len(quote_tok)
+    i = inner_start
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            return i
+        if qlen == 1 and ch == quote_tok:
+            if quote_tok == '"' and _count_backslashes_before(text, i) % 2 == 1:
+                i += 1
+                continue
+            return i
+        if ch == "%":
+            if qlen > 1 and i + qlen <= n and low[i : i + qlen] == quote_tok:
+                return i
+            if _enc_token_len_at(low, i, _ENC1_NL_TOKENS, _ENC2_NL_TOKENS):
+                return i
+        i += 1
+    return n
+
+
+def _redact_enc_value_span(text, low, val_start, has_red, allow_prose_skip):
+    n = len(text)
+    if val_start >= n or text[val_start] in "\r\n":
+        return None
+    qlen = _enc_token_len_at(low, val_start, _ENC1_QUOTE_TOKENS, _ENC2_QUOTE_TOKENS)
+    if qlen:
+        quote_tok = low[val_start : val_start + qlen]
+        inner_start = val_start + qlen
+        end = _scan_enc_quoted_value_end(text, low, quote_tok, inner_start)
+        if end <= inner_start:
+            return None, end + qlen if end < n else n
+        inner_low = low[inner_start:end]
+        if _is_enc_redacted_at(text[inner_start:end], inner_low, 0) == end - inner_start:
+            return None, end + qlen if end < n else n
+        return (inner_start, end), (end + qlen if end < n else n)
+    if text[val_start] in ("'", '"'):
+        quote_tok = text[val_start]
+        inner_start = val_start + 1
+        end = _scan_enc_quoted_value_end(text, low, quote_tok, inner_start)
+        if end <= inner_start:
+            return None, end + 1 if end < n else n
+        inner_low = low[inner_start:end]
+        if _is_enc_redacted_at(text[inner_start:end], inner_low, 0) == end - inner_start:
+            return None, end + 1 if end < n else n
+        return (inner_start, end), (end + 1 if end < n else n)
+
+    if has_red:
+        red_len = _is_enc_redacted_at(text, low, val_start)
+        if red_len:
+            red_end = val_start + red_len
+            is_end = (
+                red_end == n
+                or text[red_end] in _ENC_KV_RAW_STOPS
+                or text[red_end] in _TRAIL_PUNCT_CHARS
+                or _enc_token_len_at(low, red_end, _ENC1_KV_STOPS, _ENC2_KV_STOPS) > 0
+            )
+            if is_end:
+                scan_end = _scan_enc_smuggled_follow_end(text, low, red_end)
+                if scan_end > red_end:
+                    return (val_start, scan_end), scan_end
+                return None, red_end
+
+    i = val_start
+    while i < n:
+        if has_red:
+            red_len = _is_enc_redacted_at(text, low, i)
+            if red_len:
+                i += red_len
+                continue
+        ch = text[i]
+        if ch in _ENC_KV_RAW_STOPS:
+            break
+        if ch == "%" and _enc_token_len_at(low, i, _ENC1_KV_STOPS, _ENC2_KV_STOPS):
+            break
+        i += 1
+    if i <= val_start:
+        return None, val_start
+    raw_val = text[val_start:i]
+    trimmed, trail = _strip_trail_punct(raw_val)
+    if not trimmed:
+        return None, i
+    trimmed_low = trimmed.lower()
+    if allow_prose_skip and trimmed_low in _PROSE_NON_SECRET_WORDS:
+        return None, i
+    if _is_enc_redacted_at(trimmed, trimmed_low, 0) == len(trimmed):
+        return None, i
+    end = val_start + len(trimmed)
+    if has_red and not trail and _contains_any_red(trimmed, trimmed_low) and end < n:
+        scan_end = _scan_enc_smuggled_follow_end(text, low, end)
+        if scan_end > end:
+            end = scan_end
+    return (val_start, end), end
+
+
+def _scan_enc_hdr_end(text, low, val_start, hdr_quote, has_red):
+    n = len(text)
+    i = val_start
+    while i < n:
+        if has_red:
+            red_len = _is_enc_redacted_at(text, low, i)
+            if red_len:
+                i += red_len
+                continue
+        ch = text[i]
+        if ch in _ENC_HDR_RAW_STOPS:
+            break
+        if ch == "%":
+            if hdr_quote and i + len(hdr_quote) <= n and low[i : i + len(hdr_quote)] == hdr_quote:
+                break
+            if _enc_token_len_at(low, i, _ENC1_HDR_STOPS, _ENC2_HDR_STOPS):
+                break
+        i += 1
+    end = i
+    while end > val_start and text[end - 1] in " \t":
+        end -= 1
+    return end
+
+
+def _redact_encoded_kv_and_headers(text, lower=None):
+    has_pct = "%" in text
+    has_plus = "+" in text
+    if not has_pct and not has_plus:
+        return text
+    low = lower if lower is not None else text.lower()
+    has_kv_sep = has_pct and ("%3a" in low or "%3d" in low or "%253a" in low or "%253d" in low)
+    if has_kv_sep:
+        n = len(text)
+        has_red = _contains_any_red(text, low)
+        out = []
+        cursor = 0
+        pos = 0
+        floor_pos = 0
+        key_cache = {}
+        while pos < n:
+            sep_m = _ENC_KV_SEP_RE.search(text, pos)
+            if sep_m is None:
+                break
+            key, key_start = _enc_key_before_sep(text, low, sep_m.start(), floor_pos)
+            if not key:
+                pos = sep_m.end()
+                floor_pos = pos
+                continue
+            key_low = key.lower()
+            is_hdr = key_low in _ENC_HEADER_KEYS
+            is_secret = is_hdr
+            if not is_secret:
+                is_secret = key_cache.get(key)
+                if is_secret is None:
+                    is_secret = _is_secret_key(key)
+                    key_cache[key] = is_secret
+            if not is_secret:
+                pos = sep_m.end()
+                floor_pos = pos
+                continue
+            is_colon = sep_m.group(0)[-1] in "aA"
+            val_start = _skip_enc_spaces(text, low, sep_m.end(), allow_plus=is_colon)
+            if is_hdr:
+                hdr_quote = ""
+                qlen = _enc_delim_len_before(low, key_start, _ENC1_QUOTE_TOKENS, _ENC2_QUOTE_TOKENS)
+                if qlen:
+                    hdr_quote = low[key_start - qlen : key_start]
+                end = _scan_enc_hdr_end(text, low, val_start, hdr_quote, has_red)
+                if end > val_start:
+                    val_low = low[val_start:end]
+                    if _is_enc_redacted_at(text[val_start:end], val_low, 0) != end - val_start:
+                        out.append(text[cursor:val_start])
+                        out.append(_REDACTED)
+                        cursor = end
+                pos = max(end, sep_m.end())
+                floor_pos = pos
+                continue
+            res = _redact_enc_value_span(text, low, val_start, has_red, allow_prose_skip=False)
+            if res is None:
+                pos = sep_m.end()
+                floor_pos = pos
+                continue
+            rep, next_pos = res
+            if rep is not None:
+                rep_start, rep_end = rep
+                out.append(text[cursor:rep_start])
+                out.append(_REDACTED)
+                cursor = rep_end
+            pos = max(next_pos, sep_m.end())
+            floor_pos = pos
+        if out:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    if has_pct and ("=" in text or ":" in text):
+        n = len(text)
+        has_red = _contains_any_red(text, low)
+        out = []
+        cursor = 0
+        pos = 0
+        key_cache = {}
+        while pos < n:
+            dm = _ENC_DELIM_RAW_KV_RE.search(text, pos)
+            if dm is None:
+                break
+            key = dm.group(1)
+            key_low = key.lower()
+            is_hdr = key_low in _ENC_HEADER_KEYS
+            is_secret = is_hdr
+            if not is_secret:
+                is_secret = key_cache.get(key)
+                if is_secret is None:
+                    is_secret = _is_secret_key(key)
+                    key_cache[key] = is_secret
+            if not is_secret:
+                pos = dm.end()
+                continue
+            is_colon = dm.group(2) == ":"
+            val_start = _skip_enc_spaces(text, low, dm.end(), allow_plus=is_colon)
+            if is_hdr:
+                key_start = dm.start(1)
+                hdr_quote = ""
+                qlen = _enc_delim_len_before(low, key_start, _ENC1_QUOTE_TOKENS, _ENC2_QUOTE_TOKENS)
+                if qlen:
+                    hdr_quote = low[key_start - qlen : key_start]
+                end = _scan_enc_hdr_end(text, low, val_start, hdr_quote, has_red)
+                if end > val_start:
+                    val_low = low[val_start:end]
+                    if _is_enc_redacted_at(text[val_start:end], val_low, 0) != end - val_start:
+                        out.append(text[cursor:val_start])
+                        out.append(_REDACTED)
+                        cursor = end
+                pos = max(end, dm.end())
+                continue
+            res = _redact_enc_value_span(text, low, val_start, has_red, allow_prose_skip=False)
+            if res is None:
+                pos = dm.end()
+                continue
+            rep, next_pos = res
+            if rep is not None:
+                rep_start, rep_end = rep
+                out.append(text[cursor:rep_start])
+                out.append(_REDACTED)
+                cursor = rep_end
+            pos = max(next_pos, dm.end())
+        if out:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    if _join("bea", "rer") in low and ("%20" in low or "%2520" in low or "+" in text):
+        n = len(text)
+        has_red = _contains_any_red(text, low)
+        out = []
+        cursor = 0
+        pos = 0
+        while pos < n:
+            bm = _ENC_BEARER_SEP_RE.search(text, pos)
+            if bm is None:
+                break
+            if not _is_enc_word_boundary_before(text, low, bm.start()):
+                pos = bm.end()
+                continue
+            val_start = _skip_enc_spaces(text, low, bm.end(), allow_plus=False)
+            res = _redact_enc_value_span(text, low, val_start, has_red, allow_prose_skip=True)
+            if res is None:
+                pos = bm.end()
+                continue
+            rep, next_pos = res
+            if rep is not None:
+                rep_start, rep_end = rep
+                out.append(text[cursor:rep_start])
+                out.append(_REDACTED)
+                cursor = rep_end
+            pos = max(next_pos, bm.end())
+        if out:
+            out.append(text[cursor:])
+            text = "".join(out)
+    return text
+
+
 def _sanitize_diagnostic(text):
     """Sanitize untrusted stderr/error text in O(N) time and idempotently."""
     clean = _to_text(text)
@@ -1762,12 +2396,21 @@ def _sanitize_diagnostic(text):
     if updated != clean:
         clean = updated
         low = clean.lower()
+    updated = _redact_eq_dbl_slash_red(clean)
+    if updated != clean:
+        clean = updated
+        low = clean.lower()
     updated = _redact_kv_assignments(clean, lower=low)
     if updated != clean:
         clean = updated
         low = clean.lower()
     if _join("bea", "rer") in low:
         updated = _redact_prose_bearer(clean)
+        if updated != clean:
+            clean = updated
+            low = clean.lower()
+    if "%" in clean or "+" in clean:
+        updated = _redact_encoded_kv_and_headers(clean, lower=low)
         if updated != clean:
             clean = updated
             low = clean.lower()
