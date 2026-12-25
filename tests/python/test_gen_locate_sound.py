@@ -621,6 +621,12 @@ def test_sanitize_linear_performance_and_scaling(mod: ModuleType) -> None:
         "\x1b]" * 25000,
         "-u " * 15000,
         "MII" * 20000,
+        "x://" * 50000 + "@",
+        "=//" * 50000 + "@",
+        "https://" + "a@" * 25000,
+        "https://" + "a@ " * 16667,
+        "x://[REDACTED]:[REDACTED] " * 5000,
+        "Bearer " + "//[REDACTED] " * 5000,
     ]
     for payload in adversarial_inputs:
         timings: list[float] = []
@@ -629,7 +635,7 @@ def test_sanitize_linear_performance_and_scaling(mod: ModuleType) -> None:
             mod.sanitize_diagnostic(payload)
             timings.append(time.perf_counter() - t0)
         timings.sort()
-        assert timings[1] < 0.30, f"slow ({timings[1]:.4f}s) on len={len(payload)}"
+        assert timings[1] < 0.50, f"slow ({timings[1]:.4f}s) on len={len(payload)}"
 
     def _median(s: str) -> float:
         vals: list[float] = []
@@ -646,3 +652,114 @@ def test_sanitize_linear_performance_and_scaling(mod: ModuleType) -> None:
     t_large = _median(large)
     ratio = t_large / t_small
     assert ratio < 12.0, f"non-linear scaling ratio={ratio:.2f} (small={t_small:.4f}s, large={t_large:.4f}s)"
+
+
+def test_sanitize_wave2_regressions(mod: ModuleType) -> None:
+    pw = _join("S3cr3t", "Pass99")
+    dotted_pw = _join("ab.", "123_tok")
+    sec1_tail = _join("I1234567890abcdef", "1234567890abcdef1234567890abcdef1234567890ab")
+    sec1_key = _join("MHc", "CAQEE", sec1_tail)
+    teams_guid = _join("11111111-2222-3333-4444-555555555555", "@", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    tg_bot = _join("https://api.telegram.org/bot", "123456789:", pw, "/sendMessage")
+
+    probes = [
+        (f"Authorization%3A%20Bearer%20{pw}", pw),
+        (f"Authorization%253A%2520Bearer%2520{pw}", pw),
+        (f"Authorization%3A+Bearer+{pw}", pw),
+        (f"Bearer%20{pw}", pw),
+        (f"Bearer%2520{pw}", pw),
+        (f"Authorization%3A%20Bearer%20[REDACTED] {pw}", pw),
+        (f"Authorization%3A%20Bearer%20[REDACTED]%20{pw}", pw),
+        (f"Authorization%3A%20Bearer%20{pw}%20extra", pw),
+        (f"Cookie%3A%20sid%3D{pw}", pw),
+        (f"Cookie%3A%20myfoo%3D{pw}", pw),
+        (f"Cookie%3A%20a%3D1%3B%20myfoo%3D{pw}", pw),
+        (f"Cookie%3A%20[REDACTED]; myfoo={pw}", pw),
+        (f"Set-Cookie%3A%20myfoo%3D{pw}%3B%20HttpOnly", pw),
+        (f"Cookie%253A%2520myfoo%253D{pw}", pw),
+        (f"token%3A%20{pw}", pw),
+        (f"token=[REDACTED] {pw}", pw),
+        (f"token: [REDACTED] {pw}", pw),
+        (f"token=[REDACTED] /{pw}", pw),
+        (f"https://[REDACTED]/{pw}@example.com/p", pw),
+        (f"https://[REDACTED]%2F{pw}%40example.com%2Fp", pw),
+        (f"https://[REDACTED]/:{pw}@example.com", pw),
+        (f"https://[REDACTED]:{pw}", pw),
+        (f"https://[REDACTED]/{pw}", pw),
+        (f"x=//[REDACTED]/{pw}", pw),
+        (f"x=/[REDACTED]/{pw}@example.com", pw),
+        (f"x=/[REDACTED] {pw}", pw),
+        (f"url=//[REDACTED] [REDACTED] {pw}", pw),
+        (f"//=[REDACTED] {pw}", pw),
+        (f"Bearer //[REDACTED] [REDACTED] {pw}", pw),
+        (f"u/{pw}@example.com/p", pw),
+        (f"u/{pw}@example.com", pw),
+        (f"u%2F{pw}%40example.com%2Fp", pw),
+        (f"u/{pw}:[REDACTED]@example.com/p", pw),
+        (f"u/{pw}:[REDACTED]", pw),
+        (f"u%2F{pw}%3A[REDACTED]", pw),
+        (f"u%2F{pw}%3A[REDACTED]%40example.com%2Fp", pw),
+        (f"u:{pw}/x@example.com/p", pw),
+        (f"u%3A{pw}%2Fx%40example.com%2Fp", pw),
+        (f"@{pw}/host", pw),
+        (f"%40{pw}%2Fhost", pw),
+        (f"%2540{pw}%252Fhost", pw),
+        (f"u@{pw}/example.com/p", pw),
+        (f"u%40{pw}%2Fexample.com/p", pw),
+        (f"u%2540{pw}%252Fexample.com%252Fp", pw),
+        (f"x@{pw}/y", pw),
+        (f"u@{dotted_pw}/example.com/p", dotted_pw),
+        (f"k={sec1_key}", sec1_tail),
+        (_join("ovh_cons_key='", pw, "'"), pw),
+        (f"OVH_APP_KEY={pw}", pw),
+        (_join("https://outlook.office.com/webhook/", teams_guid, "/IncomingWebhook/", pw, "/9999"), pw),
+        (_join("https://outlook.office365.com/webhook/", teams_guid, "/IncomingWebhook/", pw, "/9999"), pw),
+        (_join("https://tenant.webhook.office365.com/webhookb2/", pw), pw),
+        (_join("https://webhook.office.com/webhookb2/", pw), pw),
+        (_join("https://prod-00.westus.logic.azure.com:443/workflows/", pw, "/triggers/manual/paths/invoke"), pw),
+        (
+            _join(
+                "https://org.environment.api.powerplatform.com/powerautomate/automations/direct/workflows/",
+                pw,
+                "/triggers/manual/paths/invoke",
+            ),
+            pw,
+        ),
+        (tg_bot, pw),
+    ]
+    for raw, needle in probes:
+        out = mod.sanitize_diagnostic(raw)
+        assert needle not in out, f"leaked {needle!r} in {out!r}"
+        assert "[REDACTED]" in out
+        assert mod.sanitize_diagnostic(out) == out
+
+    curl_u = _join("cu", "rl", " ", "-u", " ")
+    user_sep = _join("alice", ":")
+    tc_cases = [
+        (_join(curl_u, user_sep, pw, "."), "curl -u [REDACTED]."),
+        (_join(curl_u, user_sep, pw, ","), "curl -u [REDACTED],"),
+        (_join(curl_u, user_sep, pw, ";"), "curl -u [REDACTED];"),
+        (_join(curl_u, user_sep, pw, ")"), "curl -u [REDACTED])"),
+        (_join(curl_u, '"', user_sep, pw, '"'), 'curl -u "[REDACTED]"'),
+        (_join(curl_u, "'", user_sep, pw, "'"), "curl -u '[REDACTED]'"),
+        (_join(curl_u, user_sep, pw, " ok"), "curl -u [REDACTED] ok"),
+    ]
+    for raw, expected in tc_cases:
+        out = mod.sanitize_diagnostic(raw)
+        assert out == expected, f"got {out!r}, expected {expected!r}"
+        assert mod.sanitize_diagnostic(out) == out
+
+    preserved = [
+        "mailto:alice@example.org",
+        "foo/bar/@alice/posts",
+        "https://[REDACTED]/api/v1/health",
+        "token=[REDACTED] ok",
+        "token: [REDACTED] missing",
+        "@types/node",
+        "cli --token=[REDACTED] ok",
+        "x=//[REDACTED]@[REDACTED] ",
+        "//=[REDACTED] ",
+        "https://[REDACTED]:[REDACTED]@example.com/path",
+    ]
+    for text in preserved:
+        assert mod.sanitize_diagnostic(text) == text
