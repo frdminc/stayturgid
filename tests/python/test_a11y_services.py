@@ -8,6 +8,7 @@ import os
 import statistics
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -555,3 +556,173 @@ def test_sanitize_diagnostic_linear_scaling(unit: str) -> None:
     t_large = _median_runtime(large)
     assert t_large < 0.30
     assert (t_large / max(t_small, 1e-9)) < 7.0
+
+
+@pytest.mark.parametrize(
+    ("inp", "forbidden"),
+    [
+        (_join("Private-", "Hash: ", "01234567", "89abcdef", "deadbeef"), ("0123456789abcdef", "deadbeef")),
+        (_join("Private-", "Hash: ", "abcd", "1234"), ("abcd1234",)),
+        (
+            _join(
+                "Private-",
+                "Lines: 1\\nAAAA",
+                "\\nPrivate-",
+                "Hash: ",
+                "01234567",
+                "89abcdef",
+                "\\nPrivate-",
+                "MAC: ",
+                "deadbeef",
+                "cafebabe",
+            ),
+            ("AAAA", "0123456789abcdef", "deadbeefcafebabe"),
+        ),
+        (_join('{"Private-', 'Hash": "', "abcdef", "0123456789", '"}'), ("abcdef0123456789",)),
+        (_join('{\\"Private-', 'Hash\\":\\"', "abcdef", "0123456789", '\\"}'), ("abcdef0123456789",)),
+        (_join("https://", "[REDACTED]", "@/RealSmugAtSl"), ("RealSmugAtSl",)),
+        (_join("https://", "[REDACTED]", " @/RealSmugAtSl"), ("RealSmugAtSl",)),
+        (_join("https://", "[REDACTED]", "@RealSmugAtSl/path"), ("RealSmugAtSl",)),
+        (_join("https://", "[REDACTED]", "@/RealSmug1", " RealSmug2"), ("RealSmug1", "RealSmug2")),
+        (_join("Bea", "rer ", "[REDACTED]", "@/RealSmug", " RealSmug2"), ("RealSmug", "RealSmug2")),
+        (_join("url=//", "[REDACTED]", " RealEqSp"), ("RealEqSp",)),
+        (_join("url=//", "[REDACTED]", " RealEqSp1", " RealEqSp2"), ("RealEqSp1", "RealEqSp2")),
+        (_join("url=//", "[REDACTED]", ": RealEqSp"), ("RealEqSp",)),
+        (_join("url=//", "[REDACTED]", "=RealEqSp"), ("RealEqSp",)),
+        (_join("url=//", "[REDACTED]", " [REDACTED] RealEq1 RealEq2"), ("RealEq1", "RealEq2")),
+        (_join("url=// ", "[REDACTED]", " RealEqSp"), ("RealEqSp",)),
+        (_join("alice", ":/", "SlashOnlyPwBare"), ("SlashOnlyPwBare", "alice")),
+        (_join(":/", "SlashOnlyPwBare"), ("SlashOnlyPwBare",)),
+        (_join("alice", ":/", "SlashOnlyPwBare", "@"), ("SlashOnlyPwBare", "alice")),
+        (_join("http://", "alice", ":/", "SlashOnlyPwBare"), ("SlashOnlyPwBare", "alice")),
+        (_join("http://", ":/", "SlashOnlyPwBare"), ("SlashOnlyPwBare",)),
+        (_join("/alice", ":/", "SlashOnlyPwBare", "@dbhost"), ("SlashOnlyPwBare", "alice")),
+        (_join("alice", ":/", "SlashOnlyPwBare", "@[REDACTED]"), ("SlashOnlyPwBare", "alice")),
+        (_join("alice", ":/", "Pw", ":1"), ("Pw", "alice")),
+        (_join(":/", "Pw", ":1"), ("Pw",)),
+        (_join("alice", ":/", "Pw", "@:5432"), ("Pw", "alice")),
+        (_join(":/", "Pw", "@:5432"), ("Pw",)),
+        (_join("mailto:alice:", "Pw", "@example.com"), ("Pw",)),
+        (_join("curl --oauth2-bearer //", "[REDACTED]", ":", "[REDACTED]", " RealCliBr"), ("RealCliBr",)),
+        (_join("curl --bearer //", "[REDACTED]", "/", "[REDACTED]", " RealCliBr"), ("RealCliBr",)),
+        (_join("Bea", "rer //", "[REDACTED]", ":", "[REDACTED]", " Real1 Real2"), ("Real1", "Real2")),
+        (_join("https://", "alice", "@/SecretUri"), ("alice", "SecretUri")),
+        (_join("https://", "alice:pw", "@/SecretUri"), ("alice", "SecretUri")),
+        (_join("https://", "@/SecretUri"), ("SecretUri",)),
+        (_join("/alice", "@/SecretUri"), ("alice", "SecretUri")),
+        (_join("@alice", "@/SecretUri"), ("alice", "SecretUri")),
+        (_join("https%3A%2F%2F", "alice", "%40%2FSecretPct"), ("alice", "SecretPct")),
+        (_join("https://", "alice", "%40%2FSecretPct"), ("alice", "SecretPct")),
+        (_join("alice", "%40%2FSecretPct"), ("alice", "SecretPct")),
+        (_join("alice%3Apw", "@/SecretPct"), ("alice", "SecretPct")),
+        (_join('{\\"tok', 'en\\":\\"JsonEscTok\\"}'), ("JsonEscTok",)),
+        (_join('{\\\\"tok', 'en\\\\":\\\\"DblEscTok\\\\"}'), ("DblEscTok",)),
+        (_join('{\\"tok', 'en\\":\\"a\\\\\\"bSecret\\"}'), ("bSecret",)),
+        (_join('{\\"tok', 'en\\":\\"TruncEscTok'), ("TruncEscTok",)),
+        (_join('{\\"pass', 'word\\":\\"JsonEscPw\\"}'), ("JsonEscPw",)),
+        (_join('{\\\\"pass', 'word\\\\":\\\\"DblEscPw\\\\"}'), ("DblEscPw",)),
+        (_join("https://example.com/a?sig=", "FakeQuerySig123"), ("FakeQuerySig123",)),
+        (_join("https://example.com/a?sv=2024&sig=", "FakeQuerySig123", "&sp=r"), ("FakeQuerySig123",)),
+        (_join("https://example.com/a?X-Amz-Signature=", "deadbeef123456"), ("deadbeef123456",)),
+        (_join("https://example.com/a?X-Goog-Signature=", "deadbeef123456"), ("deadbeef123456",)),
+        (_join("https://example.com/a?hmac=", "deadbeef123456"), ("deadbeef123456",)),
+        (_join("auth failed with pass", "word ", "MySecretPw123"), ("MySecretPw123",)),
+        (_join("pass", "word is ", "MySecretPw123"), ("MySecretPw123",)),
+        (_join("using pass", "word ", "'MySecretPw123'"), ("MySecretPw123",)),
+        (_join("pass", 'word "', 'MySecretQOnly"'), ("MySecretQOnly",)),
+        (_join("authentication failed, pass", "word ", "MySecretComma"), ("MySecretComma",)),
+        (_join("Bas", "ic ", "dXNlcjpwYXNz"), ("dXNlcjpwYXNz",)),
+        (_join("Bas", "ic ", "YWxpY2U6c3VwZXJzZWNyZXQ="), ("YWxpY2U6c3VwZXJzZWNyZXQ=",)),
+        (_join("Bas", "ic ", "YTpi"), ("YTpi",)),
+        (_join("Bas", "ic ", "AbCdEfGhIjKl"), ("AbCdEfGhIjKl",)),
+        (_join("Bas", "ic%20", "dXNlcjpwYXNz"), ("dXNlcjpwYXNz",)),
+    ],
+)
+def test_sanitize_diagnostic_wave2_extra_probes(inp: str, forbidden: tuple[str, ...]) -> None:
+    out = a11y.sanitize_diagnostic(inp)
+    for item in forbidden:
+        assert item not in out
+    assert "[[" not in out
+    assert "]]" not in out
+    assert a11y.sanitize_diagnostic(out) == out
+
+
+@pytest.mark.parametrize(
+    ("inp", "forbidden", "expected_suffix"),
+    [
+        (_join("mytool --tok", "en ", "TrailTok1", "."), ("TrailTok1",), "."),
+        (_join("(mytool --tok", "en ", "TrailTok1", ")"), ("TrailTok1",), ")"),
+        (_join("mytool --tok", "en=", "TrailTok2", "."), ("TrailTok2",), "."),
+        (_join("(mytool --tok", "en=", "TrailTok2", ")"), ("TrailTok2",), ")"),
+        (_join("mytool --api-", 'key "', 'Trail ApiKey 3"', "."), ("Trail ApiKey 3",), "."),
+        (_join("(mytool --api-", 'key "', 'Trail ApiKey 3"', ")"), ("Trail ApiKey 3",), ")"),
+        (_join("mytool --pass", "word '", "TrailPass4'", "."), ("TrailPass4",), "."),
+        (_join("(mytool --pass", "word '", "TrailPass4'", ")"), ("TrailPass4",), ")"),
+        (_join("curl -sS -u ", "alice", ":", "CurlPw5", "."), ("alice", "CurlPw5"), "."),
+        (_join("(curl -sS -u ", "alice", ":", "CurlPw5", ")"), ("alice", "CurlPw5"), ")"),
+        (_join("mysql -u root -p", "MysqlPw6", "."), ("MysqlPw6",), "."),
+        (_join("(mysql -u root -p", "MysqlPw6", ")"), ("MysqlPw6",), ")"),
+        (_join("curl --oauth2-bea", "rer ", "OAuthTok7", "."), ("OAuthTok7",), "."),
+        (_join("(curl --oauth2-bea", "rer ", "OAuthTok7", ")"), ("OAuthTok7",), ")"),
+    ],
+)
+def test_sanitize_diagnostic_trail_cli_preserves_dot_and_rparen(
+    inp: str, forbidden: tuple[str, ...], expected_suffix: str
+) -> None:
+    out = a11y.sanitize_diagnostic(inp)
+    for item in forbidden:
+        assert item not in out
+    assert out.endswith(expected_suffix)
+    assert a11y.sanitize_diagnostic(out) == out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mailto:alice@example.com",
+        "PATH=:/usr/bin:/bin",
+        "C:/Windows/System32",
+        "scp host:/etc/hosts .",
+        "docker -v foo:/bar",
+        "http://example.com:/api",
+        'Basic realm="api"',
+        "basic auth failed",
+        "Basic Authentication required",
+        "Basic Configuration updated",
+        "process exited sig=15",
+        "process exited sig=SIGTERM",
+        "password is required",
+        "using password: 'YES'",
+        "password incorrect",
+        "// normal code comment",
+    ],
+)
+def test_sanitize_diagnostic_wave2_benign_preservation(text: str) -> None:
+    out = a11y.sanitize_diagnostic(text)
+    assert out == text
+    assert a11y.sanitize_diagnostic(out) == out
+
+
+@pytest.mark.parametrize(
+    "builder",
+    [
+        pytest.param(lambda n: "[" * n + "@a", id="brack_at"),
+        pytest.param(lambda n: "a%2g" * (n // 4), id="pct_mixed"),
+        pytest.param(lambda n: "a%2" * (n // 3), id="pct_mixed_parity"),
+        pytest.param(lambda n: "a\\u00zz" * (n // 6), id="uni_esc"),
+        pytest.param(lambda n: "x\\u003d" * (n // 7), id="uni_esc_valid"),
+    ],
+)
+def test_sanitize_diagnostic_redos_four_point_linear(builder: Callable[[int], str]) -> None:
+    sizes = (6_250, 12_500, 25_000, 50_000)
+    timings: list[float] = []
+    for n in sizes:
+        payload = builder(n)
+        samples: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            a11y.sanitize_diagnostic(payload)
+            samples.append(time.perf_counter() - t0)
+        timings.append(min(samples))
+    assert timings[-1] < 0.30
+    assert (timings[-1] / max(timings[0], 1e-4)) < 20.0
