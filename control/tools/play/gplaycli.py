@@ -96,8 +96,14 @@ _SLACK_WEBHOOK_RE: Final[re.Pattern[str]] = re.compile(
     rf"(hooks\.slack(?:-gov)?\.com{_SLASH_ENC}(?:services|workflows|triggers){_SLASH_ENC})[A-Za-z0-9_-]+(?:{_SLASH_ENC}[A-Za-z0-9_-]+)+",
     re.IGNORECASE,
 )
+_TEAMS_HOST_BOUNDARY: Final[str] = r"(?:(?<![a-z0-9.-])|(?<=%2[fF])|(?<=252[fF]))"
 _TEAMS_WEBHOOK_RE: Final[re.Pattern[str]] = re.compile(
-    rf"(webhook\.office\.com{_SLASH_ENC}webhookb2{_SLASH_ENC})[^\s\"'<>\\]+",
+    rf"("
+    rf"(?:{_TEAMS_HOST_BOUNDARY}(?:[a-z0-9-]+\.)?webhook\.office(?:365)?\.com|{_TEAMS_HOST_BOUNDARY}outlook\.office(?:365)?\.com){_SLASH_ENC}webhook(?:b2)?{_SLASH_ENC}"
+    rf"|{_TEAMS_HOST_BOUNDARY}teams\.microsoft\.com{_SLASH_ENC}l{_SLASH_ENC}webhook{_SLASH_ENC}"
+    rf"|{_TEAMS_HOST_BOUNDARY}[a-z0-9-]+(?:\.[a-z0-9-]+)*\.logic\.azure\.com(?:(?::|%3[aA]|%253[aA])[0-9]+)?{_SLASH_ENC}workflows{_SLASH_ENC}"
+    rf"|{_TEAMS_HOST_BOUNDARY}[a-z0-9-]+(?:\.[a-z0-9-]+)*\.powerplatform\.com{_SLASH_ENC}(?:powerautomate{_SLASH_ENC}automations{_SLASH_ENC}direct{_SLASH_ENC})?workflows{_SLASH_ENC}"
+    rf")[^\s\"'<>\\,;)]+",
     re.IGNORECASE,
 )
 _TELEGRAM_URL_RE: Final[re.Pattern[str]] = re.compile(
@@ -428,10 +434,42 @@ _CLI_FLAG_SPACE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?P<flag>(?<![A-Za-z0-9_-])--(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|consumer[-_]?key|consumer[-_]?secret|ovh[-_]?consumer[-_]?key|ovh[-_]?cons[-_]?key|ovh[-_]?app[-_]?key|token|password|passwd|passphrase|secret|bearer|cookie|proxy[-_]?authorization|private[-_]?key|signing[-_]?secret|webhook[-_]?secret|user)\s+)",
     re.IGNORECASE,
 )
-_CURL_U_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?P<flag>(?<![A-Za-z0-9_-])(?:--user|-u)(?:=|\s+))(?P<val>[^\s\"';&|<>]+:[^\s\"';&|<>]+)",
+_MULTIPART_ENC_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\n\r\"'<>&#]|\\[nr\"']|%(?:25)?(?:26|23)",
     re.IGNORECASE,
 )
+_HOST_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"%(?:25)?(?:2[fF]|3[fF]|23)|[/?#]",
+)
+_SMUGGLE_TOK_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\s\"'<>(){},;`|@]|%(?:25)?(?:20|26|23|40)",
+    re.IGNORECASE,
+)
+_SMUGGLE_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[0-9A-Z_/+:@-]")
+_DIGEST_START_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_])Digest(?:[ \t]+|%2520|%20)",
+    re.IGNORECASE,
+)
+_DIGEST_PARAM_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"([A-Za-z][A-Za-z0-9_-]*)(?:[ \t]|%2520|%20)*(?:=|%253[dD]|%3[dD])(?:[ \t]|%2520|%20)*",
+    re.IGNORECASE,
+)
+_DIGEST_UNQUOTED_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\s,;\"'<>)}]|\\[nr\"']|%(?:25)?(?:20|2[cC]|22|27|26|23)",
+    re.IGNORECASE,
+)
+_DIGEST_SENSITIVE_PARAMS: Final[frozenset[str]] = frozenset(
+    {"username", "response", "nonce", "cnonce", "opaque", "nextnonce", "rspauth"}
+)
+_DIGEST_ALL_PARAMS: Final[frozenset[str]] = _DIGEST_SENSITIVE_PARAMS | frozenset(
+    {"realm", "uri", "qop", "nc", "algorithm", "stale", "domain", "userhash", "charset", "auth-param"}
+)
+
+_CURL_U_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?P<flag>(?<![A-Za-z0-9_-])(?:--user(?:=|\s+)|-u(?:=|\s+)?))",
+    re.IGNORECASE,
+)
+_CURL_U_VAL_END_RE: Final[re.Pattern[str]] = re.compile(r"[\s\"';&|<>]")
 
 _PROSE_STOPWORDS: Final[frozenset[str]] = frozenset(
     {
@@ -548,7 +586,7 @@ _PROSE_STOPWORDS: Final[frozenset[str]] = frozenset(
 )
 
 _PROSE_BEARER_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_])(Bearer\s+)([^\s\"',;<>(){}]+)",
+    r"(?<![A-Za-z0-9_])(Bearer(?:[ \t]+|%2520|%20))([^\s\"',;<>(){}]+)",
     re.IGNORECASE,
 )
 _PROSE_AUTH_RE: Final[re.Pattern[str]] = re.compile(
@@ -752,13 +790,13 @@ def _strip_der_keys(text: str) -> str:
 
 
 def _strip_webhooks(text: str) -> str:
-    if any(ch in text for ch in ("d", "D", "s", "S", "w", "W", "t", "T")):
+    if "." in text:
         low = text.lower()
         if "discord" in low:
             text = _DISCORD_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{REDACTED}/{REDACTED}", text)
         if "slack" in low:
             text = _SLACK_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
-        if "webhook.office.com" in low:
+        if "office" in low or "logic.azure.com" in low or "powerplatform.com" in low or "teams.microsoft.com" in low:
             text = _TEAMS_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
         if "telegram.org" in low:
             text = _TELEGRAM_URL_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", text)
@@ -799,6 +837,58 @@ def _is_scheme_prefix(tok: str, end: int) -> bool:
     return start < end and tok[start].isalpha()
 
 
+def _is_plain_hostname(host: str) -> bool:
+    if not host:
+        return False
+    h = host
+    colon_i = h.find(":")
+    if colon_i != -1:
+        port = h[colon_i + 1 :]
+        if not port or not port.isdigit() or len(port) > 5:
+            return False
+        h = h[:colon_i]
+    low = h.lower()
+    if low == "localhost":
+        return True
+    if "." not in h or len(h) > 253 or h.startswith(".") or h.endswith("."):
+        return False
+    labels = h.split(".")
+    tld = labels[-1]
+    if not (2 <= len(tld) <= 24 and tld.isascii() and tld.isalpha()):
+        return False
+    for lbl in labels:
+        if not lbl or len(lbl) > 63 or lbl.startswith("-") or lbl.endswith("-"):
+            return False
+        if not all(c.isascii() and (c.islower() or c.isdigit() or c == "-") for c in lbl):
+            return False
+    return True
+
+
+def _looks_like_smuggled_token(raw: str) -> bool:
+    if raw.rstrip(".,;)").endswith(":"):
+        return False
+    tok = raw.rstrip(".,;:)")
+    if not tok or tok == REDACTED:
+        return False
+    if tok.startswith("-"):
+        return False
+    low = tok.lower()
+    if low in _PROSE_STOPWORDS:
+        return False
+    if low.startswith(("http://", "https://", "ftp://")) and "@" not in tok:
+        return False
+    if tok.isdigit() and len(tok) <= 6:
+        return False
+    eq_i = tok.find("=")
+    if eq_i > 0 and not tok[eq_i:].strip("="):
+        return True
+    if eq_i > 0 and tok[:eq_i].replace("_", "").replace("-", "").isalnum() and tok[:eq_i].islower():
+        return False
+    if _SMUGGLE_CHAR_RE.search(tok) is not None:
+        return True
+    return len(tok) >= 16
+
+
 def _redact_single_token_userinfo(tok: str) -> str:
     if "@" not in tok and "%" not in tok:
         return tok
@@ -815,6 +905,64 @@ def _redact_single_token_userinfo(tok: str) -> str:
     dot_before_slash = False
     pending_at_start = -1
     at_count_in_seg = 0
+    last_at_end = -1
+    last_at_is_red = False
+    last_at_after_single_slash = False
+    last_at_non_cred = False
+    cached_host_end_for = -1
+    cached_host_end = len(tok)
+
+    def _next_host_end(after_at: int) -> int:
+        nonlocal cached_host_end_for, cached_host_end
+        if cached_host_end_for != -1 and after_at <= cached_host_end:
+            return cached_host_end
+        hm = _HOST_END_RE.search(tok, after_at)
+        end_i = hm.start() if hm is not None else len(tok)
+        cached_host_end_for = after_at
+        cached_host_end = end_i
+        return end_i
+
+    def _check_post_at(seg_end: int, *, has_slash: bool, slash_end: int) -> None:
+        nonlocal last_at_end, last_at_is_red, last_at_after_single_slash, last_at_non_cred
+        if last_at_end == -1 or seg_end < last_at_end:
+            return
+        seg = tok[last_at_end:seg_end]
+        if last_at_is_red and has_slash and not seg:
+            hm = _HOST_END_RE.search(tok, slash_end)
+            p_end = hm.start() if hm is not None else len(tok)
+            if p_end > slash_end and _looks_like_smuggled_token(tok[slash_end:p_end]):
+                edits.append((slash_end, p_end))
+        elif seg and seg != REDACTED and not last_at_non_cred:
+            # Preserve SCP-style git@host:path/repo.git where ':' precedes non-digit path.
+            eff_has_slash = has_slash
+            eff_end = seg_end
+            eff_seg = seg
+            colon_i = seg.find(":")
+            if colon_i != -1 and not seg[colon_i + 1 :].isdigit():
+                eff_end = last_at_end + colon_i
+                eff_seg = seg[:colon_i]
+                eff_has_slash = False
+            if eff_seg and eff_seg != REDACTED and not _is_plain_hostname(eff_seg):
+                if last_at_is_red:
+                    edits.append((last_at_end, eff_end))
+                elif eff_has_slash and (not last_at_after_single_slash or _looks_like_smuggled_token(eff_seg)):
+                    edits.append((last_at_end, eff_end))
+        last_at_end = -1
+        last_at_is_red = False
+        last_at_after_single_slash = False
+        last_at_non_cred = False
+
+    def _reset_seg(new_start: int, *, scheme: bool, query: bool) -> None:
+        nonlocal has_scheme, in_query, auth_start, first_colon
+        nonlocal slash_pos, slash_was_pct, dot_before_slash, at_count_in_seg
+        has_scheme = scheme
+        in_query = query
+        auth_start = new_start
+        first_colon = -1
+        slash_pos = -1
+        slash_was_pct = False
+        dot_before_slash = False
+        at_count_in_seg = 0
 
     def _flush() -> None:
         nonlocal pending_at_start
@@ -833,12 +981,7 @@ def _redact_single_token_userinfo(tok: str) -> str:
         return "." in host_part and bool(port_part) and port_part.isdigit()
 
     def _next_host_has_dot(after_at: int) -> bool:
-        next_stop = len(tok)
-        for sep in ("/", "?", "#", "%2f", "%2F", "%3f", "%3F", "%23"):
-            idx = tok.find(sep, after_at)
-            if idx != -1 and idx < next_stop:
-                next_stop = idx
-        return "." in tok[after_at:next_stop]
+        return "." in tok[after_at : _next_host_end(after_at)]
 
     for m in _URI_MARKER_RE.finditer(tok):
         s, e = m.start(), m.end()
@@ -850,10 +993,12 @@ def _redact_single_token_userinfo(tok: str) -> str:
                 first_colon = s
             continue
         elif raw_val == "/":
-            if not in_query and slash_pos == -1:
-                slash_pos = s
-                slash_was_pct = False
-                dot_before_slash = "." in tok[auth_start:s]
+            if not in_query:
+                _check_post_at(s, has_slash=True, slash_end=e)
+                if slash_pos == -1:
+                    slash_pos = s
+                    slash_was_pct = False
+                    dot_before_slash = "." in tok[auth_start:s]
             continue
         else:
             val = raw_val.lower() if "%" in raw_val else raw_val
@@ -872,95 +1017,82 @@ def _redact_single_token_userinfo(tok: str) -> str:
                     val[0] in (":", "%") and val.startswith((":", "%3a", "%253a")) and val not in (":", "%3a", "%253a")
                 )
                 if is_scheme_colon and _is_scheme_prefix(tok, s):
+                    _check_post_at(s, has_slash=False, slash_end=e)
                     _flush()
-                    has_scheme = True
-                    in_query = False
-                    auth_start = e
-                    first_colon = -1
-                    slash_pos = -1
-                    slash_was_pct = False
-                    dot_before_slash = False
-                    at_count_in_seg = 0
+                    _reset_seg(e, scheme=True, query=False)
                     continue
                 if is_dbl_slash:
                     if not has_scheme:
                         prev_ok = s == auth_start or s == 0 or tok[s - 1] not in _SCHEME_CHARS
                         if prev_ok:
+                            _check_post_at(s, has_slash=False, slash_end=e)
                             _flush()
-                            has_scheme = True
-                            in_query = False
-                            auth_start = e
-                            first_colon = -1
-                            slash_pos = -1
-                            slash_was_pct = False
-                            dot_before_slash = False
-                            at_count_in_seg = 0
+                            _reset_seg(e, scheme=True, query=False)
                             continue
-                    if has_scheme and not in_query and slash_pos == -1:
-                        slash_pos = s
-                        slash_was_pct = "%" in val
-                        dot_before_slash = "." in tok[auth_start:s]
+                    if not in_query:
+                        _check_post_at(s, has_slash=True, slash_end=e)
+                        if has_scheme and slash_pos == -1:
+                            slash_pos = s
+                            slash_was_pct = "%" in val
+                            dot_before_slash = "." in tok[auth_start:s]
                     continue
                 if val in ("?", "%3f", "%253f", "#", "%23", "%2523"):
+                    _check_post_at(s, has_slash=False, slash_end=e)
                     _flush()
-                    has_scheme = False
-                    in_query = True
-                    auth_start = e
-                    first_colon = -1
-                    slash_pos = -1
-                    slash_was_pct = False
-                    dot_before_slash = False
-                    at_count_in_seg = 0
+                    _reset_seg(e, scheme=False, query=True)
                     continue
                 if val in ("=", "%3d", "%253d"):
                     if not has_scheme or in_query:
+                        _check_post_at(s, has_slash=False, slash_end=e)
                         _flush()
-                        has_scheme = False
-                        in_query = False
-                        auth_start = e
-                        first_colon = -1
-                        slash_pos = -1
-                        slash_was_pct = False
-                        dot_before_slash = False
-                        at_count_in_seg = 0
+                        _reset_seg(e, scheme=False, query=False)
                     continue
                 if val in ("%3a", "%253a"):
                     if not in_query and first_colon == -1:
                         first_colon = s
                     continue
                 if val in ("%2f", "%252f"):
-                    if not in_query and slash_pos == -1:
-                        slash_pos = s
-                        slash_was_pct = True
-                        dot_before_slash = "." in tok[auth_start:s]
+                    if not in_query:
+                        _check_post_at(s, has_slash=True, slash_end=e)
+                        if slash_pos == -1:
+                            slash_pos = s
+                            slash_was_pct = True
+                            dot_before_slash = "." in tok[auth_start:s]
                     continue
 
         if val in ("@", "%40", "%2540"):
             if in_query:
                 continue
             at_count_in_seg += 1
+            is_non_cred = (
+                not has_scheme
+                and first_colon != -1
+                and first_colon >= auth_start
+                and tok[auth_start:first_colon].lower() in _NON_CRED_PREFIXES
+            )
+            red_before = s >= len(REDACTED) and tok[s - len(REDACTED) : s] == REDACTED
+            will_redact = False
             if has_scheme:
                 if slash_pos == -1:
                     pending_at_start = s
+                    will_redact = True
                 elif first_colon != -1 and not _is_port_only_before_slash():
                     pending_at_start = s
+                    will_redact = True
                 elif not dot_before_slash and (slash_was_pct or _next_host_has_dot(e) or pending_at_start != -1):
                     pending_at_start = s
+                    will_redact = True
                 else:
                     _flush()
-                    has_scheme = False
-                    auth_start = e
-                    first_colon = -1
-                    slash_pos = -1
-                    slash_was_pct = False
-                    dot_before_slash = False
-                    at_count_in_seg = 0
+                    _reset_seg(e, scheme=False, query=False)
             else:
                 if at_count_in_seg >= 2:
                     pending_at_start = s
+                    will_redact = True
                 elif first_colon != -1 and first_colon >= auth_start:
-                    if tok[auth_start:first_colon].lower() not in _NON_CRED_PREFIXES:
+                    if not is_non_cred:
                         pending_at_start = s
+                        will_redact = True
                 elif (
                     slash_pos != -1
                     and slash_pos >= auth_start
@@ -968,10 +1100,17 @@ def _redact_single_token_userinfo(tok: str) -> str:
                     and (slash_was_pct or _next_host_has_dot(e))
                 ):
                     pending_at_start = s
+                    will_redact = True
+            last_at_end = e
+            last_at_is_red = red_before or will_redact
+            last_at_after_single_slash = s > 0 and tok[s - 1] == "/" and (s == 1 or tok[s - 2] != "/")
+            last_at_non_cred = is_non_cred
 
+    _check_post_at(len(tok), has_slash=False, slash_end=len(tok))
     _flush()
     if not edits:
         return tok
+    edits.sort()
     out: list[str] = []
     pos = 0
     for s, e in edits:
@@ -989,15 +1128,37 @@ def _strip_uri_userinfo(text: str) -> str:
         return text
     if "@" not in text and _AT_ENC_RE.search(text) is None:
         return text
+    has_red = REDACTED in text
     out: list[str] = []
     pos = 0
     for m in _TOKEN_DELIM_RE.finditer(text):
-        if m.start() > pos:
-            out.append(_redact_single_token_userinfo(text[pos : m.start()]))
+        ms = m.start()
+        if ms > pos:
+            seg = text[pos:ms]
+            if ("@" not in seg and "%" not in seg) or (
+                ":" not in seg
+                and "/" not in seg
+                and "%" not in seg
+                and seg.count("@") == 1
+                and (not has_red or REDACTED not in seg)
+            ):
+                out.append(seg)
+            else:
+                out.append(_redact_single_token_userinfo(seg))
         out.append(m.group(0))
         pos = m.end()
     if pos < len(text):
-        out.append(_redact_single_token_userinfo(text[pos:]))
+        seg = text[pos:]
+        if ("@" not in seg and "%" not in seg) or (
+            ":" not in seg
+            and "/" not in seg
+            and "%" not in seg
+            and seg.count("@") == 1
+            and (not has_red or REDACTED not in seg)
+        ):
+            out.append(seg)
+        else:
+            out.append(_redact_single_token_userinfo(seg))
     return "".join(out)
 
 
@@ -1067,10 +1228,20 @@ def _strip_kv_and_headers(text: str) -> str:
         if not _is_sensitive_key(key_low, is_query=is_query):
             continue
         val_start = m.end()
-        if val_start >= n:
-            continue
         is_cookie = key_low in ("cookie", "set-cookie", "set_cookie")
         is_auth = key_low in ("authorization", "proxy-authorization", "proxy_authorization")
+        if "%" in sep_raw:
+            while val_start < n:
+                if text.startswith("%2520", val_start):
+                    val_start += 5
+                elif text.startswith("%20", val_start):
+                    val_start += 3
+                elif is_auth and text[val_start] == "+":
+                    val_start += 1
+                else:
+                    break
+        if val_start >= n:
+            continue
 
         bs = 0
         qi = val_start
@@ -1114,14 +1285,23 @@ def _strip_kv_and_headers(text: str) -> str:
             first_word = text[val_start:w_end]
             if first_word.lower() in _AUTH_SCHEMES:
                 sp = w_end
-                while sp < n and text[sp] in (" ", "\t"):
-                    sp += 1
+                while sp < n:
+                    if text[sp] in (" ", "\t"):
+                        sp += 1
+                    elif text.startswith("%2520", sp):
+                        sp += 5
+                    elif text.startswith("%20", sp):
+                        sp += 3
+                    elif "%" in sep_raw and text[sp] == "+":
+                        sp += 1
+                    else:
+                        break
                 if sp < n and text[sp] not in ("\n", "\r", ","):
-                    v_end = _scan_unquoted_end(
-                        text,
-                        sp,
-                        pattern=_MULTIPART_AUTH_END_RE if first_word.lower() in _MULTI_PART_SCHEMES else end_pat,
-                    )
+                    if first_word.lower() in _MULTI_PART_SCHEMES:
+                        mp_pat = _MULTIPART_ENC_END_RE if "%" in sep_raw else _MULTIPART_AUTH_END_RE
+                    else:
+                        mp_pat = end_pat
+                    v_end = _scan_unquoted_end(text, sp, pattern=mp_pat)
                     if text[sp:v_end].strip() == REDACTED:
                         out.append(text[val_start:v_end])
                     else:
@@ -1149,7 +1329,8 @@ def _strip_kv_and_headers(text: str) -> str:
                 out.append(text[val_start:end_r])
                 pos = end_r
                 continue
-            v_end = _scan_unquoted_end(text, val_start, pattern=_HEADER_LIST_END_RE)
+            ck_pat = _MULTIPART_ENC_END_RE if (is_query or "%" in sep_raw) else _HEADER_LIST_END_RE
+            v_end = _scan_unquoted_end(text, val_start, pattern=ck_pat)
             if v_end > val_start:
                 out.append(REDACTED)
             pos = v_end
@@ -1169,10 +1350,178 @@ def _strip_kv_and_headers(text: str) -> str:
     return "".join(out)
 
 
+def _strip_digest_auth(text: str) -> str:
+    if "digest" not in text.lower():
+        return text
+    has_pct = "%" in text
+    edits: list[tuple[int, int]] = []
+    n = len(text)
+    pos = 0
+    for m in _DIGEST_START_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        cur = m.end()
+        while cur < n:
+            while cur < n:
+                ch = text[cur]
+                if ch in (" ", "\t"):
+                    cur += 1
+                elif has_pct and ch == "%":
+                    if text.startswith("%2520", cur):
+                        cur += 5
+                    elif text.startswith("%20", cur):
+                        cur += 3
+                    else:
+                        break
+                else:
+                    break
+            km = _DIGEST_PARAM_KEY_RE.match(text, cur)
+            if km is None:
+                break
+            key_low = km.group(1).lower()
+            if key_low not in _DIGEST_ALL_PARAMS:
+                break
+            vs = km.end()
+            if vs >= n:
+                break
+            bs = 0
+            qi = vs
+            while qi < n and text[qi] == "\\":
+                bs += 1
+                qi += 1
+            if qi < n and text[qi] in ('"', "'"):
+                qchar = text[qi]
+                close_i = _find_closing_quote(text, qi + 1, bs, qchar)
+                if close_i == -1:
+                    if key_low in _DIGEST_SENSITIVE_PARAMS and text[qi + 1 :] != REDACTED:
+                        edits.append((qi + 1, n))
+                    cur = n
+                    break
+                inner_end = close_i - bs
+                if key_low in _DIGEST_SENSITIVE_PARAMS and inner_end > qi + 1 and text[qi + 1 : inner_end] != REDACTED:
+                    edits.append((qi + 1, inner_end))
+                cur = close_i + 1
+            elif has_pct and (text.startswith("%2522", vs) or text.startswith("%22", vs)):
+                qenc = "%2522" if text.startswith("%2522", vs) else "%22"
+                qstart = vs + len(qenc)
+                close_q = text.find(qenc, qstart)
+                if close_q == -1:
+                    if key_low in _DIGEST_SENSITIVE_PARAMS and text[qstart:] != REDACTED:
+                        edits.append((qstart, n))
+                    cur = n
+                    break
+                if key_low in _DIGEST_SENSITIVE_PARAMS and close_q > qstart and text[qstart:close_q] != REDACTED:
+                    edits.append((qstart, close_q))
+                cur = close_q + len(qenc)
+            else:
+                ve = _scan_unquoted_end(text, vs, pattern=_DIGEST_UNQUOTED_END_RE)
+                if key_low in _DIGEST_SENSITIVE_PARAMS and ve > vs and text[vs:ve] != REDACTED:
+                    edits.append((vs, ve))
+                cur = ve
+            while cur < n:
+                ch = text[cur]
+                if ch in (" ", "\t"):
+                    cur += 1
+                elif has_pct and ch == "%":
+                    if text.startswith("%2520", cur):
+                        cur += 5
+                    elif text.startswith("%20", cur):
+                        cur += 3
+                    else:
+                        break
+                else:
+                    break
+            if cur < n and text[cur] == ",":
+                cur += 1
+            elif has_pct and (text.startswith("%252C", cur) or text.startswith("%252c", cur)):
+                cur += 5
+            elif has_pct and (text.startswith("%2C", cur) or text.startswith("%2c", cur)):
+                cur += 3
+            else:
+                break
+        pos = cur
+    if not edits:
+        return text
+    out: list[str] = []
+    cur_pos = 0
+    for s, e in edits:
+        if s < cur_pos:
+            continue
+        out.append(text[cur_pos:s])
+        out.append(REDACTED)
+        cur_pos = e
+    out.append(text[cur_pos:])
+    return "".join(out)
+
+
+def _strip_curl_u(text: str) -> str:
+    if "-u" not in text and "-U" not in text and "--user" not in text.lower():
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in _CURL_U_PREFIX_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        flag = m.group("flag")
+        vs = m.end()
+        if vs >= n:
+            continue
+        is_attached = flag.lower() == "-u"
+        if text[vs] in ('"', "'"):
+            qchar = text[vs]
+            close_i = _find_closing_quote(text, vs + 1, 0, qchar)
+            if close_i == -1:
+                inner = text[vs + 1 :]
+                if ":" in inner or REDACTED in inner:
+                    out.append(text[pos:vs])
+                    out.append(qchar + REDACTED)
+                    pos = n
+                    break
+                continue
+            inner = text[vs + 1 : close_i]
+            if inner != REDACTED and (":" in inner or REDACTED in inner):
+                out.append(text[pos:vs])
+                out.append(qchar + REDACTED + qchar)
+                pos = close_i + 1
+            continue
+
+        ve = _scan_unquoted_end(text, vs, pattern=_CURL_U_VAL_END_RE)
+        had_partial_quote = False
+        if ve < n and text[ve] in ('"', "'") and ":" in text[vs:ve]:
+            close_i = _find_closing_quote(text, ve + 1, 0, text[ve])
+            ve = n if close_i == -1 else close_i + 1
+            had_partial_quote = True
+        peeled_ve = ve
+        if not had_partial_quote:
+            while peeled_ve > vs and text[peeled_ve - 1] in ",.)]}":
+                peeled_ve -= 1
+        val = text[vs:peeled_ve]
+        if not val or val == REDACTED:
+            continue
+        colon_i = val.find(":")
+        has_colon_val = colon_i != -1 and colon_i + 1 < len(val)
+        has_red_smug = val.startswith(REDACTED) and len(val) > len(REDACTED)
+        if is_attached:
+            # Skip non-credential attached flags such as -url=https://...
+            if not ((has_colon_val and "=" not in val[:colon_i]) or has_red_smug):
+                continue
+        else:
+            if not (has_colon_val or has_red_smug):
+                continue
+        out.append(text[pos:vs])
+        out.append(REDACTED)
+        pos = peeled_ve
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _strip_cli_flags(text: str) -> str:
     if "--" not in text and "-u" not in text and "-U" not in text:
         return text
-    text = _CURL_U_RE.sub(lambda m: m.group("flag") + REDACTED if m.group("val") != REDACTED else m.group(0), text)
+    text = _strip_curl_u(text)
     if "--" not in text:
         return text
     out: list[str] = []
@@ -1219,10 +1568,25 @@ def _strip_prose_auth(text: str) -> str:
     if not has_bearer and not has_auth_word:
         return text
     if has_bearer:
-        text = _PROSE_BEARER_RE.sub(
-            lambda m: m.group(1) + REDACTED if _looks_like_bearer_token(m.group(2)) else m.group(0),
-            text,
-        )
+        b_out: list[str] = []
+        b_pos = 0
+        for m in _PROSE_BEARER_RE.finditer(text):
+            if m.start() < b_pos:
+                continue
+            sep = m.group(1)
+            vs = m.end(1)
+            if "%" in sep:
+                ve = _scan_unquoted_end(text, vs, pattern=_QUERY_END_RE)
+            else:
+                ve = m.end(2)
+            tok = text[vs:ve]
+            if _looks_like_bearer_token(tok):
+                b_out.append(text[b_pos:vs])
+                b_out.append(REDACTED)
+                b_pos = ve
+        if b_pos > 0:
+            b_out.append(text[b_pos:])
+            text = "".join(b_out)
     if not has_auth_word:
         return text
     out: list[str] = []
@@ -1255,6 +1619,123 @@ def _strip_prose_auth(text: str) -> str:
     return "".join(out)
 
 
+def _has_smuggle_prefix(text: str, ri: int) -> tuple[bool, bool]:
+    """Return (is_smuggle_prefix, is_non_cred_header)."""
+    if ri <= 0:
+        return False, False
+    prev = text[ri - 1]
+    if prev in ("=", ":", "/"):
+        return True, False
+    p = ri
+    while p > 0:
+        if text[p - 1] in (" ", "\t", "+"):
+            p -= 1
+        elif p >= 5 and text[p - 5 : p] == "%2520":
+            p -= 5
+        elif p >= 3 and text[p - 3 : p] == "%20":
+            p -= 3
+        else:
+            break
+    if p == 0:
+        return False, False
+    if text[p - 1] == ":":
+        ws = p - 1
+        while ws > 0 and (text[ws - 1].isalnum() or text[ws - 1] in ("-", "_")):
+            ws -= 1
+        return True, text[ws : p - 1].lower() in _NON_CRED_PREFIXES
+    if text[p - 1] in ("=", "/"):
+        return True, False
+    low_tail = text[max(0, p - 7) : p].lower()
+    if low_tail.endswith(("%3d", "%253d", "%3a", "%253a", "%2f", "%252f")):
+        return True, False
+    if p == ri:
+        return False, False
+    ws = p
+    while ws > 0 and (text[ws - 1].isalnum() or text[ws - 1] in ("-", "_")):
+        ws -= 1
+    word = text[ws:p].lower()
+    if ws > 0 and text[ws - 1] == "%":
+        for enc in ("2520", "253a", "253d", "252f", "20", "3a", "3d", "2f"):
+            if word.startswith(enc):
+                word = word[len(enc) :]
+                break
+    if word in _AUTH_SCHEMES or word == "-u" or (word.startswith("--") and len(word) > 2):
+        return True, False
+    return False, False
+
+
+def _strip_redaction_smuggling(text: str) -> str:
+    if REDACTED not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    red_len = len(REDACTED)
+    while pos < n:
+        ri = text.find(REDACTED, pos)
+        if ri == -1:
+            break
+        is_prefix, is_non_cred = _has_smuggle_prefix(text, ri)
+        cur = ri + red_len
+        chained = False
+        while cur < n:
+            nxt = cur
+            while nxt < n and text[nxt] in (":", "/"):
+                nxt += 1
+            if nxt < n and text.startswith(REDACTED, nxt):
+                cur = nxt + red_len
+                chained = True
+                continue
+            break
+        out.append(text[pos:cur])
+        if not (is_prefix or chained):
+            pos = cur
+            continue
+        while cur < n:
+            sp_start = cur
+            while cur < n:
+                if text[cur] in (" ", "\t"):
+                    cur += 1
+                elif text.startswith("%2520", cur):
+                    cur += 5
+                elif text.startswith("%20", cur):
+                    cur += 3
+                else:
+                    break
+            if cur == sp_start or cur >= n:
+                cur = sp_start
+                break
+            tm = _SMUGGLE_TOK_END_RE.search(text, cur)
+            ve = tm.start() if tm is not None else n
+            if ve <= cur:
+                cur = sp_start
+                break
+            next_tok = text[cur:ve]
+            has_at_after = text.startswith(("@", "%40", "%2540"), ve)
+            if (
+                has_at_after
+                and not is_non_cred
+                and next_tok != REDACTED
+                and not next_tok.lower().startswith(("http://", "https://"))
+            ):
+                cur = ve
+                break
+            if next_tok == REDACTED:
+                out.append(text[sp_start:ve])
+                cur = ve
+                continue
+            if _looks_like_smuggled_token(next_tok):
+                cur = ve
+                continue
+            cur = sp_start
+            break
+        pos = cur
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
     """Strip terminal/control escapes and redact credentials in linear O(N) time."""
     if isinstance(text, (bytes, bytearray, memoryview)):
@@ -1271,8 +1752,12 @@ def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
     s = _strip_known_tokens(s)
     s = _strip_uri_userinfo(s)
     s = _strip_kv_and_headers(s)
+    s = _strip_digest_auth(s)
     s = _strip_cli_flags(s)
     s = _strip_prose_auth(s)
+    s2 = _strip_redaction_smuggling(s)
+    if s2 != s:
+        s = _strip_digest_auth(_strip_uri_userinfo(s2))
     s = _COLLAPSE_WS_RE.sub(" ", s)
     if max_len is not None and len(s) > max_len:
         if max_len <= 3:

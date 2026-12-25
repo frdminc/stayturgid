@@ -160,6 +160,73 @@ def _core_probes() -> list[tuple[str, str, list[str]]]:
             [CANARY, "6629fae49393a05397450978507c4ef1", "alice"],
         ),
         (
+            "digest_standalone",
+            _join(
+                'Digest username="alice", realm="test@host", nonce="',
+                CANARY,
+                '", uri="/", response="',
+                "6629fae49393",
+                "a05397450978507c4ef1",
+                '", cnonce="CN',
+                CANARY,
+                '", opaque="OP',
+                CANARY,
+                '"',
+            ),
+            [CANARY, _join("6629fae49393", "a05397450978507c4ef1"), "alice", f"CN{CANARY}", f"OP{CANARY}"],
+        ),
+        (
+            "digest_standalone_unq",
+            _join(
+                "Digest username=alice, nonce=",
+                CANARY,
+                ", response=",
+                "6629fae49393",
+                "a05397450978507c4ef1",
+            ),
+            [CANARY, _join("6629fae49393", "a05397450978507c4ef1"), "alice"],
+        ),
+        (
+            "digest_standalone_enc1",
+            _join(
+                "Digest%20username%3D%22alice%22%2C%20nonce%3D%22",
+                CANARY,
+                "%22%2C%20response%3D%22",
+                "6629fae49393",
+                "a05397450978507c4ef1",
+                "%22",
+            ),
+            [CANARY, _join("6629fae49393", "a05397450978507c4ef1"), "alice"],
+        ),
+        (
+            "digest_standalone_esc",
+            _join(
+                '{"h":"Digest username=\\"alice\\", nonce=\\"',
+                CANARY,
+                '\\", response=\\"',
+                "6629fae49393",
+                "a05397450978507c4ef1",
+                '\\""}',
+            ),
+            [CANARY, _join("6629fae49393", "a05397450978507c4ef1"), "alice"],
+        ),
+        (
+            "digest_red_smug",
+            _join("Digest username=[REDACTED] ", CANARY, ", nonce=", CANARY),
+            [CANARY],
+        ),
+        (
+            "der_b64_sec1",
+            "key="
+            + base64.b64encode(
+                b"\x30\x77\x02\x01\x01\x04\x20"
+                + b"\x44" * 32
+                + b"\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00\x04"
+                + b"\x55" * 64
+            ).decode("ascii"),
+            ["RERERERERERERERE"],
+        ),
+        (
             "aws4_auth",
             f"Authorization: AWS4-HMAC-SHA256 Credential=AKIA/{CANARY}, SignedHeaders=host, Signature=deadbeef1234",
             [CANARY, "deadbeef1234"],
@@ -181,6 +248,45 @@ def _webhook_probes() -> list[tuple[str, str, list[str]]]:
         (
             "teams",
             _join("https://contoso.webhook.office.com/webhookb2/", CANARY, "@tenant/IncomingWebhook/a/b"),
+            [CANARY],
+        ),
+        (
+            "teams_outlook_webhook",
+            _join("https://outlook.office.com/webhook/", CANARY, "/IncomingWebhook/a/b"),
+            [CANARY],
+        ),
+        (
+            "teams_outlook_o365_webhook",
+            _join("https://outlook.office365.com/webhook/", CANARY, "/IncomingWebhook/a/b"),
+            [CANARY],
+        ),
+        (
+            "teams_outlook_webhookb2",
+            _join("https://outlook.office.com/webhookb2/", CANARY, "/IncomingWebhook/a/b"),
+            [CANARY],
+        ),
+        (
+            "teams_pct_outlook",
+            _join("https%3A%2F%2Foutlook.office.com%2Fwebhook%2F", CANARY, "%40tenant"),
+            [CANARY],
+        ),
+        (
+            "teams_logic_azure",
+            _join("https://prod-01.westus.logic.azure.com/workflows/", CANARY, "/triggers/manual/paths/invoke"),
+            [CANARY],
+        ),
+        (
+            "teams_powerplatform",
+            _join(
+                "https://env.api.powerplatform.com/powerautomate/automations/direct/workflows/",
+                CANARY,
+                "/triggers/manual",
+            ),
+            [CANARY],
+        ),
+        (
+            "teams_microsoft_l_webhook",
+            _join("https://teams.microsoft.com/l/webhook/", CANARY, "/IncomingWebhook/a/b"),
             [CANARY],
         ),
         ("telegram", _join("https://api.telegram.org/bot123456:", CANARY, "/sendMessage"), [CANARY]),
@@ -214,18 +320,63 @@ def _extra_probes() -> list[tuple[str, str, list[str]]]:
         ("red_smug_cookie", f"Cookie: a=[REDACTED]{CANARY}", [CANARY]),
         ("red_smug_cookie_semi", f"Cookie: [REDACTED]; a={CANARY}", [CANARY]),
         ("red_smug_json", f'{{"token":"[REDACTED]{CANARY}"}}', [CANARY]),
+        ("enc1_bearer", _join("Authorization", "%3A%20", "Bearer%20", CANARY), [CANARY]),
+        ("enc1_bearer_q", _join("h=", "Bearer%20", CANARY, "%20ok"), [CANARY]),
+        ("enc2_bearer", _join("Authorization", "%253A%2520", "Bearer%2520", CANARY), [CANARY]),
+        ("enc1_bearer_plus", _join("Authorization", "%3A+", "Bearer+", CANARY), [CANARY]),
+        ("enc1_cookie", _join("Cookie", "%3A%20", "sid%3D", CANARY, "%3B%20b%3D2"), [CANARY]),
+        ("enc2_cookie", _join("Cookie", "%253A%2520", "sid%253D", CANARY, "%253B%2520b%253D2"), [CANARY]),
+        ("sc_auth_enc1_bearer_red_sp", _join("Authorization", "%3A%20", "Bearer%20", "[REDACTED] ", CANARY), [CANARY]),
+        (
+            "sc_auth_enc1_bearer_red_pct",
+            _join("Authorization", "%3A%20", "Bearer%20", "[REDACTED]%20", CANARY),
+            [CANARY],
+        ),
+        (
+            "sc_auth_enc2_bearer_red_pct",
+            _join("Authorization", "%253A%2520", "Bearer%2520", "[REDACTED]%2520", CANARY),
+            [CANARY],
+        ),
+        ("red_smug_tok_sp", f"token=[REDACTED] {CANARY}", [CANARY]),
+        ("red_smug_tok_sp_short", f"tok=[REDACTED] {CANARY}", [CANARY]),
+        ("red_smug_tok_sp_consec", f"Authorization: Bearer [REDACTED] [REDACTED] {CANARY}", [CANARY]),
+        ("red_smug_tok_sp_uri", f"https://[REDACTED] {CANARY}@example.com/path", [CANARY]),
+        ("red_smug_tok_sp_uri_lc", "https://[REDACTED] secretpw@example.com/path", ["secretpw"]),
+        ("red_smug_tok_sp_uri_user", f"https://user:[REDACTED] {CANARY}@example.com/path", [CANARY]),
+        ("red_smug_at_slash", f"https://[REDACTED]@{CANARY}/path", [CANARY]),
+        ("red_smug_at_slash_empty", f"https://[REDACTED]@/{CANARY}", [CANARY]),
         ("eq_dbl_slash_red_red_sp", f"url=//[REDACTED]:{CANARY}@example.com ok", [CANARY]),
         ("eq_dbl_slash_red_red_sp2", f"url=//{CANARY}:{CANARY}@example.com ok", [CANARY]),
         ("eq_dbl_slash_red_red_sp3", f"token=//{CANARY}/other ok", [CANARY]),
+        ("eq_dbl_slash_red_red_sp4", f"url=//[REDACTED]:[REDACTED] {CANARY}@example.com", [CANARY]),
+        ("eq_dbl_slash_red_red_sp5", f"url=//[REDACTED] [REDACTED] {CANARY}", [CANARY]),
         ("dbl_slash_eq_red_sp", f"//token={CANARY} ok", [CANARY]),
         ("dbl_slash_eq_red_sp2", f"https:////={CANARY}@example.com ok", [CANARY]),
         ("dbl_slash_eq_red_sp3", f"https://example.com//token={CANARY} ok", [CANARY]),
+        ("dbl_slash_eq_red_sp4", f"//=[REDACTED] {CANARY}", [CANARY]),
+        ("dbl_slash_eq_red_sp5", f"//=[REDACTED] [REDACTED] {CANARY}", [CANARY]),
         ("slash_only_pw_bare", f"{CANARY}:/@example.com", [CANARY]),
         ("slash_only_pw_url", f"https://{CANARY}:/@example.com", [CANARY]),
         ("slash_only_pw_url2", f"https://user:{CANARY}/@example.com", [CANARY]),
         ("red_at_bare_tok", f"https://[REDACTED]@{CANARY}@example.com", [CANARY]),
         ("red_at_bare_tok2", f"secret=[REDACTED]@{CANARY}", [CANARY]),
         ("red_at_bare_tok3", f"[REDACTED]@{CANARY}@example.com", [CANARY]),
+        ("red_at_bare_tok4", f"[REDACTED]@{CANARY}", [CANARY]),
+        ("red_at_bare_tok5", f"https://[REDACTED]@{CANARY}", [CANARY]),
+        ("cli_bearer_dbl_slash_red_red", f"cli --bearer //[REDACTED]:[REDACTED] {CANARY}", [CANARY]),
+        ("cli_bearer_dbl_slash_red_red2", f"Authorization: Bearer //[REDACTED]:[REDACTED] {CANARY}", [CANARY]),
+        ("cli_u_attached", _join("curl ", "-u", "user:", CANARY, " ok"), [CANARY]),
+        ("cli_u_attached_dq", _join("curl ", '-u"user:', CANARY, '" ok'), [CANARY]),
+        ("cli_u_attached_sq", _join("curl ", "-u'user:", CANARY, "' ok"), [CANARY]),
+        ("cli_u_attached_red_colon", _join("curl ", "-u[REDACTED]:", CANARY, " ok"), [CANARY]),
+        ("cli_u_attached_red_at", _join("curl ", "-u[REDACTED]@", CANARY, " ok"), [CANARY]),
+        ("at_slash_bare_uri", f"u@{CANARY}/example.com/p", [CANARY]),
+        ("at_slash_bare_uri2", f"@{CANARY}/example.com/p", [CANARY]),
+        ("at_slash_bare_uri3", f"x@{CANARY}/y", [CANARY]),
+        ("at_slash_bare_uri_lc", "u@mysecret/host", ["mysecret"]),
+        ("at_slash_bare_pct_uri", f"u%40{CANARY}%2Fexample.com/p", [CANARY]),
+        ("at_slash_bare_pct_uri2", f"%40{CANARY}%2Fhost", [CANARY]),
+        ("at_slash_bare_pct_uri3", f"u%2540{CANARY}%252Fhost", [CANARY]),
         ("json_esc_token", f'{{\\"token\\":\\"{CANARY}\\"}}', [CANARY]),
         ("json_esc_pw_quote", f'{{\\"password\\":\\"a\\\\\\"{CANARY}\\"}}', [CANARY]),
         ("json_esc_ovh", f'{{\\"ovh_consumer_key\\":\\"{CANARY}\\"}}', [CANARY]),
@@ -252,8 +403,16 @@ _TRAIL_CLI: list[tuple[str, str, str, str]] = [
         "https://example.com",
     ),
     ("curl_u", _join("curl ", "-u ", "alice", ":", CANARY, " https://example.com"), CANARY, "https://example.com"),
+    ("tc_plain", _join("curl ", "-u ", "user", ":", CANARY, " ok"), CANARY, "curl -u [REDACTED] ok"),
+    ("tc_comma", _join("curl ", "-u ", "user", ":", CANARY, ", ok"), CANARY, "[REDACTED], ok"),
+    ("tc_semi", _join("curl ", "-u ", "user", ":", CANARY, "; ok"), CANARY, "[REDACTED]; ok"),
+    ("tc_dot", _join("curl ", "-u ", "user", ":", CANARY, ". ok"), CANARY, "[REDACTED]. ok"),
+    ("tc_paren", _join("(curl ", "-u ", "user", ":", CANARY, ") ok"), CANARY, "[REDACTED]) ok"),
+    ("tc_dq", _join("curl ", "-u ", '"user', ":", CANARY, '" ok'), CANARY, '"[REDACTED]" ok'),
+    ("tc_sq", _join("curl ", "-u ", "'user", ":", CANARY, "' ok"), CANARY, "'[REDACTED]' ok"),
     ("curl_user_eq", _join("curl ", "--user=", "alice", ":", CANARY, " --silent"), CANARY, "--silent"),
     ("cli_token", f"cli --token {CANARY} --output out.json", CANARY, "--output out.json"),
+    ("cli_token_eq_ok", f"cli --token={CANARY} ok", CANARY, "cli --token=[REDACTED] ok"),
     ("cli_pw_eq", f"cli --password={CANARY} --dry-run", CANARY, "--dry-run"),
     ("cli_api_key", f"cli --api-key {CANARY} --region us-east-1", CANARY, "--region us-east-1"),
     ("env_prefix", f"API_KEY={CANARY} cmd --arg val", CANARY, "cmd --arg val"),
@@ -303,6 +462,24 @@ def _pres_probes() -> list[tuple[str, str, str]]:
         ("email_plain", "contact alice@example.com for help", "alice@example.com"),
         ("git_ssh", "git@github.com:org/repo.git", "git@github.com:org/repo.git"),
         ("spki_pubkey", f"key={spki_pub}", spki_pub[:24]),
+        ("url_flag", "tool -url=https://example.com/ok", "tool -url=https://example.com/ok"),
+        ("enc1_bearer_keep_ok", _join("Authorization", "%3A%20", "Bearer%20", CANARY, "%20ok"), "%20ok"),
+        ("enc1_cookie_keep_other", _join("?h=", "Cookie%3A%20", "sid%3D", CANARY, "%26other=1"), "%26other=1"),
+        (
+            "digest_keep_realm",
+            _join('Digest username="alice", realm="test@host", nonce="', CANARY, '", uri="/"'),
+            'realm="test@host"',
+        ),
+        ("digest_prose", "Digest authentication is required", "Digest authentication is required"),
+        ("digest_nonparam", "Digest foo=bar", "Digest foo=bar"),
+        ("smug_keep_ok", f"token=[REDACTED] {CANARY} ok", "token=[REDACTED] ok"),
+        ("smug_keep_url", "token=[REDACTED] https://example.com", "token=[REDACTED] https://example.com"),
+        ("from_keep_email", "from: [REDACTED] alice@example.com", "alice@example.com"),
+        ("medium_handle", "https://example.com/@alice/posts", "https://example.com/@alice/posts"),
+        ("red_https_plain_host", "https://[REDACTED]@example.com/path", "https://[REDACTED]@example.com/path"),
+        ("red_https_localhost", "https://[REDACTED]@localhost/path", "https://[REDACTED]@localhost/path"),
+        ("red_https_port", "https://[REDACTED]@example.com:8080/path", "https://[REDACTED]@example.com:8080/path"),
+        ("red_https_query", "https://[REDACTED]@example.com?a=1", "https://[REDACTED]@example.com?a=1"),
     ]
 
 
@@ -367,12 +544,29 @@ def test_sanitize_diagnostic_linear_time() -> None:
         "x=1 " * 25_000,
         "password=" + "a" * 100_000,
         "M" + "A" * 100_000,
+        "https://" + "a@ " * 16_666,
+        "//[REDACTED]:[REDACTED] " * 2_000,
+        "token=[REDACTED] " * 3_000,
+        "Digest " + "realm=a, " * 5_500,
+        "https://" + "a." * 25_000 + "logic.azure.com/workflows/x",
+        "curl -u " + "a" * 100_000,
+        "x=[REDACTED] " + "a" * 50_000,
+        "[REDACTED]@" + "a" * 50_000,
     ):
         assert _median_runtime(payload) < 0.30
 
     base = _median_runtime("https://" + "/" * 25_000)
     quad = _median_runtime("https://" + "/" * 100_000)
     assert quad < max(base * 8.0, 0.05)
+
+    for prefix, unit, base_n, quad_n in (
+        ("https://", "a@ ", 4_000, 16_000),
+        ("", "//[REDACTED]:[REDACTED] ", 500, 2_000),
+        ("Digest ", "realm=a, ", 1_250, 5_000),
+    ):
+        t_base = _median_runtime(prefix + unit * base_n)
+        t_quad = _median_runtime(prefix + unit * quad_n)
+        assert t_quad < max(t_base * 8.0, 0.05)
 
 
 def test_executable_mode_and_contracts() -> None:
