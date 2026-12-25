@@ -646,6 +646,62 @@ def test_sanitize_diag_url_edge_cases():
         (_join("a@/", _SYNTH_VAL), _SYNTH_VAL),
         (_join(_SYNTH_VAL, "@/p"), _SYNTH_VAL),
         (_join("%40%2f", _SYNTH_VAL), _SYNTH_VAL),
+        # dbl_slash_eq_red_sp variants (no @, spaced =, leading slashes, slash sep, quoted, non-delim)
+        (_join(scheme, "x=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "x= ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("//x=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("//x= ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("// =", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, " = ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "//=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("///=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "//=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("///=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("foo//=", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("foo//= ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("foo//=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("//=", _RED, " / ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("//=", _RED, "/ ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "u/x=", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, '="', _RED, '" ', _SYNTH_VAL), _SYNTH_VAL),
+        (_join("//= ", _SYNTH_VAL), _SYNTH_VAL),
+        # slash_only_pw_bare_colon1 variants (u/<S>:[REDACTED]@..., encoded colon, nested ://, prefix secret)
+        (_join("u/", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "%3a", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "%253a", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ":/", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ":%2f", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ": ", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "://", _SYNTH_PASS, "@example.com/p"), _SYNTH_VAL),
+        (_join(scheme, "u/", _SYNTH_VAL, "://", _SYNTH_PASS, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ":", _join("g", "hp_", "A1b2", "C3d4", "E5f6", "G7h8"), "@example.com/p"), _SYNTH_VAL),
+        # enc1 / enc2 token, bearer, and cookie variants
+        (_join(_TOK_WORD, "%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_TOK_WORD, "%3D", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_TOK_WORD, "%3a%20", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("ht", "tps%3a%2f%2fexample.com%2fp%3f", _TOK_WORD, "%3d", _SYNTH_VAL, "%26ok%3d1"), _SYNTH_VAL),
+        (_join("%22", _TOK_WORD, "%22%3a%22", _SYNTH_VAL, "%22"), _SYNTH_VAL),
+        (_join("%3fk", "ey%3d", _SYNTH_VAL, "%26ok=1"), _SYNTH_VAL),
+        (_join(_TOK_WORD, "%253d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_TOK_WORD, "%253a%2520", _SYNTH_VAL), _SYNTH_VAL),
+        (
+            _join("ht", "tps%253a%252f%252fexample.com%252fp%253f", _TOK_WORD, "%253d", _SYNTH_VAL, "%2526ok%253d1"),
+            _SYNTH_VAL,
+        ),
+        (_join("%2522", _TOK_WORD, "%2522%253a%2522", _SYNTH_VAL, "%2522"), _SYNTH_VAL),
+        (_join(_BEARER, "%20", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_BEARER, "+", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_AUTH_HDR, "%3a%20", _BEARER, "%20", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_BEARER, "%2520", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_AUTH_HDR, "%253a%2520", _BEARER, "%2520", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("%2520", _BEARER, "%2520", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("Coo", "kie%3a%20sid=", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("Coo", "kie%3a%20sid%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("Coo", "kie%3asid%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("Set-Coo", "kie%3a%20sid%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("coo", "kie%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("Coo", "kie%3a%20a%3d", _SYNTH_VAL, "%3b%20b%3d", _SYNTH_PASS, "%26ok=1"), _SYNTH_VAL),
+        (_join("Coo", "kie%253a%2520sid%253d", _SYNTH_VAL), _SYNTH_VAL),
     ]
     for raw, needle in cases:
         out = _idem(raw)
@@ -659,11 +715,27 @@ def test_sanitize_diag_url_edge_cases():
         "Visit ", scheme, "example.com and email alice@example.com"
     )
     assert _idem("alice@example.com") == "alice@example.com"
+    assert _idem("note: alice@example.com") == "note: alice@example.com"
     assert _idem("git@github.com:org/repo") == "git@github.com:org/repo"
     assert _idem("@scope/pkg") == "@scope/pkg"
     assert _idem("actions/checkout@v4") == "actions/checkout@v4"
     assert _idem("file:///etc/hosts") == "file:///etc/hosts"
     assert _idem("PATH=:/usr/bin") == "PATH=:/usr/bin"
+    assert _idem(_join("path/to/k", "ey:", _RED)) == _join("path/to/k", "ey:", _RED)
+    assert _idem(_join("err: ", _RED, "/ ok")) == _join("err: ", _RED, "/ ok")
+    assert _idem(_join(_TOK_WORD, "_ttl%3d3600")) == _join(_TOK_WORD, "_ttl%3d3600")
+    assert _idem(_join(_TOK_WORD, "_ttl%253d3600")) == _join(_TOK_WORD, "_ttl%253d3600")
+    assert _idem(_join(_BEARER, "%20of%20good")) == _join(_BEARER, "%20of%20good")
+    assert _idem(_join(_TOK_WORD, "%20count")) == _join(_TOK_WORD, "%20count")
+    assert _idem(_join(_TOK_WORD, "%3d", _RED)) == _join(_TOK_WORD, "%3d", _RED)
+    assert _idem(_join(_BEARER, "%20", _RED)) == _join(_BEARER, "%20", _RED)
+    assert _idem(_join("Coo", "kie%3a%20", _RED)) == _join("Coo", "kie%3a%20", _RED)
+    assert _idem(_join("ht", "tps%3a%2f%2fexample.com%2fp%3f", _TOK_WORD, "%3d", _SYNTH_VAL, "%26ok%3d1")) == _join(
+        "ht", "tps%3a%2f%2fexample.com%2fp%3f", _TOK_WORD, "%3d", _RED, "%26ok%3d1"
+    )
+    assert _idem(_join("Coo", "kie%3a%20a%3d", _SYNTH_VAL, "%3b%20b%3d", _SYNTH_PASS, "%26ok=1")) == _join(
+        "Coo", "kie%3a%20", _RED, "%26ok=1"
+    )
     assert _idem(_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@localhost:8080/api")) == _join(
         scheme, _RED, "@localhost:8080/api"
     )
@@ -697,6 +769,11 @@ def test_sanitize_diag_50k_linear_timings():
         "many_schemes_at": _join(scheme, "a ") * 4999 + "@",
         "many_schemes_tight": scheme * 6250,
         "https_bare_at_50k": _join(scheme, "@") * 5555,
+        "https_slashes_50k": _join(scheme, "/" * n),
+        "https_slashes_colon_50k": _join(scheme, "/" * n, ":"),
+        "brack_dbl_slash_25k": "[//" * 25000,
+        "eq_dbl_open_50k": "a=" + "//[" * 16666,
+        "eq_dbl_open_rep_50k": "a=" + "[[//" * 12500,
         "https_bare_a_slash_50k": _join(scheme, "a/" * 25000, "@"),
         "https_bare_slashes_50k": _join(scheme, "/" * 50000, "@"),
         "https_bare_abcd_slash_50k": _join(scheme, "a/b/c/d/" * 6250, "@"),
@@ -760,3 +837,18 @@ def test_sanitize_diag_50k_linear_timings():
         assert t_large < limit, (
             f"{name} scaling regressed: 25k={t_small:.4f}s -> 50k={t_large:.4f}s (limit {limit:.4f}s)"
         )
+
+    # 4-point linear ladders for previously quadratic _URL_BARE_PW_HINT_RE paths + https_bare_at.
+    four_point_ladders = {
+        "https_slashes": [_join(scheme, "/" * sz) for sz in (6250, 12500, 25000, 50000)],
+        "brack_dbl_slash": ["[//" * sz for sz in (3125, 6250, 12500, 25000)],
+        "eq_dbl_open": ["a=" + "//[" * sz for sz in (3125, 6250, 12500, 25000)],
+        "eq_dbl_open_rep": ["a=" + "[[//" * sz for sz in (1562, 3125, 6250, 12500)],
+        "https_bare_at": [_join(scheme, "@") * sz for sz in (694, 1388, 2777, 5555)],
+    }
+    for name, ladder in four_point_ladders.items():
+        times = [_median_sanitize_sec(pl)[0] for pl in ladder]
+        t0, t1, t2, t3 = times
+        assert t3 < 0.30, f"{name} 4-point max took {t3:.4f}s (ladder={times})"
+        assert t3 < max(t2 * 4.5, 0.05), f"{name} 2x step regressed: {times}"
+        assert t3 < max(t0 * 20.0, 0.06), f"{name} 8x scaling regressed: {times}"
