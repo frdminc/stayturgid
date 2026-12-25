@@ -77,15 +77,15 @@ _PPK_FIELD_RE = re.compile(
         r"(?i)^[ \t]*(?:Encryption|Comment|Key-Derivation|Argon2-(?:Memory|Passes|Parallelism|Salt)|",
         r"Public-Lines|Pri",
         r"vate-Lines|Pri",
-        r"vate-MAC)[ \t]*:",
+        r"vate-(?:MAC|Hash))[ \t]*:",
     )
 )
 _PPK_COUNT_FIELD_RE = re.compile(_join(r"(?i)^[ \t]*(?:Public-Lines|Pri", r"vate-Lines)[ \t]*:[ \t]*(\d+)"))
-_PPK_MAC_FIELD_RE = re.compile(_join(r"(?i)^[ \t]*Pri", r"vate-MAC[ \t]*:"))
+_PPK_MAC_FIELD_RE = re.compile(_join(r"(?i)^[ \t]*Pri", r"vate-(?:MAC|Hash)[ \t]*:"))
 _PPK_MAC_INLINE_RE = re.compile(
     _join(
         r"(?i)(?<![A-Za-z0-9_-])(Pri",
-        r"vate-MAC[ \t]*:[ \t]*)(?!\[REDACTED\](?:$|[\s,;]))\S+",
+        r"vate-(?:MAC|Hash)[ \t]*:[ \t]*)(?!\[REDACTED\](?:$|[\s,;]))\S+",
     )
 )
 
@@ -215,6 +215,7 @@ _PPK_MARKERS = (
     _join("key-der", "ivation"),
     _join("argon2-", "salt"),
     _join("pri", "vate-mac"),
+    _join("pri", "vate-hash"),
 )
 _DER_MARKERS = ("mii", "mig", "mc4")
 _HEADER_MARKERS = (
@@ -277,6 +278,7 @@ _SECRET_KEY_SUBSTRINGS = (
     _join("ke", "y"),
     _join("i", "d"),
     _join("o", "vh"),
+    _join("sig", "nat"),
 )
 _C1_CTRL_CHARS = ("\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
 
@@ -489,6 +491,8 @@ _CLI_U_MATCH_RE = re.compile(
 _TRAIL_PUNCT_CHARS = ".,;?!"
 _KV_STOP_CHARS = frozenset(" \t\r\n,;}\"]'\\")
 _KV_STOP_RE = re.compile(r"[ \t\r\n,;}\"'\]\\]")
+_KV_QUERY_STOP_CHARS = _KV_STOP_CHARS | frozenset("&#)>")
+_KV_QUERY_STOP_RE = re.compile(r"[ \t\r\n,;}\"'\]\\&#)>]")
 _KV_RED_END_CHARS = _KV_STOP_CHARS | frozenset(_TRAIL_PUNCT_CHARS) | frozenset("&?#)>")
 _KV_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_.-]*)(?:\\*[\"'])?[ \t]*[:=]")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -551,6 +555,7 @@ _SECRET_KEY_FULL = frozenset(
         _join("ov", "h_con", "sumer"),
         _join("ov", "h_app", "lication"),
         _join("ov", "h_sig", "nature"),
+        _join("x_am", "z_sig", "nature"),
     )
 )
 _NON_SECRET_KEYS = frozenset(
@@ -796,7 +801,8 @@ def _redact_ppk_blocks(text):
                 out.append(line)
             continue
 
-        if "mac" in stripped.lower():
+        low_stripped = stripped.lower()
+        if "mac" in low_stripped or "hash" in low_stripped:
             out.append(_PPK_MAC_INLINE_RE.sub(r"\1" + _REDACTED, line))
         else:
             out.append(line)
@@ -1207,7 +1213,7 @@ def _redact_url_userinfo(text):
                                     found_red_root = cand
                                     break
                             elif (
-                                red_pos == floor
+                                (red_pos == floor and (red_pos == 0 or text[red_pos - 1] != "@"))
                                 or text[red_pos - 1] in _UI_STOP_CHARS
                                 or _ends_with_scheme(text, red_pos, floor) > 0
                                 or _ends_with_double_slash(text, red_pos, floor)
@@ -1295,7 +1301,15 @@ def _redact_url_userinfo(text):
 
         ui = text[ui_start:at_pos]
         after_at = at_pos + sep_len
-        followed_by_slash = after_at < n and text[after_at] == "/"
+        followed_by_slash = False
+        if after_at < n:
+            ch_after = text[after_at]
+            if ch_after == "/":
+                followed_by_slash = True
+            elif has_pct and ch_after == "%":
+                p3 = text[after_at : after_at + 3].lower()
+                if p3 == "%2f" or (p3 == "%25" and text[after_at : after_at + 5].lower() == "%252f"):
+                    followed_by_slash = True
 
         if ui_start != orig_ui_start:
             is_scheme = _ends_with_scheme(text, ui_start, floor) > 0
@@ -1329,17 +1343,26 @@ def _redact_url_userinfo(text):
 
         if should_redact:
             edits.append((ui_start, at_pos, _REDACTED))
-        if (should_redact or ui == _REDACTED) and not is_scheme and not is_dbl_slash:
-            # Handle bare `[REDACTED]@tok` where `tok` is not a host/domain/localhost.
-            next_sep = n
-            if next_at != -1 and next_at < next_sep:
-                next_sep = next_at
-            if next_enc1 != -1 and next_enc1 < next_sep:
-                next_sep = next_enc1
-            if next_enc2 != -1 and next_enc2 < next_sep:
-                next_sep = next_enc2
+        if should_redact or ui == _REDACTED:
+            # Handle `[REDACTED]@tok` where `tok` is not a host/domain/localhost
+            # (both bare and scheme/`//`-prefixed forms such as `https://[REDACTED]@<S>/p`).
+            tok_limit = n
+            if next_at != -1 and next_at < tok_limit:
+                tok_limit = next_at
+            if next_enc1 != -1 and next_enc1 < tok_limit:
+                tok_limit = next_enc1
+            if next_enc2 != -1 and next_enc2 < tok_limit:
+                tok_limit = next_enc2
+            if auth_end < tok_limit:
+                tok_limit = auth_end
+            if (is_scheme or is_dbl_slash) and has_pct and after_at < auth_end:
+                if cached_enc_slash < after_at:
+                    slash_m = _ENC_SLASH_RE.search(text, after_at, auth_end)
+                    cached_enc_slash = slash_m.start() if slash_m is not None else auth_end
+                if cached_enc_slash < tok_limit:
+                    tok_limit = cached_enc_slash
             tok_end = after_at
-            while tok_end < next_sep and text[tok_end] not in _UI_STOP_CHARS and text[tok_end] not in ",;":
+            while tok_end < tok_limit and text[tok_end] not in _UI_STOP_CHARS and text[tok_end] not in ",;":
                 tok_end += 1
             raw_host = text[after_at:tok_end]
             if raw_host and raw_host[-1] in _TRAIL_PUNCT_CHARS:
@@ -1558,16 +1581,19 @@ def _redact_kv_assignments(text, lower=None):
                 pos = red_end
                 continue
 
+        is_query_param = key_start > 0 and text[key_start - 1] in "?&"
         if not has_red:
-            stop_m = _KV_STOP_RE.search(text, val_start)
+            stop_re = _KV_QUERY_STOP_RE if is_query_param else _KV_STOP_RE
+            stop_m = stop_re.search(text, val_start)
             i = stop_m.start() if stop_m is not None else n
         else:
+            stop_chars = _KV_QUERY_STOP_CHARS if is_query_param else _KV_STOP_CHARS
             i = val_start
             while i < n:
                 if text[i] == "[" and text[i : i + _REDACTED_LEN] == _REDACTED:
                     i += _REDACTED_LEN
                     continue
-                if text[i] in _KV_STOP_CHARS:
+                if text[i] in stop_chars:
                     break
                 i += 1
         if i <= val_start:

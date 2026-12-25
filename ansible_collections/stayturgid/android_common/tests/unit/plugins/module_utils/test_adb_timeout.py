@@ -778,3 +778,90 @@ def test_sanitize_wave2_trail_cli_all_seven():
     for sample, expected in cases:
         out = _assert_idempotent(sample)
         assert out == expected, (sample, out, expected)
+
+
+def test_sanitize_wave3_residuals():
+    sec = _j("s", "3c", "R3t", "99")
+    hex_val = _j("de", "ad", "be", "ef", "01234567")
+
+    # at_slash_bare_pct_uri and variants
+    for sample, expected in (
+        (_j("ht", "tps://example.com/", sec, "%40%2fp"), "https://example.com/[REDACTED]%40%2fp"),
+        (_j("ht", "tps://example.com/", sec, "%40%2Fp"), "https://example.com/[REDACTED]%40%2Fp"),
+        (_j("ht", "tps://example.com/", sec, "%2540%252fp"), "https://example.com/[REDACTED]%2540%252fp"),
+        (_j("ht", "tps://example.com/", sec, "@%2fp"), "https://example.com/[REDACTED]@%2fp"),
+        (_j("ht", "tps://example.com/", sec, "@/p"), "https://example.com/[REDACTED]@/p"),
+        ("https://example.com/%40%2fp", "https://example.com/%40%2fp"),
+        ("https://example.com/user@example.com", "https://example.com/user@example.com"),
+        ("https://example.com/@handle", "https://example.com/@handle"),
+    ):
+        assert _assert_idempotent(sample) == expected
+
+    # red_smug_at_slash and preserved hosts
+    for sample, expected in (
+        (_j("ht", "tps://[REDACTED]@", sec, "/p"), "https://[REDACTED]@[REDACTED]/p"),
+        (_j("//[REDACTED]@", sec, "/p"), "//[REDACTED]@[REDACTED]/p"),
+        (_j("ht", "tps://[REDACTED]@", sec, "%2fp"), "https://[REDACTED]@[REDACTED]%2fp"),
+        (_j("ht", "tps://[REDACTED]%40", sec, "%2fp"), "https://[REDACTED]%40[REDACTED]%2fp"),
+        (_j("ht", "tps://example.com/[REDACTED]@", sec, "/p"), "https://example.com/[REDACTED]@[REDACTED]/p"),
+        (
+            _j("ht", "tps://[REDACTED]@", sec, "/[REDACTED]@example.com/p"),
+            "https://[REDACTED]@[REDACTED]/[REDACTED]@example.com/p",
+        ),
+        (_j("ht", "tps://[REDACTED]@", sec, "@example.com/p"), "https://[REDACTED]@example.com/p"),
+        (_j("ht", "tps://[REDACTED]@", sec, "%40example.com/p"), "https://[REDACTED]@[REDACTED]%40example.com/p"),
+        ("https://[REDACTED]@example.com/p", "https://[REDACTED]@example.com/p"),
+        ("https://[REDACTED]@localhost/api", "https://[REDACTED]@localhost/api"),
+        ("https://[REDACTED]@localhost%2fapi", "https://[REDACTED]@localhost%2fapi"),
+        ("postgres://[REDACTED]@db:5432/app", "postgres://[REDACTED]@db:5432/app"),
+    ):
+        assert _assert_idempotent(sample) == expected
+
+    # ppk_hash_only (standalone, inline, block, already-redacted, empty)
+    ppk_hash = _j("Pri", "vate-Hash: ", hex_val)
+    ppk_hash_red = _j("Pri", "vate-Hash: [REDACTED]")
+    ppk_hash_empty = _j("Pri", "vate-Hash:")
+    out_hash = _assert_idempotent(ppk_hash)
+    assert hex_val not in out_hash
+    assert out_hash == ppk_hash_red
+    out_hash_inline = _assert_idempotent(_j("warn: ", ppk_hash))
+    assert out_hash_inline == _j("warn: ", ppk_hash_red)
+    ppk_v1_block = "\n".join(
+        [_j("PuT", "TY-User-Key-File-1: ssh-rsa"), _j("Pri", "vate-Lines: 1"), "PRV1==", ppk_hash, "after"]
+    )
+    out_v1 = _assert_idempotent(ppk_v1_block)
+    assert "PRV1" not in out_v1
+    assert hex_val not in out_v1
+    assert out_v1 == "[REDACTED]\nafter"
+    assert _assert_idempotent(ppk_hash_red) == ppk_hash_red
+    assert _assert_idempotent(ppk_hash_empty) == ppk_hash_empty
+
+    # query_sig (X-Amz-Signature in query, header, JSON, smuggled, and non-query)
+    sig_key = _j("X-Amz-Sig", "nature")
+    for sample, expected in (
+        (_j("?", sig_key, "=", sec, "&ok=1"), _j("?", sig_key, "=[REDACTED]&ok=1")),
+        (
+            _j("ht", "tps://s3.example.com/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&", sig_key, "=", sec, "&ok=1"),
+            _j("ht", "tps://s3.example.com/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&", sig_key, "=[REDACTED]&ok=1"),
+        ),
+        (_j("?", sig_key.lower(), "=", sec, "&ok=1"), _j("?", sig_key.lower(), "=[REDACTED]&ok=1")),
+        (_j("?", sig_key, "=", sec, "#frag"), _j("?", sig_key, "=[REDACTED]#frag")),
+        (_j("?", sig_key, "=[REDACTED] ", sec, "&ok=1"), _j("?", sig_key, "=[REDACTED]&ok=1")),
+        (_j('{"', sig_key, '":"', sec, '"}'), _j('{"', sig_key, '":"[REDACTED]"}')),
+        (_j(sig_key, ": ", sec), _j(sig_key, ": [REDACTED]")),
+        (_j(sig_key, "=", sec, "&ok=1"), _j(sig_key, "=[REDACTED]")),
+        (_j("?", sig_key, "=[REDACTED]&ok=1"), _j("?", sig_key, "=[REDACTED]&ok=1")),
+        (_j("pa", "ss", "wo", "rd=abc&def"), _j("pa", "ss", "wo", "rd=[REDACTED]")),
+    ):
+        assert _assert_idempotent(sample) == expected
+
+    # Ensure new paths stay strictly linear at ~50k chars.
+    for name, payload in (
+        ("red_at_slash_50k", "https://[REDACTED]@a/ " * 2200),
+        ("query_sig_50k", _j("?", sig_key, "=a&ok=1") * 2000),
+    ):
+        t0 = time.perf_counter()
+        res = at._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.30, "%s took %.4fs" % (name, elapsed)
+        assert at._sanitize_diagnostic(res) == res, "%s not idempotent" % name
