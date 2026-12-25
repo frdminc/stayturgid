@@ -550,6 +550,7 @@ _SECRET_KEY_FULL = frozenset(
         _join("con", "sumer", "key"),
         _join("con", "sumer", "_key"),
         _join("ov", "h_app", "lication_k", "ey"),
+        _join("ov", "h_app", "_k", "ey"),
         _join("app", "lication", "key"),
         _join("app", "lication", "_key"),
         _join("x_o", "vh_con", "sumer"),
@@ -1505,11 +1506,33 @@ def _redact_url_userinfo(text):
             elif sp_extended or is_scheme or is_dbl_slash:
                 should_redact = True
             elif is_single_slash:
-                # Only treat bare `/pw@host` as userinfo when preceded by a boundary char.
+                # Only treat bare `/pw@host` as userinfo when preceded by a boundary char,
+                # or bare `u/pw@host/path` when `u` is a plain identifier at a boundary.
                 slash_pos = ui_start - 1
                 at_boundary = slash_pos == floor or text[slash_pos - 1] in " \t\r\n=\"'([<"
                 if has_colon or followed_by_slash or at_boundary:
                     should_redact = True
+                elif slash_pos > floor:
+                    prev_start = slash_pos
+                    while prev_start > floor:
+                        pch = text[prev_start - 1]
+                        if pch in _UI_STOP_CHARS or pch in "/?#=&":
+                            break
+                        prev_start -= 1
+                    if prev_start < slash_pos and (prev_start == floor or text[prev_start - 1] in " \t\r\n=\"'([<&"):
+                        prev_seg = text[prev_start:slash_pos]
+                        prev_low = prev_seg.lower() if (has_pct or prev_seg[0] in "lL") else prev_seg
+                        has_prev_colon = ":" in prev_seg or (has_pct and ("%3a" in prev_low or "%253a" in prev_low))
+                        if "." not in prev_seg and not has_prev_colon and prev_low != "localhost":
+                            has_path_after = auth_end < n and text[auth_end] == "/"
+                            if not has_path_after and has_pct and after_at < auth_end:
+                                if cached_enc_slash < after_at:
+                                    slash_m = _ENC_SLASH_RE.search(text, after_at, auth_end)
+                                    cached_enc_slash = slash_m.start() if slash_m is not None else auth_end
+                                has_path_after = cached_enc_slash < auth_end
+                            if has_path_after:
+                                ui_start = prev_start
+                                should_redact = True
             elif has_colon or followed_by_slash:
                 should_redact = True
 

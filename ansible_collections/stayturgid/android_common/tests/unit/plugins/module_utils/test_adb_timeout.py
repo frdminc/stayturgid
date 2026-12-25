@@ -1003,3 +1003,77 @@ def test_sanitize_wave4_residuals():
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.30, "%s took %.4fs" % (name, elapsed)
         assert at._sanitize_diagnostic(res) == res, "%s not idempotent" % name
+
+
+def test_sanitize_ovh_app_key_and_slash_only_pw_bare():
+    sec = _j("o", "vA", "pP", "98", "76", "xy")
+    k_upper = _j("OVH", "_APP", "_KEY")
+    k_lower = _j("ovh", "_app", "_key")
+    k_dash = _j("ovh", "-app", "-key")
+    k_dot = _j("ovh", ".app", ".key")
+    red = "[REDACTED]"
+
+    # OVH_APP_KEY KV/env/JSON/YAML/encoded forms
+    for sample, expected in (
+        (_j(k_upper, "=", sec), _j(k_upper, "=", red)),
+        (_j("export ", k_upper, "=", sec), _j("export ", k_upper, "=", red)),
+        (_j(k_lower, "=", sec), _j(k_lower, "=", red)),
+        (_j(k_dash, "=", sec), _j(k_dash, "=", red)),
+        (_j(k_dot, "=", sec), _j(k_dot, "=", red)),
+        (_j(k_lower, ": ", sec), _j(k_lower, ": ", red)),
+        (_j('{"', k_upper, '": "', sec, '"}'), _j('{"', k_upper, '": "', red, '"}')),
+        (_j(k_upper, "%3D", sec), _j(k_upper, "%3D", red)),
+        (_j(k_upper, "%253D", sec), _j(k_upper, "%253D", red)),
+        (_j(k_upper, "=", red), _j(k_upper, "=", red)),
+    ):
+        out = _assert_idempotent(sample)
+        assert sec not in out, (sample, out)
+        assert out == expected, (sample, out, expected)
+
+    # Preserve benign OVH metadata keys
+    for keep in (_j("ovh", "_region=eu"), _j("ovh", "_app_id=42")):
+        assert _assert_idempotent(keep) == keep
+
+    # Bare u/<S>@example.com/p and boundary/encoding variants
+    for sample, expected in (
+        (_j("u/", sec, "@example.com/p"), _j(red, "@example.com/p")),
+        (_j("err u/", sec, "@example.com/p"), _j("err ", red, "@example.com/p")),
+        (_j("url=u/", sec, "@example.com/p"), _j("url=", red, "@example.com/p")),
+        (_j('"', "u/", sec, "@example.com/p", '"'), _j('"', red, "@example.com/p", '"')),
+        (_j("u/", sec, "%40example.com/p"), _j(red, "%40example.com/p")),
+        (_j("u/", sec, "%40example.com%2fp"), _j(red, "%40example.com%2fp")),
+        (_j("u/", sec, "%2540example.com%252fp"), _j(red, "%2540example.com%252fp")),
+        (_j("u/", sec, "@barehost/p"), _j(red, "@", red, "/p")),
+        (_j(red, "@example.com/p"), _j(red, "@example.com/p")),
+    ):
+        out = _assert_idempotent(sample)
+        assert sec not in out, (sample, out)
+        assert out == expected, (sample, out, expected)
+
+    # Preserve paths, scheme URLs, host prefixes, and non-path slash refs
+    for keep in (
+        "https://example.com/user@example.com",
+        "https://example.com/user@example.com/p",
+        "https://example.com/a/b@example.com/p",
+        "visit https://example.com:8443/x@example.com/p",
+        "visit https://localhost:8080/x@example.com/p",
+        "visit https://example.com/a:b/c@example.com/p",
+        "localhost/x@example.com/p",
+        "localhost%3a8080/x@example.com/p",
+        "/var/data/x@example.com/p",
+        "docs/alice@example.com",
+        "org/repo@main",
+        "dir/file@2x.png",
+    ):
+        assert _assert_idempotent(keep) == keep, keep
+
+    # Ensure slash-bare and OVH_APP_KEY paths stay linear at ~50k chars
+    for name, payload in (
+        ("ovh_app_key_50k", _j(k_upper, "=a ") * 3500),
+        ("slash_bare_50k", "u/a@example.com/p " * 2800),
+    ):
+        t0 = time.perf_counter()
+        res = at._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.30, "%s took %.4fs" % (name, elapsed)
+        assert at._sanitize_diagnostic(res) == res, "%s not idempotent" % name
