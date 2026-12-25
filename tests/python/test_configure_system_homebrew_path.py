@@ -74,7 +74,24 @@ def _populate_files(files: dict[Path, str], mode: int = 0o644) -> None:
         path.chmod(mode)
 
 
-def test_public_files_contract_and_executable_mode() -> None:
+def _with_owner(st: os.stat_result, uid: int = 0, gid: int = 0) -> os.stat_result:
+    return os.stat_result(
+        (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid, gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+    )
+
+
+_REAL_READ_REGULAR_FILE = mod._read_regular_file
+
+
+def _patch_root_read_owner(monkeypatch: pytest.MonkeyPatch, uid: int = 0, gid: int = 0) -> None:
+    def _wrapped(path: Path) -> tuple[str, os.stat_result]:
+        text, st = _REAL_READ_REGULAR_FILE(path)
+        return text, _with_owner(st, uid=uid, gid=gid)
+
+    monkeypatch.setattr(mod, "_read_regular_file", _wrapped)
+
+
+def test_public_files_contract_and_mode() -> None:
     expected_paths = {
         Path("/etc/paths.d/homebrew"),
         Path("/etc/ssh/sshd_config.d/50-stayturgid-homebrew-path.conf"),
@@ -82,17 +99,26 @@ def test_public_files_contract_and_executable_mode() -> None:
     if set(mod.FILES.keys()) != expected_paths:
         raise AssertionError(f"Unexpected FILES keys: {mod.FILES.keys()!r}")
     file_mode = stat.S_IMODE(_MOD_PATH.stat().st_mode)
-    if file_mode & 0o111 != 0o111:
-        raise AssertionError(f"Script must remain executable, got {oct(file_mode)}")
+    if file_mode != 0o644:
+        raise AssertionError(f"Script must keep mode 0o644, got {oct(file_mode)}")
 
 
 def test_matches_valid_drift_and_mode_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     files = _fake_files(tmp_path)
     monkeypatch.setattr(mod, "FILES", files)
+    _patch_root_read_owner(monkeypatch, uid=0, gid=0)
 
     assert mod.matches() is False
 
     _populate_files(files, mode=0o644)
+    assert mod.matches() is True
+
+    # Non-root uid or gid drift must be rejected by matches()
+    _patch_root_read_owner(monkeypatch, uid=501, gid=0)
+    assert mod.matches() is False
+    _patch_root_read_owner(monkeypatch, uid=0, gid=20)
+    assert mod.matches() is False
+    _patch_root_read_owner(monkeypatch, uid=0, gid=0)
     assert mod.matches() is True
 
     first = next(iter(files))
@@ -123,6 +149,7 @@ def test_matches_refuses_symlink_fifo_directory_and_symlinked_parent(
 ) -> None:
     files = _fake_files(tmp_path)
     monkeypatch.setattr(mod, "FILES", files)
+    _patch_root_read_owner(monkeypatch, uid=0, gid=0)
     _populate_files(files, mode=0o644)
 
     first, second = list(files.keys())
@@ -315,6 +342,7 @@ def test_main_check_apply_errors_and_argv_guards(
     files = _fake_files(tmp_path)
     monkeypatch.setattr(mod, "FILES", files)
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: None)
+    _patch_root_read_owner(monkeypatch, uid=0, gid=0)
 
     # Reject bare str, bytes, Mapping, and non-str elements
     bad_argvs: list[Any] = ["--check", b"--check", {"--check": True}, [123]]
@@ -606,6 +634,117 @@ def test_sanitize_diag_extra_smuggling_uris_cli_and_preservation() -> None:
     assert _idem(hf_benign) == hf_benign
 
 
+def test_sanitize_diag_b89_leaks_and_preservation() -> None:
+    scheme = _join("ht", "tps://")
+    http_scheme = _join("ht", "tp://")
+    ppk_hash_val = _join("dead", "beef", "cafe", "babe", "0123", "4567")
+    ppk_hash_line = _join("Pri", "vate-Hash: ", ppk_hash_val)
+    ppk_mac_val = _join("aa11", "bb22", "cc33", "dd44")
+    ppk_mac_line = _join("Pri", "vate-MAC: ", ppk_mac_val)
+    leaks = [
+        # ppk_hash_only
+        (ppk_hash_line, ppk_hash_val),
+        (_join("Pu", "TTY-User-Key-File-2: ssh-rsa\n", ppk_hash_line), ppk_hash_val),
+        (_join("Argon2-Salt: ", _SYNTH_VAL, "\\r", ppk_hash_line), ppk_hash_val),
+        (_join(ppk_hash_line, "\\r", ppk_mac_line), ppk_mac_val),
+        # red_smug_at_slash
+        (_join(scheme, _RED, "@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(http_scheme, _RED, "@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(_RED, "@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _SYNTH_USER, ":", _SYNTH_PASS, "@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "%40", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, _RED, "%2540", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        (_join(scheme, "u:/@", _SYNTH_VAL, "/p"), _SYNTH_VAL),
+        # dbl_slash_eq_red_sp
+        (_join("//= ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("x=//= ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("x//= ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("///= ", _RED, " ", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("///= ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("// = ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("%2f%2f= ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("%252f%252f= ", _RED, " ", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("//= ", _RED, "/", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "=", _RED, "/", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("x=//= ", _RED, " ", _SYNTH_VAL, "="), _SYNTH_VAL),
+        # slash_only_pw_bare_colon1
+        (_join("ht", "tp:/", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join("ht", "tps:/", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join("f", "tp:/", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join("s", "sh:/", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join("g", "it:/", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join(scheme, "u: /", _SYNTH_PASS, "/p"), _SYNTH_PASS),
+        (_join(scheme, "u: /", _SYNTH_PASS), _SYNTH_PASS),
+        (_join(scheme, "u:/ ", _SYNTH_PASS, "@example.com/p"), _SYNTH_PASS),
+        (_join(scheme, "u%3a /", _SYNTH_PASS, "/p"), _SYNTH_PASS),
+        (_join(scheme, "u: %2f", _SYNTH_PASS), _SYNTH_PASS),
+        (_join(scheme, ": /", _SYNTH_PASS, "/p"), _SYNTH_PASS),
+        (_join("u: /", _SYNTH_PASS, " @example.com"), _SYNTH_PASS),
+        (_join(scheme, "a:%2f/", _SYNTH_PASS), _SYNTH_PASS),
+        (_join(scheme, "///u: /", _SYNTH_PASS, "/p"), _SYNTH_PASS),
+        # query_sig
+        (_join("?X-Amz-Sign", "ature=", _SYNTH_VAL, "&ok=1"), _SYNTH_VAL),
+        (_join(scheme, "example.com/o?X-Amz-Sign", "ature=", _SYNTH_VAL, "&ok=1"), _SYNTH_VAL),
+        (_join("?X-Goog-Sign", "ature=", _SYNTH_VAL, "&ok=1"), _SYNTH_VAL),
+        (_join("?amz-", "sig=", _SYNTH_VAL, "&ok=1"), _SYNTH_VAL),
+        (_join("%3fX-Amz-Sign", "ature%253d", _SYNTH_VAL, "%2526ok=1"), _SYNTH_VAL),
+        (_join('{"X-Amz-Sign', 'ature":"', _SYNTH_VAL, '"}'), _SYNTH_VAL),
+        # enc1_tok / enc2_tok
+        (_join(_TOK_WORD, "%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "example.com/?", _TOK_WORD, "%3d", _SYNTH_VAL, "&ok=1"), _SYNTH_VAL),
+        (_join(_TOK_WORD, "%3a", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("%22", _TOK_WORD, "%22%3a%22", _SYNTH_VAL, "%22"), _SYNTH_VAL),
+        (
+            _join(scheme, "example.com/?next=https%3A%2F%2Fa.b%2F%3F", _TOK_WORD, "%3D", _SYNTH_VAL, "%26x%3D1"),
+            _SYNTH_VAL,
+        ),
+        (_join(_TOK_WORD, "%253d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(scheme, "example.com/?", _TOK_WORD, "%253d", _SYNTH_VAL, "%2526ok=1"), _SYNTH_VAL),
+        (_join(_TOK_WORD, "%253a", _SYNTH_VAL), _SYNTH_VAL),
+        (_join("%2522", _TOK_WORD, "%2522%253a%2522", _SYNTH_VAL, "%2522"), _SYNTH_VAL),
+        # enc1_bearer / enc2_bearer
+        (_join(_BEARER, "%20", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_BEARER, "+", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_AUTH_HDR, "%3a%20", _BEARER, "%20", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_BEARER, "%20", _TOK_WORD, "%20", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_BEARER, "%2520", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_AUTH_HDR, "%253a%2520", _BEARER, "%2520", _SYNTH_VAL), _SYNTH_VAL),
+        # enc1_cookie
+        (_join(_COOKIE_HDR, "%3a%20sid%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_COOKIE_HDR, "%3d", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_COOKIE_HDR, "%3a", _SYNTH_VAL), _SYNTH_VAL),
+        (_join(_SET_COOKIE_HDR, "%3a%20sid%3d", _SYNTH_VAL, "%3b%20HttpOnly"), _SYNTH_VAL),
+        (_join(_COOKIE_HDR, "%253a%2520sid%253d", _SYNTH_VAL), _SYNTH_VAL),
+        # Non-benign mailto/file/prose_bearer smuggling
+        (_join("mail", "to:", _SYNTH_USER, ":", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
+        (_join("f", "ile:/", _SYNTH_USER, ":", _SYNTH_PASS, "@example.com"), _SYNTH_PASS),
+        (_join(_BEARER, " ", _TOK_WORD, " ", _SYNTH_VAL), _SYNTH_VAL),
+    ]
+    for raw, needle in leaks:
+        out = _idem(raw)
+        assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
+        assert _RED in out
+
+    # Idempotency edge cases discovered during hardening
+    assert _idem(_join("//=", _RED, "///=", _RED, "/")) == _join("//=", _RED, "///=", _RED, "/")
+    assert _idem(_join(scheme, "a: /", "b/ " * 5, "@")) == _join(scheme, _RED, "@")
+
+    # Preservation checks including prose_bearer and mailto (9/9)
+    pres_b89 = [
+        _join(_BEARER, " ", _TOK_WORD, " is missing"),
+        _join(_BEARER, " auth failed"),
+        _join("mail", "to:user@example.com"),
+        _join("contact mail", "to:user@example.com"),
+        _join("f", "ile:/etc/paths.d/homebrew"),
+        _join(_TOK_WORD, "_ttl%3d3600"),
+        _join(scheme, _RED, "@example.com/p"),
+        _join(scheme, _RED, "@localhost/p"),
+        _join(scheme, "example.com:443/path"),
+    ]
+    for phrase in pres_b89:
+        assert _idem(phrase) == phrase
+
+
 def _median_sanitize_sec(payload: str) -> tuple[float, str]:
     samples: list[float] = []
     out = ""
@@ -615,6 +754,29 @@ def _median_sanitize_sec(payload: str) -> tuple[float, str]:
         samples.append(time.perf_counter() - t0)
     samples.sort()
     return samples[1], out
+
+
+def test_sanitize_diag_redos_4point_linear_scaling() -> None:
+    scheme = _join("ht", "tps://")
+    ladder_cases = {
+        "https_slashes_50k": (lambda sz: scheme + "/" * sz, (6250, 12500, 25000, 50000), 0.10),
+        "https_slashes_at_50k": (lambda sz: scheme + "/" * sz + "@", (6250, 12500, 25000, 50000), 0.10),
+        "slash_at_50k": (lambda sz: "//" + "/a" * (sz // 2) + "@x", (6250, 12500, 25000, 50000), 0.10),
+        "eq_dbl_open_50k": (lambda sz: "=//[" * (sz // 4), (6250, 12500, 25000, 50000), 0.10),
+        "brack_dbl_slash_12k5_50k": (lambda sz: "[" + "//" * (sz // 2), (3125, 6250, 12500, 50000), 0.10),
+        "https_bare_at_50k": (lambda sz: scheme + "a/" * (sz // 2) + "@", (6250, 12500, 25000, 50000), 0.10),
+    }
+    for name, (builder, sizes, max_sec) in ladder_cases.items():
+        timings: list[float] = []
+        for sz in sizes:
+            med, out = _median_sanitize_sec(builder(sz))
+            timings.append(med)
+            assert mod.sanitize_diagnostic(out, max_len=None) == out, f"{name}@{sz} not idempotent"
+        assert timings[-1] < max_sec, f"{name}@{sizes[-1]} took {timings[-1]:.4f}s (limit {max_sec:.2f}s)"
+        ratio = sizes[-1] / sizes[0]
+        # Allow a generous sub-ms jitter floor while rejecting quadratic growth (ratio^2).
+        limit = max(timings[0] * ratio * 3.0, 0.03)
+        assert timings[-1] < limit, f"{name} scaled non-linearly: {list(zip(sizes, timings, strict=True))}"
 
 
 def test_sanitize_diag_50k_timings_and_4x_linear_scaling() -> None:
@@ -666,6 +828,7 @@ def test_main_accepts_empty_sequence_types(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(mod, "FILES", files)
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: None)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
+    _patch_root_read_owner(monkeypatch, uid=0, gid=0)
     args: Sequence[str] = ("--check",)
     assert mod.main(args) == 1
     assert mod.main(()) == 0
