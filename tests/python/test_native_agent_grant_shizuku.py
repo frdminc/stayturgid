@@ -667,12 +667,146 @@ def test_secret_redaction_and_idempotency_all_categories() -> None:
     assert grant_shizuku.sanitize_diagnostic(trunc) == trunc
 
 
+def test_wave2_core_extra_crlf_trail_and_preservation_regressions() -> None:
+    sec = _join("S3cr", "3tVal", "9876X")
+    sec2 = _join("Z9y8", "X7w6V", "5432Q")
+    hash_hex = _join("0123456789", "abcdef0123", "456789abcd", "ef01234567")
+
+    leak_cases = [
+        # 3 core leaks: ppk_hash_only, enc1_https_at, enc2_https_at (+ mixed variants)
+        ("ppk_hash_only", _join("Private-", "Hash: ", hash_hex), hash_hex),
+        ("ppk_hash_eq", _join("private-", "hash=", hash_hex), hash_hex),
+        ("ppk_hash_json_esc", _join('{\\"Private-', 'Hash\\":\\"', hash_hex, '\\"}'), hash_hex),
+        ("enc1_https_at", _join("ht", "tps%3A%2F%2Fuser%3A", sec, "%40example.com%2Fp"), sec),
+        ("enc1_https_at_nouser", _join("ht", "tps%3A%2F%2F", sec, "%40example.com%2Fp"), sec),
+        ("enc1_https_colon_at", _join("ht", "tps%3A%2F%2Fuser:", sec, "@example.com/p"), sec),
+        ("enc2_https_at", _join("ht", "tps%253A%252F%252Fuser%253A", sec, "%2540example.com%252Fp"), sec),
+        ("enc2_https_at_nouser", _join("ht", "tps%253A%252F%252F", sec, "%2540example.com%252Fp"), sec),
+        ("enc2_https_colon_at", _join("ht", "tps%253A%252F%252Fuser:", sec, "@example.com/p"), sec),
+        # 21 extra leaks
+        ("red_smug_tok_sp", _join("tok", "en=[REDACTED] ", sec), sec),
+        ("red_smug_tok_sp_uri", _join("ht", "tps://[REDACTED] ", sec, "@example.com/p"), sec),
+        ("red_smug_tok_sp_uri_enc", _join("ht", "tps%3A%2F%2F[REDACTED] ", sec, "%40example.com%2Fp"), sec),
+        ("red_smug_slash", _join("ht", "tps://[REDACTED]/", sec, "/[REDACTED]@example.com/p"), sec),
+        ("red_smug_at_slash", _join("ht", "tps://[REDACTED]@", sec, "/p"), sec),
+        ("red_smug_pct_slash", _join("ht", "tps://[REDACTED]%2F", sec, "/x@example.com/p"), sec),
+        ("red_smug_pct_slash_enc", _join("ht", "tps%3A%2F%2F[REDACTED]%2F", sec, "%40example.com%2Fp"), sec),
+        ("eq_dbl_slash_red_red_sp", _join("=//[REDACTED] [REDACTED] ", sec, "@example.com/p"), sec),
+        ("dbl_slash_eq_red_sp", _join("//= [REDACTED] ", sec, "@example.com/p"), sec),
+        ("slash_only_pw_bare", _join("/", sec, "@example.com/p"), sec),
+        ("slash_only_pw_bare_colon2", _join("/:", sec, "@example.com/p"), sec),
+        ("slash_only_pw_bare_colon2_seg", _join("/", sec, ":/x@example.com/p"), sec),
+        ("slash_only_pw_bare_colon2_pre", _join("u:/", sec, "@example.com/p"), sec),
+        ("slash_only_pw_bare_colon2_up", _join("u:p/", sec, "@example.com/p"), sec),
+        ("slash_only_pw_bare_triple", _join("///", sec, "@example.com/p"), sec),
+        ("red_at_bare_tok", _join("[REDACTED]@", sec), sec),
+        ("red_at_bare_tok_pct", _join("[REDACTED]%40", sec), sec),
+        ("cli_bearer_dbl_slash_red_red", _join("--bea", "rer //[REDACTED] [REDACTED] ", sec, "@example.com/p"), sec),
+        ("cli_bearer_dbl_slash_red_red_noat", _join("--bea", "rer //[REDACTED] [REDACTED] ", sec), sec),
+        ("at_slash_bare_uri", _join("ht", "tps://example.com/", sec, "@/p"), sec),
+        ("at_slash_bare_uri_after", _join("ht", "tps://example.com/@/", sec), sec),
+        ("at_slash_bare_uri_both", _join("ht", "tps://example.com/", sec, "@/", sec2), sec2),
+        ("at_slash_bare_pct_uri", _join("ht", "tps://example.com/", sec, "%40%2fp"), sec),
+        ("at_slash_bare_pct_uri_after", _join("ht", "tps://example.com/%40%2f", sec), sec),
+        ("at_slash_bare_pct_uri_dbl", _join("ht", "tps://example.com/", sec, "%2540%252fp"), sec),
+        ("at_slash_bare_raw", _join(sec, "@/p"), sec),
+        ("at_slash_bare_raw_after", _join("@/", sec), sec),
+        ("at_slash_bare_raw_pct", _join(sec, "%40%2fp"), sec),
+        ("json_esc_token", _join('{\\"to', 'ken\\":\\"', sec, '\\"}'), sec),
+        ("json_esc_token_nested", _join('{\\"to', 'ken\\":\\"a\\\\\\"', sec, '\\"}'), sec),
+        ("json_esc_token_unclosed", _join('{\\"to', 'ken\\":\\"', sec), sec),
+        ("json_esc_pw", _join('{\\"pass', 'word\\":\\"', sec, '\\"}'), sec),
+        ("json_esc_auth", _join('{\\"Author', 'ization\\":\\"Bea', "rer ", sec, '\\"}'), sec),
+        ("query_tok", _join("ht", "tps://example.com/f?to", "ken=", sec, "&ok=1"), sec),
+        ("query_tok_short", _join("ht", "tps://example.com/f?t", "ok=", sec, "&ok=1"), sec),
+        ("query_tok_url_kv", _join("url=ht", "tps://example.com/f?to", "ken=", sec, "&ok=1"), sec),
+        ("query_tok_enc2", _join("ht", "tps://example.com/f%253Fto", "ken%253D", sec, "%2526ok%253D1"), sec),
+        ("query_sig", _join("ht", "tps://example.com/f?X-Amz-Sig", "nature=", sec, "&ok=1"), sec),
+        ("query_sig_bare", _join("?X-Amz-Sig", "nature=", sec, "&ok=1"), sec),
+        ("cli_u_sp", _join("cu", "rl -u ", sec, " https://example.com"), sec),
+        ("cli_u_attached", _join("cu", "rl -u", sec, " https://example.com"), sec),
+        ("cli_u_long", _join("cu", "rl --user ", sec, " https://example.com"), sec),
+        ("prose_auth_pw", _join("pass", "word is ", sec), sec),
+        ("prose_auth_pw_q", _join("pass", 'word is "', sec, '"'), sec),
+        ("basic_b64", _join("Bas", "ic dXNlcjp", sec), sec),
+        ("basic_b64_classic", _join("Bas", "ic dXNlcjpwYXNz"), "dXNlcjpwYXNz"),
+    ]
+    for name, raw, leak in leak_cases:
+        once = grant_shizuku.sanitize_diagnostic(raw, limit=1_000_000)
+        twice = grant_shizuku.sanitize_diagnostic(once, limit=1_000_000)
+        assert leak not in once, f"leak:{name}: {once!r}"
+        assert "[REDACTED]" in once, f"missing_marker:{name}: {once!r}"
+        assert twice == once, f"idem:{name}: {once!r} != {twice!r}"
+
+    # crlf_hdr exact preservation and idempotency
+    crlf_cases = [
+        (
+            _join("ok Author", "ization: Bea", "rer ", sec, "\r\nX-Ok: 1"),
+            "ok Authorization: Bearer [REDACTED] X-Ok: 1",
+        ),
+        (
+            _join("ok Author", "ization: ", sec, "\r\nX-Ok: 1"),
+            "ok Authorization: [REDACTED] X-Ok: 1",
+        ),
+        (
+            _join("ok Coo", "kie: sid=", sec, "\r\nX-Ok: 1"),
+            "ok Cookie: [REDACTED] X-Ok: 1",
+        ),
+        (
+            _join("ok X-Api-", "Key: ", sec, "\r\nX-Ok: 1"),
+            "ok X-Api-Key: [REDACTED] X-Ok: 1",
+        ),
+    ]
+    for raw, expected in crlf_cases:
+        once = grant_shizuku.sanitize_diagnostic(raw, limit=1_000_000)
+        assert once == expected
+        assert grant_shizuku.sanitize_diagnostic(once, limit=1_000_000) == expected
+
+    # trail_cli 7/7 including trailing ',' and '.' preservation
+    trail_cases = [
+        (_join("cu", "rl --to", "ken ", sec, ", next"), "curl --token [REDACTED], next"),
+        (_join("cu", "rl --to", "ken ", sec, "."), "curl --token [REDACTED]."),
+        (_join("cu", "rl --to", "ken ", sec, "; next"), "curl --token [REDACTED]; next"),
+        (_join("(cu", "rl --to", "ken ", sec, ")"), "(curl --token [REDACTED])"),
+        (_join("cu", 'rl -u "user:', sec, '" https://example.com'), 'curl -u "user:[REDACTED]" https://example.com'),
+        (_join("cu", "rl -u 'user:", sec, "' https://example.com"), "curl -u 'user:[REDACTED]' https://example.com"),
+        (_join("tool --to", "ken=", sec, ", ok"), "tool --token=[REDACTED], ok"),
+        (_join("cu", "rl -u ", sec, ", next"), "curl -u [REDACTED], next"),
+        (_join("cu", "rl -u ", sec, "."), "curl -u [REDACTED]."),
+    ]
+    for raw, expected in trail_cases:
+        once = grant_shizuku.sanitize_diagnostic(raw, limit=1_000_000)
+        assert once == expected
+        assert grant_shizuku.sanitize_diagnostic(once, limit=1_000_000) == expected
+
+    # Extra preservation cases & BiDi ALM (26th ANSI/invisible probe)
+    pres_extra = [
+        "https%3A%2F%2Fregistry.npmjs.org%2F%40scope%2Fpkg",
+        "https://example.com/users/alice@example.com",
+        "https://example.com:443/users/alice@example.com",
+        "password is required",
+        "token is expired",
+        "Basic authentication is required",
+        "sudo -u root id",
+        "mysql -u root",
+        "https://[REDACTED]@example.com/p",
+        "//= [REDACTED]@example.com/p",
+        "token=[REDACTED] ok=1",
+        "token=[REDACTED] X-Ok: 1",
+        "curl --token [REDACTED] https://example.com",
+    ]
+    for text in pres_extra:
+        assert grant_shizuku.sanitize_diagnostic(text, limit=1_000_000) == text
+    bidi_alm = grant_shizuku.sanitize_diagnostic("a\u061cb")
+    assert bidi_alm == "ab" and "\u061c" not in bidi_alm
+
+
 def test_sanitize_diagnostic_linear_performance_and_scaling() -> None:
     def _median_time(payload: str) -> float:
         samples: list[float] = []
         for _ in range(3):
             t0 = time.perf_counter()
-            grant_shizuku.sanitize_diagnostic(payload)
+            grant_shizuku.sanitize_diagnostic(payload, limit=1_000_000)
             samples.append(time.perf_counter() - t0)
         return statistics.median(samples)
 
@@ -685,16 +819,34 @@ def test_sanitize_diagnostic_linear_performance_and_scaling() -> None:
         _join("-----BEG", "IN ") * 5_000,
         "ENC[" * 15_000,
         _join("MII", "A" * 70, " ") * 1_000,
+        _join("ht", "tps://%253a%2540") * 2_630,
+        _join("ht", "tps://", "@ " * 25_000),
+        _join("ht", "tps://a%2fb%40c/") * 3_571,
+        _join("ht", "tps://", "a@" * 25_000),
+        _join('{\\"to', 'ken\\":\\"') * 4_545,
+        "-u " * 33_333,
+        "a@/" * 16_666,
     ]
     for payload in adversarial_inputs:
         elapsed = _median_time(payload)
         assert elapsed < 0.30, f"slow probe len={len(payload)} elapsed={elapsed:.4f}s"
 
-    # 4x linear scaling ratio check (t(4N) / t(N) must stay linear, not quadratic).
-    small = _join("clean log line ", "my", "sql ", "a:b ", "ENC[", "\x1b[31mok\x1b[0m ") * 500
-    large = small * 4
-    t_small = max(_median_time(small), 1e-4)
-    t_large = _median_time(large)
-    ratio = t_large / t_small
-    assert t_large < 0.30
-    assert ratio < 8.0, f"non-linear scaling ratio={ratio:.2f} (small={t_small:.4f}s large={t_large:.4f}s)"
+    # 4x linear scaling ratio checks (t(4N) / t(N) must stay linear, not quadratic).
+    scaling_pairs = [
+        (
+            "mixed",
+            _join("clean log line ", "my", "sql ", "a:b ", "ENC[", "\x1b[31mok\x1b[0m ") * 500,
+            _join("clean log line ", "my", "sql ", "a:b ", "ENC[", "\x1b[31mok\x1b[0m ") * 2_000,
+        ),
+        ("pct_mixed", _join("ht", "tps://a%2fb%40c/") * 700, _join("ht", "tps://a%2fb%40c/") * 2_800),
+        ("json_esc_rep", _join('{\\"to', 'ken\\":\\"') * 1_000, _join('{\\"to', 'ken\\":\\"') * 4_000),
+        ("cli_u", "-u " * 5_000, "-u " * 20_000),
+        ("https_bare_at", _join("ht", "tps://", "a@" * 5_000), _join("ht", "tps://", "a@" * 20_000)),
+        ("at_slash", "a@/" * 4_000, "a@/" * 16_000),
+    ]
+    for name, small, large in scaling_pairs:
+        t_small = max(_median_time(small), 1e-4)
+        t_large = _median_time(large)
+        ratio = t_large / t_small
+        assert t_large < 0.30, f"{name}: t_large={t_large:.4f}s"
+        assert ratio < 8.0, f"{name}: non-linear scaling ratio={ratio:.2f} (small={t_small:.4f}s large={t_large:.4f}s)"
