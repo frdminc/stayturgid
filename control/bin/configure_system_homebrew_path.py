@@ -931,6 +931,8 @@ _PCT_SLASH_BARE_UI_RE = re.compile(
     r"(?:(?<=\A)|(?<=[\s\"'<>\\,;()[\]{}=]))(%2[Ff]|%252[Ff])([^\s\"'<>\\,;()[\]{}@=/][^\s\"'<>\\,;()[\]{}@=]*)(@|%40|%2540)"
 )
 _TRAIL_SLASH_UI_RE = re.compile(r"(?:(?<=\A)|(?<=[\s\"'<>\\,;()[\]{}=]))([^\s\"'<>\\,;()[\]{}@=]+)(/)(@|%40|%2540)")
+_BARE_SLASH_UI_RE = re.compile(r"(?:(?<=\A)|(?<=[\s\"'<>\\,;()[\]{}=]))([^\s\"'<>\\,;()[\]{}@=]+)(@|%40|%2540)")
+_SLASH_SPLIT_RE = re.compile(r"/|%2[Ff]|%252[Ff]")
 _RED_AT_BARE_RE = re.compile(
     _join(
         r"\[",
@@ -2784,8 +2786,13 @@ def _redact_schemeless_userinfo(text: str, low: str) -> str:
             if "%3a" not in cand_low and "%253a" not in cand_low:
                 continue
         left = at_pos
-        while left > min_left and text[left - 1] not in stop_chars:
-            left -= 1
+        while left > min_left:
+            if text[left - 1] not in stop_chars:
+                left -= 1
+            elif text[left - 1] == "]" and text.endswith(_RED, min_left, left):
+                left -= _RED_LEN
+            else:
+                break
         if left == at_pos and left > min_left and text[left - 1] in " \t":
             sp_at = left
             while sp_at > min_left and text[sp_at - 1] in " \t":
@@ -2890,6 +2897,36 @@ def _redact_slash_only_bare_userinfo(text: str, low: str) -> str:
             return _RED + m.group(2) + m.group(3)
 
         text = _TRAIL_SLASH_UI_RE.sub(_repl_trail, text)
+
+    def _repl_bare(m: Match[str]) -> str:
+        head_seg = m.group(1)
+        has_sl = "/" in head_seg
+        if not has_sl and not has_pct_slash:
+            return m.group(0)
+        if "://" in head_seg:
+            return m.group(0)
+        if has_pct_slash:
+            head_low = head_seg.lower()
+            if not has_sl and "%2f" not in head_low and "%252f" not in head_low:
+                return m.group(0)
+            if "%3a%2f%2f" in head_low or "%253a%252f%252f" in head_low:
+                return m.group(0)
+            if head_low.startswith(("%2f", "%252f")):
+                return m.group(0)
+        if head_seg.startswith("/"):
+            return m.group(0)
+        split_m = _SLASH_SPLIT_RE.search(head_seg)
+        if split_m is None:
+            return m.group(0)
+        prefix = head_seg[: split_m.start()]
+        if not prefix or _is_complete_benign_host(prefix):
+            return m.group(0)
+        rest = head_seg[split_m.end() :]
+        if not rest or _is_already_redacted(rest) or _is_already_redacted(head_seg):
+            return m.group(0)
+        return _RED + m.group(2)
+
+    text = _BARE_SLASH_UI_RE.sub(_repl_bare, text)
     return text
 
 

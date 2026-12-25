@@ -833,3 +833,55 @@ def test_main_accepts_empty_sequence_types(tmp_path: Path, monkeypatch: pytest.M
     assert mod.main(args) == 1
     assert mod.main(()) == 0
     assert mod.main(args) == 0
+
+
+def test_sanitize_diag_slash_only_bare_and_colon_redacted() -> None:
+    leaks = [
+        # slash_only_pw_bare_colon1
+        (_join("u/", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "%3a", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "%253a", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ":", _RED, "%40example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ":", _RED, "%2540example.com/p"), _SYNTH_VAL),
+        (_join("u%2f", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u%252f", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u%2f", _SYNTH_VAL, "%3a", _RED, "%40example.com/p"), _SYNTH_VAL),
+        (_join("u%252f", _SYNTH_VAL, "%253a", _RED, "%2540example.com/p"), _SYNTH_VAL),
+        (_join("u/a/", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("/", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u:", _SYNTH_VAL, ":", _RED, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, ":", _RED, _RED, "@example.com/p"), _SYNTH_VAL),
+        # slash_only_pw_bare
+        (_join("u/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "%40example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "%2540example.com/p"), _SYNTH_VAL),
+        (_join("u%2f", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("u%252f", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("u%2f", _SYNTH_VAL, "%40example.com/p"), _SYNTH_VAL),
+        (_join("u%252f", _SYNTH_VAL, "%2540example.com/p"), _SYNTH_VAL),
+        (_join("u/a/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("u//", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "@localhost/p"), _SYNTH_VAL),
+        (_join("u/", _SYNTH_VAL, "@example.com"), _SYNTH_VAL),
+        (_join("url=u/", _SYNTH_VAL, "@example.com/p"), _SYNTH_VAL),
+    ]
+    for raw, needle in leaks:
+        out = _idem(raw)
+        assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
+        assert _RED in out
+
+    # Already-redacted forms remain idempotent and benign host/path prefixes stay preserved.
+    assert _idem(_join("u/", _RED, ":", _RED, "@example.com/p")) == _join(_RED, "@example.com/p")
+    assert _idem(_join("u/", _RED, "@example.com/p")) == _join("u/", _RED, "@example.com/p")
+    for phrase in (
+        _join("ht", "tps://example.com/p@other.com"),
+        _join("ht", "tps://", _RED, "@example.com/p"),
+        _join("ht", "tps://", _RED, "@localhost/p"),
+        "example.com/p@other.com",
+        "localhost:8080/p@other.com",
+        "example.com%2fp@other.com",
+        _join("mail", "to:user@example.com"),
+        _join("f", "ile:/etc/paths.d/homebrew"),
+        _join("msg ", _RED, "@example.com"),
+    ):
+        assert _idem(phrase) == phrase
