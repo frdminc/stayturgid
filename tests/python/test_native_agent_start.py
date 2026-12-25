@@ -704,6 +704,8 @@ def test_sanitizer_50k_linear_timings_and_scaling() -> None:
         "crlf_hdr": _join(_HDR_AUTH, ": [REDACTED] X-Next: ok ") * 1_200,
         "smug_red_slash_50k": _join(_RED, "/a/") * 3_800 + _join(_RED, "@example.com/p"),
         "smug_red_slash_pct_50k": _join("ht", "tps://", _RED) + "%2fa" * 12_000 + _join("%2f", _RED, "@example.com/p"),
+        "slash_at_50k": "/" * n + "@example.com",
+        "https_slash_at_50k": _join("ht", "tps://") + "/" * n + "@example.com",
         "plain_100k": "rc=0 path=/opt/app ok:true " * 3_700,
     }
     slow: list[str] = []
@@ -741,3 +743,145 @@ def test_sanitizer_50k_linear_timings_and_scaling() -> None:
         if ratio >= 10.0:
             superlinear.append(f"{name}: {t_small:.4f}s -> {t_big:.4f}s (ratio={ratio:.2f})")
     assert superlinear == [], f"superlinear scaling: {superlinear}"
+
+
+def test_sanitize_diagnostic_slash_at_4point_linear_scaling() -> None:
+    sizes = (6_250, 12_500, 25_000, 50_000)
+    ladders = [
+        ("slash_at", lambda sz: "/" * sz + "@example.com"),
+        ("https_slash_at", lambda sz: _join("ht", "tps://") + "/" * sz + "@example.com"),
+    ]
+    for name, make_payload in ladders:
+        timings: list[float] = []
+        for sz in sizes:
+            out, dt = _median_sanitize_time(make_payload(sz), trials=3)
+            assert start_agent.sanitize_diagnostic(out) == out, f"{name}@{sz}: not idempotent"
+            timings.append(dt)
+        t_6k, t_12k, t_25k, t_50k = timings
+        assert t_50k < 0.30, f"{name} 50k too slow: {timings}"
+        assert t_25k / max(t_6k, 0.005) < 10.0, f"{name} 4x superlinear (6k->25k): {timings}"
+        assert t_50k / max(t_12k, 0.005) < 10.0, f"{name} 4x superlinear (12k->50k): {timings}"
+
+
+def test_sanitize_diagnostic_ppk_bare_colon_and_encoded_regressions() -> None:
+    import urllib.parse
+
+    hex_val = _join("dead", "beef", "0123", "4567")
+    ppk_body = _join("AAAAB3NzaC1yc2E", "AAAADAQABAAABAQ")
+    pmac = _join("Priv", "ate-MAC")
+    phash = _join("Priv", "ate-Hash")
+    cookie_hdr = _join("Coo", "kie")
+    set_cookie_hdr = _join("Set-", "Coo", "kie")
+
+    cases: list[tuple[str, str, list[str]]] = [
+        ("ppk_mac_only_line", _join(pmac, ": ", hex_val), [hex_val]),
+        ("ppk_mac_only_inline", _join("err ", pmac, ": ", hex_val), [hex_val]),
+        ("ppk_mac_only_eq", _join(pmac, "=", hex_val), [hex_val]),
+        ("ppk_mac_only_json", _join('{"', pmac, '":"', hex_val, '"}'), [hex_val]),
+        ("ppk_mac_only_nocolon", _join(pmac, " ", hex_val), [hex_val]),
+        ("ppk_mac_only_b64", _join(ppk_body, "\n", pmac, ": ", hex_val), [ppk_body, hex_val]),
+        ("ppk_mac_only_pct", urllib.parse.quote(_join(pmac, ": ", hex_val), safe=""), [hex_val]),
+        ("ppk_hash_only_line", _join(phash, ": ", hex_val), [hex_val]),
+        ("ppk_hash_only_inline", _join("err ", phash, ": ", hex_val), [hex_val]),
+        ("ppk_hash_only_eq", _join(phash, "=", hex_val), [hex_val]),
+        ("ppk_hash_only_json", _join('{"', phash, '":"', hex_val, '"}'), [hex_val]),
+        ("ppk_hash_only_nocolon", _join(phash, " ", hex_val), [hex_val]),
+        ("ppk_hash_only_b64", _join(ppk_body, "\n", phash, ": ", hex_val), [ppk_body, hex_val]),
+        ("ppk_hash_only_pct", urllib.parse.quote(_join(phash, ": ", hex_val), safe=""), [hex_val]),
+        ("slash_only_pw_bare_colon2", _join("u:", _SYNTH, "/x@example.com/p"), [_SYNTH]),
+        ("slash_only_pw_bare_colon2_multi", _join("u:", _SYNTH, "/a/b@example.com/p"), [_SYNTH]),
+        ("slash_only_pw_bare_colon2_empty", _join("u:", _SYNTH, "/@example.com/p"), [_SYNTH]),
+        ("slash_only_pw_bare_colon2_pct", _join("u%3a", _SYNTH, "%2fx%40example.com%2fp"), [_SYNTH]),
+        ("slash_only_pw_bare_colon2_enc2", _join("u%253a", _SYNTH, "%252fx%2540example.com%252fp"), [_SYNTH]),
+        ("slash_only_pw_bare_colon2_red", _join("u:", _SYNTH, "/", _RED, "/x@example.com/p"), [_SYNTH]),
+        ("slash_only_pw_bare_colon2_host", _join("host:8080/u:", _SYNTH, "/x@example.com/p"), [_SYNTH]),
+        ("a_slash_sp_dbl_pw", _join("a//   //", _USER, ":", _PW, "/path"), [_PW]),
+        ("a_eq_slash_sp_dbl_pw", _join("a=//   //", _USER, ":", _PW, "/path"), [_PW]),
+        ("a_eq_slash_sp_dbl_at", _join("a=//   //", _USER, ":", _SYNTH, "@example.com/path"), [_USER, _SYNTH]),
+        ("enc1_tok_eq", urllib.parse.quote(_join(_TOK_WORD, "=", _SYNTH), safe=""), [_SYNTH]),
+        ("enc1_tok_colon", _join(_TOK_WORD, "%3a", _SYNTH), [_SYNTH]),
+        ("enc1_tok_hdr", urllib.parse.quote(_join(_HDR_XAUTH, ": ", _SYNTH), safe=""), [_SYNTH]),
+        ("enc1_tok_json", urllib.parse.quote(_join('{"', _TOK_WORD, '":"', _SYNTH, '"}'), safe=""), [_SYNTH]),
+        ("enc1_tok_json_num", urllib.parse.quote(_join('{"', _TOK_WORD, '":12345678}'), safe=""), ["12345678"]),
+        ("enc1_tok_slash", urllib.parse.quote(_join("ht", "tps://", _SYNTH, ":/p"), safe=""), [_SYNTH]),
+        ("enc1_tok_space", urllib.parse.quote(_join(_TOK_WORD, " ", _SYNTH), safe=""), [_SYNTH]),
+        ("enc1_tok_smug", _join(_TOK_WORD, "%3d", _RED, "%20", _SYNTH), [_SYNTH]),
+        ("enc2_tok_q", _join("%253f", _TOK_WORD, "%253d", _SYNTH), [_SYNTH]),
+        (
+            "enc2_tok_eq",
+            urllib.parse.quote(urllib.parse.quote(_join(_TOK_WORD, "=", _SYNTH), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        (
+            "enc2_tok_hdr",
+            urllib.parse.quote(urllib.parse.quote(_join(_HDR_XAUTH, ": ", _SYNTH), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        (
+            "enc2_tok_json",
+            urllib.parse.quote(urllib.parse.quote(_join('{"', _TOK_WORD, '":"', _SYNTH, '"}'), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        (
+            "enc2_tok_slash",
+            urllib.parse.quote(urllib.parse.quote(_join("ht", "tps://", _SYNTH, ":/p"), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        ("enc1_bearer_hdr", urllib.parse.quote(_join(_HDR_AUTH, ": ", _BEARER, " ", _SYNTH), safe=""), [_SYNTH]),
+        ("enc1_bearer_hdr_plus", _join(_HDR_AUTH, "%3a+", _BEARER, "+", _SYNTH), [_SYNTH]),
+        ("enc1_bearer_bare", urllib.parse.quote(_join(_BEARER, " ", _SYNTH), safe=""), [_SYNTH]),
+        ("enc1_bearer_plus", _join(_BEARER, "+", _SYNTH), [_SYNTH]),
+        (
+            "enc1_bearer_crlf",
+            urllib.parse.quote(_join("\r\n", _HDR_AUTH, ": ", _BEARER, " ", _SYNTH), safe=""),
+            [_SYNTH],
+        ),
+        ("enc1_bearer_mixed", _join(_HDR_AUTH, "%3a%20", _BEARER, "%2520", _SYNTH), [_SYNTH]),
+        (
+            "enc2_bearer_hdr",
+            urllib.parse.quote(urllib.parse.quote(_join(_HDR_AUTH, ": ", _BEARER, " ", _SYNTH), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        (
+            "enc2_bearer_bare",
+            urllib.parse.quote(urllib.parse.quote(_join(_BEARER, " ", _SYNTH), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        ("enc2_bearer_plus", _join(_BEARER, "%252b", _SYNTH), [_SYNTH]),
+        ("enc1_cookie_hdr", urllib.parse.quote(_join(cookie_hdr, ": sid=", _SYNTH), safe=""), [_SYNTH]),
+        ("enc1_cookie_raw_eq", _join(cookie_hdr, "%3a%20sid=", _SYNTH), [_SYNTH]),
+        ("enc1_cookie_set", urllib.parse.quote(_join(set_cookie_hdr, ": sid=", _SYNTH), safe=""), [_SYNTH]),
+        (
+            "enc1_cookie_inline_semi",
+            urllib.parse.quote(_join("err ", cookie_hdr, ": a=1; sid=", _SYNTH), safe=""),
+            [_SYNTH],
+        ),
+        ("enc1_cookie_kv", urllib.parse.quote(_join(cookie_hdr.lower(), "=", _SYNTH), safe=""), [_SYNTH]),
+        (
+            "enc2_cookie_hdr",
+            urllib.parse.quote(urllib.parse.quote(_join(cookie_hdr, ": sid=", _SYNTH), safe=""), safe=""),
+            [_SYNTH],
+        ),
+        ("inline_cookie_semi", _join("err ", cookie_hdr, ": a=1; sid=", _SYNTH), [_SYNTH]),
+        ("inline_set_cookie_semi", _join("err ", set_cookie_hdr, ": a=1; sid=", _SYNTH), [_SYNTH]),
+    ]
+    for name, raw, forbidden in cases:
+        out = _idem(raw)
+        for bad in forbidden:
+            assert bad not in out, f"{name}: leaked {bad!r} in {out!r}"
+        assert _RED in out, f"{name}: missing marker in {out!r}"
+
+    preserved = [
+        "private_ip=10.0.0.1",
+        "private_repo=org/foo",
+        "private_dir=/tmp",
+        _join("ht", "tps%3a%2f%2fexample.com%3fa%3d1%26b%3dhello%20world"),
+        _join(_TOK_WORD, "_ttl%3d3600s"),
+        _join(_BEARER, "%20of%20good%20news"),
+        _join(_HDR_AUTH, "%3a%20%5bREDACTED%5d%20X-Next%3a%20ok"),
+        _join("err ", cookie_hdr, ": ", _RED, " X-Next: ok"),
+    ]
+    for sample in preserved:
+        assert _idem(sample) == sample
+
+    assert _idem("\x9fapc\x9chi") == "hi"

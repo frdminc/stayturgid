@@ -243,6 +243,8 @@ _SECRET_EXACT_KEYS = frozenset(
         _join("x_ovh_", "key"),
         _join("x_ovh_", "sec", "ret"),
         _join("x_ovh_", "auth"),
+        _join("priv", "ate_mac"),
+        _join("priv", "ate_hash"),
     }
 )
 _SECRET_SUFFIXES = (
@@ -317,6 +319,8 @@ _NOCOLON_HEADERS = (
     _join("dd-appli", "cation-key"),
     _join("cf-access-client-", "sec", "ret"),
     _join("x-cf-access-client-", "sec", "ret"),
+    _join("priv", "ate-mac"),
+    _join("priv", "ate-hash"),
 )
 _NOCOLON_HDR_ALT = "|".join(re.escape(h) for h in sorted(_NOCOLON_HEADERS, key=len, reverse=True))
 _HDR_NAME_RE = re.compile(
@@ -638,6 +642,14 @@ _INLINE_AUTH_HDR_RE = re.compile(
         r"((?:(?:bearer|basic|digest|token|mac|ssws|bot)[ \t]+)?[^\s,;\"'<>()]+)",
     )
 )
+_INLINE_COOKIE_HDR_RE = re.compile(
+    _join(
+        r"(?i)(?<![A-Za-z0-9_-])((?:set-)?",
+        _join("coo", "kie"),
+        r"[ \t]*:[ \t]*)",
+        r"([^\r\n\"'<>]+)",
+    )
+)
 _EXPORT_QUOTED_KV_RE = re.compile(
     r"""(?<![A-Za-z0-9_\\])(?P<prefix>export[ \t]+(?P<kq>["'])(?P<k>[A-Za-z][A-Za-z0-9_.-]{0,64})(?P=kq)[ \t]*=[ \t]*)"""
     r"""(?P<v>"[^"\\\r\n]*(?:\\(?![rn]).[^"\\\r\n]*)*"?|'[^'\\\r\n]*(?:\\(?![rn]).[^'\\\r\n]*)*'?|[^\s'",;)}&<>]+)"""
@@ -676,7 +688,7 @@ _PROSE_BEARER_RE = re.compile(
     _join(
         r"(?i)(?<![A-Za-z0-9_])(",
         _join("bea", "rer"),
-        r")([ \t]*[:=]?[ \t]+)",
+        r")([ \t]*[:=]?[ \t]+|\+)",
         r'(["\']?)([^\s,;\"\'<>()]+)\3',
     )
 )
@@ -684,7 +696,7 @@ _PROSE_BASIC_RE = re.compile(
     _join(
         r"(?i)(?<![A-Za-z0-9_])(",
         _join("ba", "sic"),
-        r")([ \t]+)",
+        r")([ \t]+|\+)",
         r"([A-Za-z0-9+/=_-]{8,}|[^\s,;\"'<>()]*[:=][^\s,;\"'<>()]*)",
     )
 )
@@ -875,8 +887,27 @@ _KV_SECRET_HINTS = (
     _join("se", "c"),
     _join("consu", "mer"),
     _join("appli", "cation"),
+    _join("priv", "ate"),
 )
 _SUDO_CMDS = frozenset(("sudo", "su", "doas", "runuser"))
+_NON_USERINFO_COLON_PREFIXES = frozenset(
+    ("file", "urn", "mailto", "tel", "data", "blob", "about", "javascript", "sha1", "sha256", "sha384", "sha512", "md5")
+)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_PCT_SINGLE_NEEDLES = ("%3a", "%3d", "%20", "%22", "%27", "%2b", "%26", "%3f", "%3b", "%0a", "%0d")
+_PCT_TRIGGER_NEEDLES = _PCT_SINGLE_NEEDLES + (
+    "%253a",
+    "%253d",
+    "%2520",
+    "%2522",
+    "%2527",
+    "%252b",
+    "%2526",
+    "%253f",
+    "%253b",
+    "%250a",
+    "%250d",
+)
 
 
 def _is_already_redacted(val: str) -> bool:
@@ -1379,6 +1410,19 @@ def _looks_like_host(host: str) -> bool:
     return False
 
 
+def _slash_len(text: str, low: str, pos: int, n: int, *, has_pct: bool) -> int:
+    if pos >= n:
+        return 0
+    if text[pos] == "/":
+        return 1
+    if has_pct and text[pos] == "%":
+        if low.startswith("%2f", pos):
+            return 3
+        if low.startswith("%252f", pos):
+            return 5
+    return 0
+
+
 def _redact_scheme_userinfo(text: str) -> str:
     """Linear O(N) scheme:// userinfo, //=val, =//[REDACTED], and scheme://:pw redactor."""
     has_raw_sl = "//" in text
@@ -1441,6 +1485,7 @@ def _redact_scheme_userinfo(text: str) -> str:
         scan = auth_start
         while scan < n and text[scan] in " \t/":
             scan += 1
+        slash_scan_end = scan
         if has_red_any and scan < n and text[scan] == "[":
             scan = _skip_brackets(text, scan, n)
         has_eq_tok = has_eq_any and scan < n and text[scan] == "="
@@ -1450,7 +1495,11 @@ def _redact_scheme_userinfo(text: str) -> str:
             and not has_eq_before
             and not (has_colon_any and (sep_idx == 0 or not text[sep_idx - 1].isalnum()))
         ):
-            pos = auth_start
+            if has_colon_any:
+                last_dd = text.rfind("//", auth_start, slash_scan_end)
+                pos = last_dd if last_dd != -1 else max(auth_start, scan)
+            else:
+                pos = max(auth_start, scan)
             continue
         if has_eq_tok:
             scan += 1
@@ -1464,7 +1513,11 @@ def _redact_scheme_userinfo(text: str) -> str:
                 while scan < n and text[scan] in " \t":
                     scan += 1
         if not has_scheme_colon and has_eq_before and not has_eq_tok and red_count == 0:
-            pos = auth_start
+            if has_colon_any:
+                last_dd = text.rfind("//", auth_start, slash_scan_end)
+                pos = last_dd if last_dd != -1 else max(auth_start, scan)
+            else:
+                pos = max(auth_start, scan)
             continue
         tok_start = scan
         seg = scan
@@ -1525,7 +1578,7 @@ def _redact_scheme_userinfo(text: str) -> str:
 
         if last_at != -1:
             replace_start = auth_start
-            if has_scheme_colon:
+            if has_scheme_colon or has_eq_before:
                 while replace_start < last_at and text[replace_start] in (" ", "\t", "/"):
                     replace_start += 1
                 replace_start = _skip_brackets(text, replace_start, last_at)
@@ -1572,8 +1625,7 @@ def _redact_scheme_userinfo(text: str) -> str:
                 elif (
                     has_scheme_colon
                     and red_count >= 1
-                    and tok_end < n
-                    and text[tok_end] == "/"
+                    and _slash_len(text, low, tok_end, n, has_pct=has_pct) > 0
                     and not next_is_scheme
                     and core_tok.upper() not in _PROTOCOL_TOKENS
                     and core_tok.lower() not in (":", "%3a", "%253a")
@@ -1588,6 +1640,7 @@ def _redact_scheme_userinfo(text: str) -> str:
                     colon_m = _ENCODED_COLON_RE.search(core_tok)
                     if colon_m is not None:
                         after_colon = core_tok[colon_m.end() :]
+                        sl_len = _slash_len(text, low, tok_end, n, has_pct=has_pct)
                         if (
                             after_colon
                             and not _PORT_ONLY_RE.match(after_colon)
@@ -1599,7 +1652,7 @@ def _redact_scheme_userinfo(text: str) -> str:
                             out.append(_RED)
                             out.append(trail)
                             last = tok_end
-                        elif not after_colon and tok_end < n and text[tok_end] == "/":
+                        elif not after_colon and sl_len > 0:
                             before_colon = core_tok[: colon_m.start()]
                             is_before_tok = (
                                 before_colon
@@ -1626,9 +1679,15 @@ def _redact_scheme_userinfo(text: str) -> str:
                                     tok_end = last
                                     pos = max(auth_start, tok_end)
                                     continue
-                            pw_start = tok_end + 1
+                            pw_start = tok_end + sl_len
                             pw_end = pw_start
                             while pw_end < n and text[pw_end] not in _UI_STOP_SLASH_CHARS:
+                                if (
+                                    has_pct
+                                    and text[pw_end] == "%"
+                                    and (low.startswith("%2f", pw_end) or low.startswith("%252f", pw_end))
+                                ):
+                                    break
                                 pw_end += 1
                             pw_tok = text[pw_start:pw_end]
                             if pw_tok and not _is_already_redacted(pw_tok) and _looks_like_smuggled_token(pw_tok):
@@ -1663,7 +1722,8 @@ def _redact_scheme_userinfo(text: str) -> str:
         elif has_scheme_colon and red_count == 0 and tok_end > tok_start and text[tok_end - 1] == ":":
             raw_tok = text[tok_start:tok_end]
             before_colon = raw_tok[:-1]
-            if tok_end < n and text[tok_end] == "/":
+            sl_len = _slash_len(text, low, tok_end, n, has_pct=has_pct)
+            if sl_len > 0:
                 if (
                     before_colon
                     and "." not in before_colon
@@ -1689,9 +1749,15 @@ def _redact_scheme_userinfo(text: str) -> str:
                         last = tok_end + 2
                         tok_end = last
                 else:
-                    pw_start = tok_end + 1
+                    pw_start = tok_end + sl_len
                     pw_end = pw_start
                     while pw_end < n and text[pw_end] not in _UI_STOP_SLASH_CHARS:
+                        if (
+                            has_pct
+                            and text[pw_end] == "%"
+                            and (low.startswith("%2f", pw_end) or low.startswith("%252f", pw_end))
+                        ):
+                            break
                         pw_end += 1
                     pw_tok = text[pw_start:pw_end]
                     if pw_tok and not _is_already_redacted(pw_tok) and _looks_like_smuggled_token(pw_tok):
@@ -1771,6 +1837,62 @@ def _find_smuggled_redacted_slash_start(
         if ch in _BARE_STOP_BEFORE_NOSLASH:
             break
         p -= 1
+    return found
+
+
+def _find_bare_colon_slash_start(
+    text: str,
+    start: int,
+    floor: int,
+    *,
+    has_pct: bool,
+    lower: str,
+) -> int:
+    """Walk backward across slash-separated segments for bare user:pass/ before @."""
+    p = start
+    found = -1
+    while p > floor:
+        sl_len = 0
+        if text[p - 1] == "/":
+            if (p >= 3 and text[p - 3 : p] in ("://", "=//")) or (
+                p >= 2 and text[p - 2 : p] == "//" and (p == 2 or text[p - 3] in _UI_STOP_CHARS)
+            ):
+                break
+            sl_len = 1
+        elif has_pct and p >= floor + 3 and lower[p - 3 : p] == "%2f":
+            if p >= 9 and lower[p - 9 : p] == "%3a%2f%2f":
+                break
+            sl_len = 3
+        elif has_pct and p >= floor + 5 and lower[p - 5 : p] == "%252f":
+            if p >= 15 and lower[p - 15 : p] == "%253a%252f%252f":
+                break
+            sl_len = 5
+        else:
+            break
+        seg_end = p - sl_len
+        seg_start = seg_end
+        while seg_start > floor and text[seg_start - 1] not in _BARE_STOP_BEFORE:
+            if has_pct and seg_start >= floor + 3 and lower[seg_start - 3 : seg_start] == "%2f":
+                break
+            if has_pct and seg_start >= floor + 5 and lower[seg_start - 5 : seg_start] == "%252f":
+                break
+            seg_start -= 1
+        seg = text[seg_start:seg_end]
+        if seg:
+            colon_m = _ENCODED_COLON_RE.search(seg)
+            if colon_m is not None:
+                before_c = seg[: colon_m.start()]
+                after_c = seg[colon_m.end() :]
+                if (
+                    before_c
+                    and before_c.lower() not in _NON_USERINFO_COLON_PREFIXES
+                    and after_c
+                    and not _PORT_ONLY_RE.match(after_c)
+                    and not _DIGEST_HOST_RE.match(seg)
+                    and not _is_already_redacted(after_c)
+                ):
+                    found = seg_start
+        p = seg_start
     return found
 
 
@@ -1986,6 +2108,19 @@ def _redact_bare_at_slash(text: str) -> str:
                 )
                 if smug_slash_start != -1:
                     smug_redacted_start = smug_slash_start
+
+        if (has_leading_slash or smug_redacted_start != -1) and (has_raw_colon or has_p3a or has_p253a):
+            bare_anchor = smug_redacted_start if smug_redacted_start != -1 else tok_start
+            if bare_anchor > floor:
+                bare_colon_start = _find_bare_colon_slash_start(
+                    text,
+                    bare_anchor,
+                    floor,
+                    has_pct=has_pct,
+                    lower=lower,
+                )
+                if bare_colon_start != -1:
+                    smug_redacted_start = bare_colon_start
 
         host_part = text[after_last : (slash_pos if slash_pos != -1 else full_end)]
         tok_is_enc_slash = (
@@ -2332,6 +2467,24 @@ def _redact_kv(text: str) -> str:
             return m.group(0)
         return m.group(1) + _RED + tail_keep
 
+    def _repl_inline_cookie(m: re.Match[str]) -> str:
+        val = m.group(2)
+        lstripped = val.lstrip(" \t")
+        if not lstripped or _is_already_redacted(val):
+            return m.group(0)
+        if lstripped.startswith(_RED):
+            lead_len = len(val) - len(lstripped)
+            after_red_idx = lead_len + _RED_LEN
+            rest = val[after_red_idx:]
+            if _HDR_CRLF_NEXT_HDR_RE.match(rest):
+                return m.group(1) + val[:after_red_idx] + rest
+            scan_end, found_smug = _scan_smuggled_tail(val, after_red_idx, len(val))
+            if found_smug:
+                return m.group(1) + val[:lead_len] + _RED + val[scan_end:]
+            if not rest.strip(" \t"):
+                return m.group(0)
+        return m.group(1) + _RED
+
     def _repl_env_yaml(m: re.Match[str]) -> str:
         k = m.group("k")
         val = m.group("v")
@@ -2390,6 +2543,8 @@ def _redact_kv(text: str) -> str:
             text = _JSON_KV_RE.sub(_repl_json, text)
         if _join("auth", "orization") in low:
             text = _INLINE_AUTH_HDR_RE.sub(_repl_inline_auth, text)
+        if _join("coo", "kie") in low:
+            text = _INLINE_COOKIE_HDR_RE.sub(_repl_inline_cookie, text)
     if has_secret_hint:
         if has_eq and "export" in low and ('"' in text or "'" in text):
             text = _EXPORT_QUOTED_KV_RE.sub(_repl_env_yaml, text)
@@ -2510,6 +2665,121 @@ def _collapse_redacted_brackets(text: str) -> str:
     return "".join(out)
 
 
+def _pct_decode_with_map(text: str) -> tuple[str, list[int]]:
+    """Decode one layer of printable-ASCII/tab/CRLF percent-encoding while tracking raw offsets."""
+    n = len(text)
+    chars: list[str] = []
+    starts: list[int] = []
+    i = 0
+    while i < n:
+        if text[i] == "%" and i + 2 < n and text[i + 1] in _HEX_DIGITS and text[i + 2] in _HEX_DIGITS:
+            val = int(text[i + 1 : i + 3], 16)
+            if val in (0x09, 0x0A, 0x0D) or 0x20 <= val <= 0x7E:
+                chars.append(chr(val))
+                starts.append(i)
+                i += 3
+                continue
+        chars.append(text[i])
+        starts.append(i)
+        i += 1
+    starts.append(n)
+    return "".join(chars), starts
+
+
+def _redact_decoded_core(text: str) -> str:
+    s = _redact_digest_params(text)
+    if ":" in s:
+        s = _redact_crlf_headers(s)
+    s = _redact_cli_flags(s)
+    s = _redact_query_params(s)
+    s = _redact_scheme_userinfo(s)
+    s = _redact_bare_at_slash(s)
+    s = _redact_uri_tails(s)
+    s = _redact_kv(s)
+    s = _redact_prose(s)
+    return s
+
+
+def _project_redactions(orig: str, decoded: str, pos_map: list[int], redacted: str) -> str | None:
+    """Splice [REDACTED] spans from redacted decoded text back onto original raw indices."""
+    if redacted == decoded:
+        return orig
+    parts = redacted.split(_RED)
+    if len(parts) == 1:
+        return None
+    last_i = len(parts) - 1
+    d_len = len(decoded)
+    cur = 0
+    out: list[str] = []
+    last_orig = 0
+    trim_next_quote = False
+    changed = False
+    for i, raw_piece in enumerate(parts):
+        piece = raw_piece
+        if trim_next_quote and piece.startswith('"'):
+            piece = piece[1:]
+            trim_next_quote = False
+        if i == last_i and not piece:
+            idx = d_len
+        elif 0 < i < last_i and not piece:
+            continue
+        else:
+            idx = decoded.find(piece, cur)
+            if idx == -1 and i < last_i and piece.endswith('"'):
+                alt = piece[:-1]
+                idx = decoded.find(alt, cur)
+                if idx != -1:
+                    piece = alt
+                    trim_next_quote = True
+            if idx == -1:
+                return None
+        if i > 0 and idx > cur:
+            span = decoded[cur:idx]
+            if not _is_already_redacted(span):
+                o_start = pos_map[cur]
+                o_end = pos_map[idx]
+                out.append(orig[last_orig:o_start])
+                out.append(_RED)
+                last_orig = o_end
+                changed = True
+        cur = idx + len(piece)
+    if not changed:
+        return orig
+    out.append(orig[last_orig:])
+    return "".join(out)
+
+
+def _redact_pct_encoded(text: str) -> str:
+    """Redact single- and double-percent-encoded headers, queries, KV pairs, cookies, and bearer tokens."""
+    if "%" not in text:
+        return text
+    low = text.lower()
+    if not any(needle in low for needle in _PCT_TRIGGER_NEEDLES):
+        return text
+    d1, map1 = _pct_decode_with_map(text)
+    r1 = _redact_decoded_core(d1)
+    out = _project_redactions(text, d1, map1, r1)
+    if out is not None and out != text:
+        text = out
+        if "%" not in text:
+            return text
+        low = text.lower()
+        if not any(needle in low for needle in _PCT_TRIGGER_NEEDLES):
+            return text
+        d1, map1 = _pct_decode_with_map(text)
+    if "%" in d1:
+        d1_low = d1.lower()
+        if any(needle in d1_low for needle in _PCT_SINGLE_NEEDLES):
+            d2, map2 = _pct_decode_with_map(d1)
+            r2 = _redact_decoded_core(d2)
+            if r2 != d2:
+                map12 = [map1[j] for j in map2]
+                out2 = _project_redactions(text, d2, map12, r2)
+                if out2 is not None:
+                    text = out2
+    return text
+
+
 def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
     """O(N), idempotent sanitizer for untrusted stderr, logs, and error text."""
     if max_len is not None and (isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 0):
@@ -2573,6 +2843,7 @@ def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
     s = _redact_uri_tails(s)
     s = _redact_kv(s)
     s = _redact_prose(s)
+    s = _redact_pct_encoded(s)
     s = _CTRL_ALL_RE.sub("", s)
     if _RED_WORD in s:
         s = _collapse_redacted_brackets(s)
