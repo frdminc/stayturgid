@@ -188,6 +188,7 @@ stayturgid_dashboard_code_paths:
   - control/bin/dashboard.py
   - control/bin/check_fleet_health.py
   - control/lib/a11y_services.py
+  - control/lib/diag_redact.py
   - control/lib/fleet_health.py
   - control/lib/stats.py
   - control/lib/stayturgid_device.py
