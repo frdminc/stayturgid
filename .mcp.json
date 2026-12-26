@@ -2,7 +2,7 @@
   "mcpServers": {
     "firerpa": {
       "type": "http",
-      "url": "http://100.113.53.87:8000/mcp",
+      "url": "http://100.97.8.124:8000/mcp",
       "headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(/usr/local/bin/sudo-secretspec get --reason 'firerpa mcp headers for claude code' FIRERPA_MCP_TOKEN)\""
     },
     "grafana": {
