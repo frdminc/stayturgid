@@ -258,8 +258,12 @@ def test_operator_uid_cannot_bypass_a_broken_broker_with_another_manifest(monkey
         ("--file", "other.toml", "get", "X"),
         ("-f", "other.toml", "check"),
         ("-fother.toml", "check"),
+        ("-qf", "check"),
+        ("-vf/alt.toml", "check"),
         ("--file=other.toml", "run", "--", "ansible-playbook", "site.yml"),
         ("run", "--file", "other.toml", "--", "ansible-playbook", "site.yml"),
+        ("run", "-qf", "--", "ansible-playbook", "site.yml"),
+        ("run", "-vf/alt.toml", "--", "ansible-playbook", "site.yml"),
     ],
 )
 def test_alternate_manifest_flags_are_refused_on_every_path(monkeypatch, args, force_direct):
@@ -270,9 +274,20 @@ def test_alternate_manifest_flags_are_refused_on_every_path(monkeypatch, args, f
         secretspec_exec.secretspec_command(*args)
 
 
-def test_target_command_flags_after_the_separator_are_not_selectors(force_direct):
+def test_target_command_flags_after_the_separator_are_not_selectors(monkeypatch, force_direct):
     # `-f` after `--` is ansible-playbook's fork count, not a SecretSpec flag.
     assert secretspec_exec.secretspec_run("ansible-playbook", "-f", "5", "site.yml")[-3:] == ["-f", "5", "site.yml"]
+    assert secretspec_exec.secretspec_run("ansible-playbook", "-qf", "site.yml")[-2:] == ["-qf", "site.yml"]
+    assert secretspec_exec.secretspec_run("ansible-playbook", "-vf/alt.toml", "site.yml")[-2:] == [
+        "-vf/alt.toml",
+        "site.yml",
+    ]
+    force_brokered(monkeypatch)
+    assert secretspec_exec.secretspec_run("ansible-playbook", "-qf", "site.yml")[-2:] == ["-qf", "site.yml"]
+    assert secretspec_exec.secretspec_run("ansible-playbook", "-vf/alt.toml", "site.yml")[-2:] == [
+        "-vf/alt.toml",
+        "site.yml",
+    ]
 
 
 def test_secretspec_file_env_is_refused_on_the_direct_path(monkeypatch, force_direct):
@@ -372,3 +387,111 @@ def test_conftest_alone_makes_both_module_spellings_importable():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "TERMUX_ADBKEY_T2E\n",
+        "\nTERMUX_ADBKEY_T2E",
+        "TERMUX_ADBKEY_T2E\r\n",
+    ],
+)
+def test_adbkey_secret_pattern_rejects_newlines(monkeypatch, name):
+    force_brokered(monkeypatch)
+    assert secretspec_exec.ADBKEY_SECRET_PATTERN.match(name) is None
+    with pytest.raises(ValueError, match="TERMUX_ADBKEY_<HOST>"):
+        secretspec_exec.secretspec_adbkey_command("get", name)
+
+
+@pytest.mark.parametrize("bad", [None, 123, b"t2e", ["t2e"]])
+def test_non_str_inputs_raise_value_error(monkeypatch, bad):
+    force_brokered(monkeypatch)
+    with pytest.raises(ValueError):
+        secretspec_exec.adbkey_secret_name(bad)
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_adbkey_command(bad, "TERMUX_ADBKEY_T2E")
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_adbkey_command("get", bad)
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_token_command(bad)
+
+
+@pytest.mark.parametrize("host", ["ß", "t2e\x00", "t2e\x00s24", "t2é", ""])
+def test_adbkey_secret_name_rejects_non_ascii_and_nul_hosts(host):
+    with pytest.raises(ValueError, match="no adb key secret name"):
+        secretspec_exec.adbkey_secret_name(host)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("get", "X\x00Y"),
+        ("run\x00", "--", "ansible-playbook", "site.yml"),
+        ("run", "--", "ansible-playbook", "site.yml\x00"),
+        (b"get", "X"),
+        (123,),
+        ("run", "--", "ansible-playbook", None),
+        ("run", "--", "ansible-playbook", b"site.yml"),
+    ],
+)
+def test_secretspec_command_rejects_nul_and_non_str_args(monkeypatch, args, force_direct):
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_command(*args)
+    force_brokered(monkeypatch)
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_command(*args)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("ansible-playbook", "site.yml\x00"),
+        ("ansible-playbook", b"site.yml"),
+        ("ansible-playbook", 42),
+    ],
+)
+def test_secretspec_run_rejects_nul_and_non_str_args(monkeypatch, command, force_direct):
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_run(*command)
+    force_brokered(monkeypatch)
+    with pytest.raises(ValueError):
+        secretspec_exec.secretspec_run(*command)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (),
+        ("",),
+        ("", "site.yml"),
+        ("run", "--"),
+        ("run", "--", ""),
+        ("run", "--", "", "site.yml"),
+    ],
+)
+def test_secretspec_command_rejects_empty_command(monkeypatch, args, force_direct):
+    with pytest.raises(ValueError, match="cannot be empty"):
+        secretspec_exec.secretspec_command(*args)
+    force_brokered(monkeypatch)
+    with pytest.raises(ValueError, match="cannot be empty"):
+        secretspec_exec.secretspec_command(*args)
+
+
+def test_secretspec_run_rejects_empty_command(monkeypatch, force_direct):
+    for command in ((), ("",)):
+        with pytest.raises(ValueError, match="cannot be empty"):
+            secretspec_exec.secretspec_run(*command)
+    force_brokered(monkeypatch)
+    for command in ((), ("",)):
+        with pytest.raises(ValueError, match="cannot be empty"):
+            secretspec_exec.secretspec_run(*command)
+
+
+def test_long_flag_containing_f_before_separator_is_not_mistaken_for_short_flag(force_direct):
+    assert secretspec_exec.secretspec_command("--profile=prod", "get", "X") == [
+        "secretspec",
+        "--profile=prod",
+        "get",
+        "X",
+    ]
