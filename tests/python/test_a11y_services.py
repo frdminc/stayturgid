@@ -4746,3 +4746,55 @@ def test_sanitize_diagnostic_round16_regressions(inp: str, expected: str, forbid
         assert item not in p1
     assert p1 == expected
     assert p1 == p2 == p3
+
+
+@pytest.mark.parametrize(
+    ("inp", "expected"),
+    [
+        (_join("Private-", "Lines: 1", "\\r\\n", "AAAA", "BBBB"), "Private-Lines: [REDACTED]"),
+        (_join("Private-", "Lines: 1", "\\\\r\\\\n", "AAAA", "BBBB"), "Private-Lines: [REDACTED]"),
+        (_join("Private-", "Lines: 1", "\n", "AAAA", "BBBB"), "Private-Lines: [REDACTED]"),
+        (_join("Private-", "Lines: 1", "\\n", "AAAA", "BBBB"), "Private-Lines: [REDACTED]"),
+        (_join("Private-", "Lines: 1", "\\r", "AAAA", "BBBB"), "Private-Lines: [REDACTED]"),
+        (_join("Private-", "Lines: 1", "\r\n", "AAAA", "BBBB"), "Private-Lines: [REDACTED]"),
+        (_join("Private-", "Lines: 1", "\\r\\n", "AAAA:bad"), "Private-Lines: [REDACTED]\\r\\nAAAA:bad"),
+        (_join("Private-", "Lines: 1", "\n", "AAAA:bad"), "Private-Lines: [REDACTED]\nAAAA:bad"),
+        (
+            _join(
+                "Private-",
+                "Lines: 2",
+                "\\r\\n",
+                "AAAA",
+                "\\\\r\\\\n",
+                "BBBB",
+                "\n",
+                "CCCC",
+                "\\r",
+                "DDDD",
+                "\\n",
+                "EEEE",
+            ),
+            "Private-Lines: [REDACTED]",
+        ),
+    ],
+)
+def test_sanitize_diagnostic_ppk_lines_equivalence(inp: str, expected: str) -> None:
+    out = a11y.sanitize_diagnostic(inp)
+    assert out == expected
+    assert a11y.sanitize_diagnostic(out) == out
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(_join("Private-", "Lines: 1") + ("\\r\\n" * 4000) + "!", id="esc_crlf_4000"),
+        pytest.param(_join("Private-", "Lines: 1") + ("r\\n\\" * 2000) + "!", id="r_esc_lf_bs_2000"),
+        pytest.param(_join("Private-", "Lines: 1\\") + ("r\\n\\" * 2000) + "!", id="bs_r_esc_lf_bs_2000"),
+    ],
+)
+def test_sanitize_diagnostic_ppk_lines_no_backtracking(payload: str) -> None:
+    t0 = time.process_time()
+    out = a11y.sanitize_diagnostic(payload)
+    elapsed = time.process_time() - t0
+    assert out.startswith("Private-Lines: [REDACTED]")
+    assert elapsed < 0.05

@@ -84,7 +84,7 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?---
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
 _PPK_LINES_RE = re.compile(
     r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\n)|(?<=\\r))([\"']?)Private-Lines\1([ \t]*:[ \t]*)(?:[\"']?)"
-    r"\d+(?:(?:\\+(?:r\\+n|n|r)|\n)+[A-Za-z0-9+/=]+(?![A-Za-z0-9+/=:-]))*"
+    r"\d+(?:(?:\\+[rn]|\n)+[A-Za-z0-9+/=]+(?![A-Za-z0-9+/=:-]))*"
 )
 _PPK_MAC_HASH_RE = re.compile(
     r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\n)|(?<=\\r))([\"']?)(Private-(?:MAC|Hash))\1([ \t]*:[ \t]*)([\"']?)[0-9a-fA-F]{8,}\4"
