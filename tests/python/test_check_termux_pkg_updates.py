@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -468,3 +471,286 @@ def test_main_reports_pip_only_packages_once(monkeypatch: pytest.MonkeyPatch, tm
     assert json.loads(state_path.read_text())["pip_only"] == ["t2e: pip-only termux_ai 0.5.2"]
     assert ctu.main([]) == 0
     assert len(sent) == 1, "unchanged pip drift must not page again"
+
+
+# --- Hardening guards ---------------------------------------------------------
+
+
+def test_write_state_bare_filename_uses_cwd_and_sets_0o600(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    ctu.write_state(
+        "termux-pkg-updates.json",
+        updates=["s24: caf\u00e9: 1 -> 2"],
+        by_host={"s24": [{"name": "caf\u00e9", "current": "1", "latest": "2"}]},
+        errors=[],
+        hosts_checked=["s24"],
+    )
+    target = tmp_path / "termux-pkg-updates.json"
+    assert target.is_file()
+    assert (target.stat().st_mode & 0o777) == 0o600
+    raw = target.read_bytes()
+    assert b"\\u00e9" in raw
+    assert raw.decode("ascii")
+    assert json.loads(raw.decode("utf-8"))["updates"] == ["s24: caf\u00e9: 1 -> 2"]
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_write_state_closes_fd_and_unlinks_tmp_on_fdopen_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    real_mkstemp = ctu.tempfile.mkstemp
+    captured: dict[str, int | str] = {}
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        captured["fd"] = fd
+        captured["name"] = name
+        assert kwargs.get("dir") == str(tmp_path)
+        assert str(kwargs.get("prefix")).startswith("state.json.")
+        assert kwargs.get("suffix") == ".tmp"
+        return fd, name
+
+    def fail_fdopen(*args, **kwargs):
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(ctu.tempfile, "mkstemp", tracking_mkstemp)
+    monkeypatch.setattr(ctu.os, "fdopen", fail_fdopen)
+
+    target = tmp_path / "state.json"
+    ctu.write_state(str(target), updates=[], by_host={}, errors=[], hosts_checked=["s24"])
+
+    assert not target.exists()
+    assert not os.path.exists(str(captured["name"]))
+    assert list(tmp_path.glob("*.tmp")) == []
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(int(captured["fd"]))
+    assert exc_info.value.errno == errno.EBADF
+    assert "WARN: could not write state" in capsys.readouterr().err
+
+
+def test_write_state_unlinks_tmp_on_replace_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail_replace(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(ctu.os, "replace", fail_replace)
+    target = tmp_path / "state.json"
+    ctu.write_state(str(target), updates=[], by_host={}, errors=[], hosts_checked=["s24"])
+
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert "WARN: could not write state" in capsys.readouterr().err
+
+
+def test_write_state_unlinks_tmp_and_preserves_existing_on_dump_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "state.json"
+    target.write_text('{"keep": true}\n', encoding="utf-8")
+
+    def fail_dump(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ctu.json, "dump", fail_dump)
+    ctu.write_state(str(target), updates=[], by_host={}, errors=[], hosts_checked=["s24"])
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {"keep": True}
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert "WARN: could not write state" in capsys.readouterr().err
+
+
+def test_previous_notified_updates_handles_invalid_utf8_and_recursion_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    good_json_bad_utf8 = tmp_path / "bad_utf8_str.json"
+    good_json_bad_utf8.write_bytes(b'{"last_notified": ["pkg-\xff"]}')
+    assert ctu.previous_notified_updates(str(good_json_bad_utf8)) == ["pkg-\ufffd"]
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_bytes(b"\xff\xfe\xfd")
+    assert ctu.previous_notified_updates(str(corrupt)) is None
+
+    assert ctu.previous_notified_updates("bad\x00path") is None
+
+    valid = tmp_path / "valid.json"
+    valid.write_text('{"last_notified": ["a"]}', encoding="utf-8")
+
+    def raise_recursion(_text: str):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(ctu.json, "loads", raise_recursion)
+    assert ctu.previous_notified_updates(str(valid)) is None
+
+
+def test_declared_pip_packages_handles_invalid_utf8(tmp_path: Path) -> None:
+    req = tmp_path / "requirements.txt"
+    req.write_bytes(b"# \xff comment\nCharset_Normalizer>=3\n\x80\nrequests==2.34\n")
+    assert ctu.declared_pip_packages(req) == {"charset-normalizer", "requests"}
+
+
+@pytest.mark.parametrize(
+    ("host", "resolved"),
+    [
+        ("s24", "-oProxyCommand=id"),
+        ("s24", "--help"),
+        ("-bad", ""),
+        ("s24", "s24 extra"),
+        ("s24", "s24\tfoo"),
+        ("s24", "s24\nnext"),
+        ("s24", "s24\x1b[31m"),
+        ("s24", "s24\x7f"),
+        ("", ""),
+    ],
+)
+def test_ssh_probe_rejects_unsafe_ssh_host(
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    resolved: str,
+) -> None:
+    called: list[object] = []
+
+    def fail_if_called(*args, **kwargs):
+        called.append(args)
+        raise AssertionError("subprocess.run must not be called for invalid ssh_host")
+
+    monkeypatch.setattr(ctu.subprocess, "run", fail_if_called)
+    monkeypatch.setattr(ctu.dev, "resolve_ssh_host", lambda h, conf_path=None: resolved)
+
+    pkgs, pip_only, err = ctu.ssh_probe(host)
+    assert pkgs == []
+    assert pip_only == []
+    assert called == []
+    assert err is not None
+    assert "invalid ssh host" in err
+
+
+def test_ssh_probe_passes_utf8_replace_and_check_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return _Result(0, stdout="Listing...\n")
+
+    monkeypatch.setattr(ctu.subprocess, "run", fake_run)
+    monkeypatch.setattr(ctu.dev, "resolve_ssh_host", lambda h, conf_path=None: h)
+
+    pkgs, pip_only, err = ctu.ssh_probe("s24")
+    assert (pkgs, pip_only, err) == ([], [], None)
+    args = seen["args"]
+    kwargs = seen["kwargs"]
+    assert isinstance(args, list)
+    assert args[0] == "ssh"
+    assert args[-2] == "s24"
+    assert isinstance(kwargs, dict)
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert kwargs["check"] is False
+
+
+def test_ssh_probe_handles_invalid_utf8_from_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    real_run = subprocess.run
+
+    def fake_run(args, **kwargs):
+        script = (
+            "import sys; "
+            "sys.stdout.buffer.write(b'Listing...\\ncurl/stable 2.0 aarch64 [upgradable from: 1.0]\\n\\xff\\n')"
+        )
+        return real_run([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(ctu.subprocess, "run", fake_run)
+    monkeypatch.setattr(ctu.dev, "resolve_ssh_host", lambda h, conf_path=None: h)
+
+    pkgs, pip_only, err = ctu.ssh_probe("s24")
+    assert err is None
+    assert pkgs == [{"name": "curl", "latest": "2.0", "current": "1.0"}]
+    assert pip_only == []
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ctu.subprocess.SubprocessError("bad\x1b[31mmsg"),
+        ValueError("embedded null"),
+        OverflowError("timeout too large"),
+        OSError("ssh missing"),
+    ],
+)
+def test_ssh_probe_catches_subprocess_value_and_overflow_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+) -> None:
+    def raise_exc(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(ctu.subprocess, "run", raise_exc)
+    monkeypatch.setattr(ctu.dev, "resolve_ssh_host", lambda h, conf_path=None: h)
+
+    pkgs, pip_only, err = ctu.ssh_probe("s24")
+    assert pkgs == []
+    assert pip_only == []
+    assert err is not None
+    assert err.startswith("s24: ssh failed:")
+    assert "\x1b" not in err
+
+
+def test_ssh_probe_sanitizes_control_chars_in_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ctu.subprocess,
+        "run",
+        lambda *a, **k: _Result(255, stderr="ok\n\x1b[31mPermission denied\x07"),
+    )
+    monkeypatch.setattr(ctu.dev, "resolve_ssh_host", lambda h, conf_path=None: h)
+
+    pkgs, pip_only, err = ctu.ssh_probe("s24")
+    assert pkgs == []
+    assert pip_only == []
+    assert err == "s24: ssh/apt failed (?[31mPermission denied?)"
+
+
+def test_build_pip_lines_sanitizes_control_characters() -> None:
+    pip_by_host = {"t2e": [{"name": "ev\x1b[31mil", "version": "1.0\r\x07"}]}
+    assert ctu.build_pip_lines(pip_by_host, set()) == ["t2e: pip-only ev?[31mil 1.0??"]
+
+
+@pytest.mark.parametrize("exc", [OSError("devices.conf unreadable"), ValueError("bad\x1bline")])
+def test_main_list_hosts_error_returns_2(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: BaseException,
+) -> None:
+    def fail_hosts(limit=None):
+        raise exc
+
+    called: list[str] = []
+    monkeypatch.setattr(ctu, "list_hosts", fail_hosts)
+    monkeypatch.setattr(ctu, "collect_updates", lambda *a, **k: called.append("collect"))
+    monkeypatch.setattr(ctu, "hermes_notify", lambda *a, **k: called.append("notify"))
+
+    assert ctu.main([]) == 2
+    assert called == []
+    err = capsys.readouterr().err
+    assert "Failed to load hosts:" in err
+    assert "\x1b" not in err
+
+
+def test_dunder_main_keyboard_interrupt_exits_130(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupt(conf_path=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "argv", [str(_MOD)])
+    monkeypatch.setattr(ctu.dev, "iter_devices_conf", interrupt)
+
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_path(str(_MOD), run_name="__main__")
+    assert exc_info.value.code == 130
