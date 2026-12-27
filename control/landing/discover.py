@@ -2,13 +2,15 @@
 """Network service discovery — scans local and Tailscale hosts for HTTP servers.
 
 Updates user-local landing state with reachability and last-seen timestamps.
-Designed to run periodically (via launchd or cron). Never removes entries —
-unreachable services stay in the catalog with reachable=false.
+Designed to run periodically (via launchd or cron). Declared entries remain in
+the catalog with reachable=false when offline; undeclared carried-over entries
+expire after consecutive unreachable probes.
 """
 
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import os
 import re
 import socket
@@ -21,7 +23,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Literal, overload
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -235,7 +237,58 @@ def _probe_url(url: str, public_host: str | None) -> str:
     return f"http://127.0.0.1:{m.group(1)}{m.group(2)}" if m else url
 
 
-def _http_probe(url: str, timeout: float = 3.0, public_host: str | None = None, **_kwargs) -> int | None:
+def _normalize_bind_host(bind_host: str | None) -> str | None:
+    """Return a canonical non-loopback, non-wildcard IP literal, or None."""
+    if not isinstance(bind_host, str):
+        return None
+    raw = bind_host.strip()
+    if not raw:
+        return None
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return None
+    return str(ip)
+
+
+def _probe_urls(url: str, public_host: str | None, bind_host: str | None = None) -> list[str]:
+    """Ordered HTTP probe URLs so tailnet-only local listeners stay reachable."""
+    normalized_bind = _normalize_bind_host(bind_host)
+    if normalized_bind and public_host and url.startswith("http://"):
+        m = re.match(r"http://" + re.escape(public_host) + r":(\d+)((?:/|\?|#|$).*)", url, flags=re.IGNORECASE)
+        if m:
+            host = f"[{normalized_bind}]" if ":" in normalized_bind else normalized_bind
+            return [f"http://{host}:{m.group(1)}{m.group(2)}"]
+    loopback_url = _probe_url(url, public_host)
+    candidates: list[str] = [loopback_url]
+    if url not in candidates:
+        candidates.append(url)
+    return candidates
+
+
+def _tcp_probe_hosts(host: str, public_host: str | None, bind_host: str | None = None) -> list[str]:
+    """Ordered TCP probe hosts so tailnet-only local listeners stay reachable."""
+    if not public_host or host.lower() != public_host.lower():
+        return [host]
+    normalized_bind = _normalize_bind_host(bind_host)
+    if normalized_bind is not None:
+        return [normalized_bind]
+    candidates: list[str] = []
+    for item in ("127.0.0.1", host):
+        if item not in candidates:
+            candidates.append(item)
+    return candidates
+
+
+def _http_probe(
+    url: str,
+    timeout: float = 3.0,
+    public_host: str | None = None,
+    bind_host: str | None = None,
+    **_kwargs,
+) -> int | None:
     """Return HTTP status code (or 200 for open TCP non-HTTP services) or None if unreachable."""
     if url.startswith(("ssh://", "et://", "adb://", "ard://", "tcp://", "launchd://")):
         parts = url.split("://", 1)[1].split("/")[0]
@@ -265,42 +318,62 @@ def _http_probe(url: str, timeout: float = 3.0, public_host: str | None = None, 
         else:
             h, p = parts, 22
 
-        if public_host and public_host in h:
-            h = "127.0.0.1"
-        return 200 if _tcp_probe(h, p, timeout=timeout) else None
-
-    probe_url = _probe_url(url, public_host)
-
-    try:
-        r = subprocess.run(
-            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", str(int(timeout)), probe_url],
-            capture_output=True,
-            text=True,
-            timeout=timeout + 2,
+        return (
+            200
+            if any(_tcp_probe(candidate, p, timeout=timeout) for candidate in _tcp_probe_hosts(h, public_host, bind_host))
+            else None
         )
-        code = r.stdout.strip()
-        return int(code) if code.isdigit() and code != "000" else None
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
+
+    for probe_url in _probe_urls(url, public_host, bind_host):
+        try:
+            r = subprocess.run(
+                [
+                    "curl",
+                    "-s",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    "--connect-timeout",
+                    str(int(timeout)),
+                    probe_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout + 2,
+            )
+            code = r.stdout.strip()
+            if code.isdigit() and code != "000":
+                return int(code)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+    return None
 
 
-def _http_response(url: str, timeout: float = 3.0, public_host: str | None = None) -> tuple[int, str, str] | None:
+def _http_response(
+    url: str,
+    timeout: float = 3.0,
+    public_host: str | None = None,
+    bind_host: str | None = None,
+) -> tuple[int, str, str] | None:
     """Fetch one HTTP response without following redirects.
 
     This deliberately uses only the standard library and never executes page
     JavaScript.  A response body is capped because discovery runs frequently.
     """
-    request = Request(_probe_url(url, public_host), headers={"User-Agent": "stayturgid-landing-discover"})
     opener = build_opener(_NoRedirect())
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            body = response.read(1_048_576).decode("utf-8", errors="replace")
-            return response.status, response.headers.get_content_type(), body
-    except HTTPError as error:
-        body = error.read(1_048_576).decode("utf-8", errors="replace")
-        return error.code, error.headers.get_content_type(), body
-    except (HTTPException, OSError, URLError, ValueError):
-        return None
+    for probe_url in _probe_urls(url, public_host, bind_host):
+        request = Request(probe_url, headers={"User-Agent": "stayturgid-landing-discover"})
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                body = response.read(1_048_576).decode("utf-8", errors="replace")
+                return response.status, response.headers.get_content_type(), body
+        except HTTPError as error:
+            body = error.read(1_048_576).decode("utf-8", errors="replace")
+            return error.code, error.headers.get_content_type(), body
+        except (HTTPException, OSError, URLError, ValueError):
+            continue
+    return None
 
 
 def _is_success_status(status: int, service: Mapping[str, Any]) -> bool:
@@ -319,7 +392,12 @@ def _service_health_config(service: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _validate_html_content(
-    url: str, body: str, service: Mapping[str, Any], timeout: float = 3.0, public_host: str | None = None
+    url: str,
+    body: str,
+    service: Mapping[str, Any],
+    timeout: float = 3.0,
+    public_host: str | None = None,
+    bind_host: str | None = None,
 ) -> list[str]:
     """Return static HTML problems: escaped markup, missing marker, or assets."""
     problems: list[str] = []
@@ -337,25 +415,55 @@ def _validate_html_content(
         problems.append("response HTML could not be parsed")
         return problems
 
+    page_host, page_port = _url_host_port(url)
+    try:
+        page_scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        page_scheme = ""
     for asset in dict.fromkeys(parser.urls):
         asset_url = urljoin(url, asset)
         if asset_url.startswith(("data:", "javascript:", "mailto:", "tel:")):
             continue
-        result = _http_response(asset_url, timeout=timeout, public_host=public_host)
+        extra: dict[str, Any] = {"timeout": timeout, "public_host": public_host}
+        if bind_host is not None:
+            asset_host, asset_port = _url_host_port(asset_url)
+            try:
+                asset_scheme = urlsplit(asset_url).scheme.lower()
+            except ValueError:
+                asset_scheme = ""
+            if (
+                bool(page_scheme)
+                and asset_scheme == page_scheme
+                and asset_host is not None
+                and page_host is not None
+                and asset_host.lower() == page_host.lower()
+                and asset_port == page_port
+            ):
+                extra["bind_host"] = bind_host
+        result = _http_response(asset_url, **extra)
         if result is None or result[0] != 200:
             status = "unreachable" if result is None else f"HTTP {result[0]}"
             problems.append(f"asset {asset_url} returned {status}")
     return problems
 
 
-def _service_health(url: str, service: Mapping[str, Any], *, public_host: str | None = None) -> dict[str, Any]:
+def _service_health(
+    url: str,
+    service: Mapping[str, Any],
+    *,
+    public_host: str | None = None,
+    bind_host: str | None = None,
+) -> dict[str, Any]:
     """Classify a service as healthy, degraded, or unreachable.
 
     ``reachable`` remains a strict successful-response value.  ``health`` is
     separate so a server that answers with HTTP 500 is visibly distinct from
     a host that cannot be reached at all.
     """
-    status = _http_probe(url, public_host=public_host)
+    extra: dict[str, Any] = {"public_host": public_host}
+    if bind_host is not None:
+        extra["bind_host"] = bind_host
+    status = _http_probe(url, **extra)
     if status is None:
         return {"reachable": False, "health": "unreachable"}
 
@@ -368,7 +476,7 @@ def _service_health(url: str, service: Mapping[str, Any], *, public_host: str | 
         result["health"] = "healthy"
         return result
 
-    response = _http_response(url, public_host=public_host)
+    response = _http_response(url, **extra)
     if response is None:
         # The inexpensive status probe succeeded. Do not turn a transient
         # body-fetch failure into a green result, and make it diagnosable.
@@ -379,7 +487,7 @@ def _service_health(url: str, service: Mapping[str, Any], *, public_host: str | 
         result["health"] = "healthy"
         return result
 
-    problems = _validate_html_content(url, body, service, public_host=public_host)
+    problems = _validate_html_content(url, body, service, **extra)
     result.update({"health": "healthy" if not problems else "degraded", "content_ok": not problems})
     if problems:
         result["health_problems"] = problems
@@ -836,7 +944,13 @@ def _scan_localhost(
             continue
         scanned.add(port)
 
-        status = _http_probe(f"http://127.0.0.1:{port}", timeout=2.0)
+        if bind_host in ("*", "0.0.0.0", "::", ""):
+            probe_host = "127.0.0.1"
+        elif ":" in bind_host:
+            probe_host = f"[{bind_host}]"
+        else:
+            probe_host = bind_host
+        status = _http_probe(f"http://{probe_host}:{port}", timeout=2.0)
         if status is not None:
             unregistered = registered_ports is not None and port not in reg_set
             loopback_only = bind_host in LOOPBACK_HOSTS
@@ -909,9 +1023,10 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
                 del known_urls[url_key]
 
     # Add/update known services (site MagicDNS substituted for catalog placeholder)
+    known_services = _known_services_for_site(site_dir)
     catalog_urls: set[str] = set()
     catalog_urls_by_identity: dict[tuple[str | None, str | None], set[str]] = {}
-    for s in _known_services_for_site(site_dir):
+    for s in known_services:
         url = s["url"]
         catalog_urls.add(url)
         catalog_urls_by_identity.setdefault((s.get("label"), s.get("group")), set()).add(url)
@@ -919,6 +1034,8 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
             known_urls[url].update({k: v for k, v in s.items() if k != "url"})
         else:
             known_urls[url] = dict(s)
+
+    declared_urls: set[str] = set(catalog_urls)
 
     # Purge a stale entry for a catalog-tracked service whose URL simply
     # changed between deploys -- e.g. Open WebUI moving from a Caddy
@@ -987,6 +1104,7 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
                 # dead link on the dashboard.
                 host_name = "127.0.0.1" if loopback_only else (public_host if public_host else "localhost")
                 url = f"http://{host_name}:{port}"
+                declared_urls.add(url)
                 fresh_label = _format_service_label(svc_name)
                 if loopback_only:
                     fresh_label += " [loopback-only]"
@@ -1062,6 +1180,7 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
     dashboard_services = load_dashboard_brew_services(site_dir=site_dir)
     for label, formatted_label in dashboard_services.items():
         url = f"launchd://{label}"
+        declared_urls.add(url)
         if url not in known_urls:
             known_urls[url] = {
                 "url": url,
@@ -1088,6 +1207,9 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
             else:
                 known_urls[url].pop("unregistered", None)
     # Discover non-HTTP services (Termux SSH, Wireless ADB) on detected Android devices
+    catalog_device_names = {
+        state._extract_device_name(s) for s in known_services if s.get("group") in ("devices", "android")
+    }
     device_names = {
         state._extract_device_name(s) for s in known_urls.values() if s.get("group") in ("devices", "android")
     }
@@ -1097,6 +1219,9 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
             dev_fqdn = f"{dev_name}.{domain}"
             ssh_url = f"ssh://{dev_fqdn}:8022"
             adb_url = f"adb://{dev_fqdn}:5555"
+            if dev_name in catalog_device_names:
+                declared_urls.add(ssh_url)
+                declared_urls.add(adb_url)
             if ssh_url not in known_urls:
                 known_urls[ssh_url] = {"url": ssh_url, "label": f"{dev_name} Termux SSH", "group": "devices"}
             if adb_url not in known_urls:
@@ -1105,38 +1230,62 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
     # Probe reachability
     hidden = set(existing.get("hidden", []))
     services: list[dict] = []
-    static_urls = {ks["url"] for ks in _known_services_for_site(site_dir)}
+    local_bind_hosts = _load_local_bind_hosts(site_dir=site_dir)
     ordered = sorted(known_urls.items())
     for url, s in ordered:
         s["url"] = url
         for field in ("content_ok", "health_problems"):
             s.pop(field, None)
         s.update(_service_health_config(s))
+
+    def _probe_item(item: tuple[str, dict]) -> dict[str, Any]:
+        item_url, item_svc = item
+        host, port = _url_host_port(item_url)
+        bind_host = (
+            local_bind_hosts.get(port)
+            if public_host and host and host.lower() == public_host.lower() and port is not None
+            else None
+        )
+        if bind_host is not None:
+            return _service_health(item_url, item_svc, public_host=public_host, bind_host=bind_host)
+        return _service_health(item_url, item_svc, public_host=public_host)
+
     # Probe concurrently: each dead host (offline phone, KVM guest) costs a full
     # connect timeout, and serially ~30 of them took 90 s and hung Jobber.
     workers = min(PROBE_WORKERS, max(1, len(ordered)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        probed = list(pool.map(lambda item: _service_health(item[0], item[1], public_host=public_host), ordered))
+        probed = list(pool.map(_probe_item, ordered))
     for (url, s), health in zip(ordered, probed, strict=True):
         s.update(health)
         if health["health"] != "unreachable":
             s["last_seen"] = now
+            s.pop("consecutive_misses", None)
             if url not in hidden:
                 services.append(s)
         else:
-            # Check if this is an auto-discovered unregistered port that is no longer reachable.
-            # Dynamic localhost entries (e.g., ephemeral ports) that are no longer listening are pruned.
-            url_port: int | None
-            try:
-                url_port = int(url.rsplit(":", 1)[-1]) if ":" in url else None
-            except ValueError:
-                url_port = None
-            is_registered_port = registered is not None and url_port is not None and url_port in registered
-            is_static = url in static_urls or is_registered_port
-
-            if not is_static and (s.get("unregistered") or url.startswith("http://localhost:")):
-                # Prune unreachable dynamic/ephemeral ports
-                continue
+            is_declared = url in declared_urls
+            if is_declared:
+                s.pop("consecutive_misses", None)
+            else:
+                if s.get("unregistered") or url.startswith("http://localhost:"):
+                    # Prune unreachable dynamic/ephemeral ports immediately
+                    continue
+                if s.get("group") in EXPECTED_OFFLINE_GROUPS:
+                    # Sleeping phones/devices are expected to go offline across
+                    # many consecutive scans; do not expire them on the short
+                    # undeclared threshold.
+                    s.pop("consecutive_misses", None)
+                else:
+                    raw_misses = s.get("consecutive_misses", 0)
+                    prev_misses = (
+                        raw_misses
+                        if isinstance(raw_misses, int) and not isinstance(raw_misses, bool) and raw_misses >= 0
+                        else 0
+                    )
+                    misses = prev_misses + 1
+                    if misses >= STALE_MISS_THRESHOLD:
+                        continue
+                    s["consecutive_misses"] = misses
 
             if url not in hidden:
                 services.append(s)
@@ -1157,9 +1306,40 @@ def discover(environ: Mapping[str, str] | None = None) -> dict:
 
 
 PROBE_WORKERS = 16
+STALE_MISS_THRESHOLD = 3
 # Registry host whose listeners this machine must be running.
 LOCAL_REGISTRY_HOST = "mac"
 EXPECTED_OFFLINE_GROUPS = {"devices", "android"}
+
+
+def _url_host_port(url: str) -> tuple[str | None, int | None]:
+    if "://" not in url:
+        return None, None
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None, None
+    return parsed.hostname, port
+
+
+def _load_local_bind_hosts(registry_path: Path | None = None, *, site_dir: Path | None = None) -> dict[int, str]:
+    """Return ``port -> bind address`` for non-loopback, non-wildcard Mac registry ports."""
+    doc = _load_registry_doc(registry_path, site_dir)
+    hosts = doc.get("hosts") if isinstance(doc, dict) else None
+    host = hosts.get(LOCAL_REGISTRY_HOST) if isinstance(hosts, dict) else None
+    entries = host.get("ports") if isinstance(host, dict) else None
+    out: dict[int, str] = {}
+    for e in entries if isinstance(entries, list) else []:
+        if not isinstance(e, dict):
+            continue
+        port = e.get("port")
+        if type(port) is not int or not (1 <= port <= 65535):
+            continue
+        bind = _normalize_bind_host(e.get("bind"))
+        if bind is not None:
+            out[port] = bind
+    return out
 
 
 def load_must_be_up_ports(registry_path: Path | None = None, *, site_dir: Path | None = None) -> dict[int, str]:
