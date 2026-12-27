@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
@@ -288,6 +289,10 @@ def test_validate_apk_path_and_dir() -> None:
     )
     for bad in (
         "",
+        "/",
+        "/.apk",
+        "/data/app/.apk",
+        "/data/app/base.apk/",
         "relative/base.apk",
         "/data/app/../base.apk",
         "/data/app//base.apk",
@@ -300,6 +305,44 @@ def test_validate_apk_path_and_dir() -> None:
     ):
         with pytest.raises(ValueError):
             mod._validate_apk_path(bad)
+    for bad_dir in (
+        "",
+        "/",
+        "/data/app/",
+        "relative/dir",
+        "/data/app/../dir",
+        "/data/app//dir",
+        "/data/app/foo;id",
+        "'/data/app/foo'bar'",
+    ):
+        with pytest.raises(ValueError):
+            mod._validate_apk_dir(bad_dir)
+
+
+def test_validate_apk_path_and_dir_linear_on_adversarial_input() -> None:
+    adversarial = "/+/" + "+/" * 500
+    in_bounds = "/+/" + "+/" * 200
+    start = time.monotonic()
+    with pytest.raises(ValueError):
+        mod._validate_apk_path(adversarial)
+    with pytest.raises(ValueError):
+        mod._validate_apk_dir(adversarial)
+    with pytest.raises(ValueError):
+        mod._validate_apk_components(adversarial, "apk path", require_apk_suffix=True)
+    with pytest.raises(ValueError):
+        mod._validate_apk_components(adversarial, "apk dir", require_apk_suffix=False)
+    mod._validate_apk_components(adversarial + "base.apk", "apk path", require_apk_suffix=True)
+    mod._validate_apk_components(adversarial + "dir", "apk dir", require_apk_suffix=False)
+    with pytest.raises(ValueError):
+        mod._validate_apk_components(adversarial + "base.txt", "apk path", require_apk_suffix=True)
+    with pytest.raises(ValueError):
+        mod._validate_apk_path(in_bounds)
+    with pytest.raises(ValueError):
+        mod._validate_apk_dir(in_bounds)
+    assert mod._validate_apk_path(in_bounds + "base.apk") == in_bounds + "base.apk"
+    assert mod._validate_apk_dir(in_bounds + "dir") == in_bounds + "dir"
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.1, f"adversarial APK validation took {elapsed:.3f}s"
 
 
 def test_extract_package_uid_exact_match_and_bounds() -> None:

@@ -120,8 +120,7 @@ _MDNS_DEVICE_RE = re.compile(
     r"^adb-[A-Za-z0-9._-]{1,128}(?: \([0-9]{1,6}\))?\._adb-tls-(?:connect|pairing)\._tcp(?:\.local)?\.?$"
 )
 _ANDROID_IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
-_APK_PATH_RE = re.compile(r"^/[A-Za-z0-9._/~=+@-]+(?:/[A-Za-z0-9._/~=+@-]+)*\.apk$")
-_APK_DIR_RE = re.compile(r"^/[A-Za-z0-9._/~=+@-]+(?:/[A-Za-z0-9._/~=+@-]+)*$")
+_APK_SEGMENT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~=+@-")
 _TIMEOUT_ARG_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 
 
@@ -243,15 +242,26 @@ def _validate_permission(permission: Any) -> str:
     return _validate_android_identifier(permission, "permission", MAX_PERMISSION_LENGTH)
 
 
+def _validate_apk_components(value: str, label: str, *, require_apk_suffix: bool = False) -> None:
+    """Validate an absolute APK file or directory path in linear time with no regex backtracking."""
+    if not value.startswith("/"):
+        raise ValueError("%s contains disallowed characters" % label)
+    segments = value[1:].split("/")
+    if any(not seg or seg == ".." for seg in segments):
+        raise ValueError("%s contains unsafe path segments" % label)
+    for seg in segments:
+        if any(ch not in _APK_SEGMENT_CHARS for ch in seg):
+            raise ValueError("%s contains disallowed characters" % label)
+    if require_apk_suffix and (not segments[-1].endswith(".apk") or len(segments[-1]) <= 4):
+        raise ValueError("%s contains disallowed characters" % label)
+
+
 def _validate_apk_path(path: Any) -> str:
     if type(path) is not str:
         raise ValueError("apk path must be a string")
     if not path or len(path) > MAX_APK_PATH_LENGTH or _contains_unsafe_control(path):
         raise ValueError("apk path is invalid")
-    if ".." in path.split("/") or "//" in path:
-        raise ValueError("apk path contains unsafe path segments")
-    if not _APK_PATH_RE.fullmatch(path):
-        raise ValueError("apk path contains disallowed characters")
+    _validate_apk_components(path, "apk path", require_apk_suffix=True)
     return path
 
 
@@ -265,10 +275,7 @@ def _validate_apk_dir(apkdir: str) -> str:
             raise ValueError("apk dir has unsafe quoting")
     if not candidate or len(candidate) > MAX_APK_PATH_LENGTH or _contains_unsafe_control(candidate):
         raise ValueError("apk dir is invalid")
-    if ".." in candidate.split("/") or "//" in candidate:
-        raise ValueError("apk dir contains unsafe path segments")
-    if not _APK_DIR_RE.fullmatch(candidate):
-        raise ValueError("apk dir contains disallowed characters")
+    _validate_apk_components(candidate, "apk dir", require_apk_suffix=False)
     return candidate
 
 
