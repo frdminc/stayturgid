@@ -1,11 +1,15 @@
 """Unit tests for android_apk module."""
 
+import fcntl
 import json
 import os
+import stat
 import sys
 import zipfile
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -611,8 +615,8 @@ def _helper_tree(tmp_path, monkeypatch):
     helper = root / "control" / "bin" / "fetch_asset.py"
     helper.parent.mkdir(parents=True)
     helper.write_text("#!/usr/bin/env python3\n")
-    monkeypatch.setenv("STAYTURGID_REPO_ROOT", str(root))
-    monkeypatch.setenv("STAYTURGID_FETCH_SSH_HOST", "vps-primary")
+    monkeypatch.setitem(os.environ, "STAYTURGID_REPO_ROOT", str(root))
+    monkeypatch.setitem(os.environ, "STAYTURGID_FETCH_SSH_HOST", "vps-primary")
     monkeypatch.setattr(mod, "APK_CACHE_DIR", str(tmp_path / "cache"))
     return helper
 
@@ -638,7 +642,7 @@ def test_download_gh_release_uses_the_fetch_helper_when_configured(tmp_path, mon
     module = FakeDownloadModule(tmp_path, run)
     path = mod.download_gh_release(module, "o/r", "app-*.apk", "v1")
     assert path.endswith("app-1.apk")
-    assert open(path, "rb").read() == b"PK"
+    assert Path(path).read_bytes() == b"PK"
     assert not [c for c in module.calls if tool(c, "aria2c")]
     assert not [c for c in module.calls if tool(c, "gh") and "download" in c]
 
@@ -1599,3 +1603,499 @@ def test_select_gh_release_takes_the_highest_tag_number_not_the_first_listed():
     releases = [_rel("agent-r105", None, None), _rel("agent-r120", None, None), _rel("agent-r99", None, None)]
     assert mod.select_gh_release(releases, tag_prefix="agent-r")["tag_name"] == "agent-r120"
     assert mod.select_gh_release([_rel("agent-r\u0661\u0660\u0661", None, None)], tag_prefix="agent-r") is None
+
+
+# --- Hardening: sanitizer, I/O/cache/JSON/locks, validation, run_command ---
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _StubModule:
+    def __init__(
+        self,
+        tmpdir: Path,
+        params: dict[str, Any] | None = None,
+        run_fn: Any = None,
+    ) -> None:
+        self.tmpdir = str(tmpdir)
+        self.params: dict[str, Any] = dict(params or {})
+        self.warnings: list[str] = []
+        self.failed_msgs: list[str] = []
+        self._run_fn = run_fn
+
+    def get_bin_path(self, name: str, required: bool = False) -> str:
+        return "/usr/bin/" + name
+
+    def run_command(self, cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if self._run_fn is not None:
+            return self._run_fn(cmd, **kwargs)
+        return (0, "", "")
+
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
+
+    def fail_json(self, **kw: Any) -> None:
+        self.failed_msgs.append(str(kw.get("msg", "")))
+        raise RuntimeError(kw.get("msg", ""))
+
+
+def test_sanitize_diagnostic_delegates_to_shared_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ansible_collections.stayturgid.android_common.plugins.module_utils import diag_redact
+
+    assert mod._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+    assert mod._REDACTED == diag_redact.REDACTED
+
+    calls: list[tuple[Any, int | None, bool]] = []
+
+    def fake_sanitize(value: Any, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "delegated-ok"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", fake_sanitize)
+    assert mod._sanitize_diagnostic("raw input", max_len=123) == "delegated-ok"
+    assert calls == [("raw input", 123, True)]
+
+
+def test_sanitize_diagnostic_module_smoke_and_truncation() -> None:
+    from ansible_collections.stayturgid.android_common.plugins.module_utils import diag_redact
+
+    low = "aaaa1111"
+    curl_bin = _join("cu", "rl")
+    short_u = _join("-", "u")
+    long_u = _join("--", "user")
+    creds = _join("alice", ":", low)
+
+    for raw in (
+        _join(curl_bin, " ", short_u, " ", creds, " https://example.com/"),
+        _join(curl_bin, " ", long_u, " ", creds, " https://example.com/"),
+        _join("Bear", "er ", low, " https://example.com/"),
+    ):
+        once = mod._sanitize_diagnostic(raw)
+        assert low not in once, f"leaked {low!r} in {once!r}"
+        tokens = once.split()
+        assert tokens, f"empty sanitized output from {raw!r}"
+        parsed = urlsplit(tokens[-1])
+        assert (parsed.scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment) == (
+            "https",
+            "example.com",
+            "/",
+            "",
+            "",
+        ), f"dropped URL in {once!r}"
+        assert mod._sanitize_diagnostic(once) == once
+
+    benign = "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]"
+    assert mod._sanitize_diagnostic(benign) == benign
+
+    # Truncation must never leave a partial redaction marker.
+    tag = diag_redact.REDACTED
+    assert mod._sanitize_diagnostic(_join("abc ", tag, " xyz"), max_len=10) == "abc ..."
+    assert mod._sanitize_diagnostic(_join("abc ", tag, " xyz"), max_len=14) == "abc ..."
+    assert mod._sanitize_diagnostic(tag, max_len=5) == "..."
+
+
+def test_safe_json_loads_rejects_depth_size_nan_and_surrogates() -> None:
+    deep = "[" * (mod.MAX_JSON_DEPTH + 1) + "]" * (mod.MAX_JSON_DEPTH + 1)
+    with pytest.raises(ValueError, match="depth"):
+        mod._safe_json_loads(deep)
+    with pytest.raises(ValueError, match="size"):
+        mod._safe_json_loads('{"a": "b"}', max_bytes=4)
+    with pytest.raises(ValueError, match="disallowed JSON constant"):
+        mod._safe_json_loads('{"x": NaN}')
+    with pytest.raises(ValueError, match="disallowed JSON constant"):
+        mod._safe_json_loads('{"x": Infinity}')
+    with pytest.raises(ValueError, match="surrogate"):
+        mod._safe_json_loads('{"x": "\\uD800"}')
+
+
+def test_memory_and_cache_reject_symlinks_and_hardlinks_and_write_0600(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(mod, "APK_CACHE_DIR", str(cache))
+    payload = b"PK-hardened"
+    digest = sha256(payload).hexdigest()
+
+    mod._remember_gh_release("o/r", "app.apk", "v1", digest)
+    mem_path = Path(mod._gh_memory_path("o/r", "app.apk"))
+    assert stat.S_IMODE(mem_path.stat().st_mode) == 0o600
+    assert mod._read_gh_memory("o/r", "app.apk") == ("v1", digest)
+
+    # Hardlinked memory file is refused.
+    mem_hardlink = tmp_path / "mem-hardlink.json"
+    os.link(mem_path, mem_hardlink)
+    assert mod._read_gh_memory("o/r", "app.apk") is None
+    mem_hardlink.unlink()
+
+    # Symlinked memory file is refused.
+    real_mem = tmp_path / "real-mem.json"
+    mem_path.replace(real_mem)
+    mem_path.symlink_to(real_mem)
+    assert mod._read_gh_memory("o/r", "app.apk") is None
+    mem_path.unlink()
+
+    # Hardlinked and symlinked cache APK files are refused.
+    cached_apk = cache / (digest + ".apk")
+    cached_apk.write_bytes(payload)
+    assert mod._cached_apk_ok(digest) is True
+    apk_hardlink = tmp_path / "apk-hardlink.apk"
+    os.link(cached_apk, apk_hardlink)
+    assert mod._cached_apk_ok(digest) is False
+    apk_hardlink.unlink()
+    real_apk = tmp_path / "real.apk"
+    cached_apk.replace(real_apk)
+    cached_apk.symlink_to(real_apk)
+    assert mod._cached_apk_ok(digest) is False
+    cached_apk.unlink()
+
+    # Symlinked lock file fails closed in _verified_cached_download.
+    lock_target = tmp_path / "target.lock"
+    lock_target.write_bytes(b"")
+    (cache / (digest + ".apk.lock")).symlink_to(lock_target)
+    stub = _StubModule(tmp_path / "mod", params={"checksum": digest})
+    with pytest.raises(RuntimeError, match="APK cache error"):
+        mod.cached_download(stub, lambda: str(real_apk))
+    (cache / (digest + ".apk.lock")).unlink()
+
+    # flock OSError fails closed.
+    def fail_flock(fd: int, op: int) -> None:
+        if op & fcntl.LOCK_EX:
+            raise OSError("lock unavailable")
+
+    monkeypatch.setattr(mod.fcntl, "flock", fail_flock)
+    with pytest.raises(RuntimeError, match="APK cache error"):
+        mod.cached_download(stub, lambda: str(real_apk))
+
+
+def test_safe_json_loads_rejects_duplicate_keys_and_oversized_ints() -> None:
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        mod._safe_json_loads('{"a": 1, "a": 2}')
+
+    ok_int = "9" * mod.MAX_JSON_INT_DIGITS
+    assert mod._safe_json_loads('{"n": ' + ok_int + "}") == {"n": int(ok_int)}
+
+    too_big = "9" * (mod.MAX_JSON_INT_DIGITS + 1)
+    with pytest.raises(ValueError, match="digits"):
+        mod._safe_json_loads('{"n": ' + too_big + "}")
+    with pytest.raises(ValueError, match="digits"):
+        mod._safe_json_loads('{"n": -' + too_big + "}")
+
+
+def test_open_lock_file_checks_uid_timeout_and_inode_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock_path = tmp_path / "apk.lock"
+    # Wrong owner uid fails closed.
+    monkeypatch.setattr(mod.os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(OSError, match="owner mismatch"):
+        mod._open_lock_file(str(lock_path), timeout=0.5)
+    monkeypatch.setattr(mod.os, "geteuid", os.getuid)
+
+    # Contended flock times out without blocking indefinitely.
+    holder = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(mod, "_now", lambda: clock["t"])
+        monkeypatch.setattr(mod, "_sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+        with pytest.raises(TimeoutError, match="timed out acquiring lock file"):
+            mod._open_lock_file(str(lock_path), timeout=0.1)
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    # Post-flock inode swap triggers bounded retry and succeeds on the new inode.
+    real_lstat = os.lstat
+    swapped = {"done": False}
+
+    def swap_once(path: Any) -> Any:
+        if str(path) == str(lock_path) and not swapped["done"]:
+            swapped["done"] = True
+            replacement = tmp_path / "replacement.lock"
+            replacement.write_bytes(b"")
+            os.replace(replacement, lock_path)
+        return real_lstat(path)
+
+    monkeypatch.setattr(mod.os, "lstat", swap_once)
+    fd = mod._open_lock_file(str(lock_path), timeout=1.0)
+    try:
+        assert swapped["done"] is True
+        assert os.fstat(fd).st_ino == real_lstat(lock_path).st_ino
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    # Continuous inode churn exhausts bounded retries.
+    def always_swap(path: Any) -> Any:
+        if str(path) == str(lock_path):
+            replacement = tmp_path / "churn.lock"
+            replacement.write_bytes(b"")
+            os.replace(replacement, lock_path)
+        return real_lstat(path)
+
+    monkeypatch.setattr(mod.os, "lstat", always_swap)
+    with pytest.raises(OSError, match="changed too many times"):
+        mod._open_lock_file(str(lock_path), timeout=1.0, max_retries=3)
+
+
+def test_cache_lock_timeout_and_waiter_outlasts_download_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headroom = 60.0 + (2.0 * mod.DEFAULT_FAST_TIMEOUT) + mod._LOCK_TIMEOUT_SECONDS
+    assert mod._cache_lock_timeout(_StubModule(tmp_path, params={})) == mod._LOCK_TIMEOUT_SECONDS
+    assert (
+        mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": True})) == mod._LOCK_TIMEOUT_SECONDS
+    )
+    assert mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": 0})) == mod._LOCK_TIMEOUT_SECONDS
+    assert mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": 1800})) == 1800.0 + headroom
+    assert (
+        mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": 180, "install_timeout": 600}))
+        == 600.0 + headroom
+    )
+    assert (
+        mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": mod.MAX_TIMEOUT_SECONDS + 500}))
+        == float(mod.MAX_TIMEOUT_SECONDS) + headroom
+    )
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(mod, "APK_CACHE_DIR", str(cache))
+    monkeypatch.setattr(mod, "_LOCK_POLL_SECONDS", 5.0)
+    payload = b"PK-downloaded-by-peer"
+    digest = sha256(payload).hexdigest()
+    lock_path = cache / (digest + ".apk.lock")
+    cached_apk = cache / (digest + ".apk")
+
+    holder = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    state: dict[str, Any] = {"t": 0.0, "released": False}
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(mod, "_now", lambda: state["t"])
+
+        def advance_and_release(secs: float) -> None:
+            state["t"] += secs
+            if state["t"] >= 120.0 and not state["released"]:
+                cached_apk.write_bytes(payload)
+                os.chmod(cached_apk, 0o600)
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                state["released"] = True
+
+        monkeypatch.setattr(mod, "_sleep", advance_and_release)
+        stub = _StubModule(
+            tmp_path / "waiter",
+            params={"checksum": digest, "download_timeout": 1800, "install_timeout": 180},
+        )
+        (tmp_path / "waiter").mkdir(mode=0o700)
+        copy, code = mod._verified_cached_download(
+            stub,
+            lambda: (_ for _ in ()).throw(AssertionError("fetch should not run after cache hit")),
+            tag_code=None,
+        )
+        assert state["released"] is True
+        assert state["t"] >= 120.0
+        assert code is None
+        assert Path(copy).read_bytes() == payload
+    finally:
+        if not state["released"]:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    # A lock held beyond the derived download/verification budget still fails closed.
+    holder2 = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    clock = {"t": 0.0}
+    try:
+        fcntl.flock(holder2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(mod, "_now", lambda: clock["t"])
+        monkeypatch.setattr(mod, "_sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+        stub_short = _StubModule(
+            tmp_path / "waiter2",
+            params={"checksum": digest, "download_timeout": 60, "install_timeout": 60},
+        )
+        (tmp_path / "waiter2").mkdir(mode=0o700)
+        with pytest.raises(RuntimeError, match="APK cache error: timed out acquiring lock file"):
+            mod._verified_cached_download(stub_short, lambda: "", tag_code=None)
+        assert clock["t"] >= 60.0 + headroom
+    finally:
+        fcntl.flock(holder2, fcntl.LOCK_UN)
+        os.close(holder2)
+
+
+def test_apk_path_symlink_rejected(mocker: Any, tmp_path: Path) -> None:
+    real_apk = tmp_path / "real.apk"
+    real_apk.write_bytes(b"PK")
+    link_apk = tmp_path / "link.apk"
+    link_apk.symlink_to(real_apk)
+    out = run_module(
+        mocker,
+        {"device": "dev", "package": "com.example.app", "apk_path": str(link_apk), "connect": False},
+    )
+    assert out["failed"] is True
+    assert "apk_path not found" in out["msg"]
+
+
+def test_download_url_rejects_non_http_and_sanitizes_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = _StubModule(tmp_path)
+    with pytest.raises(RuntimeError, match="invalid download url"):
+        mod.download_url(stub, "file:///etc/passwd")
+
+    secret = _join("CANARY", "_URL99")
+    bad_url = _join("https://user:", secret, "@example.invalid/app.apk?tok", "en=", secret)
+    monkeypatch.setattr(mod, "fetch_url", lambda m, u: (None, {"status": 403}))
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.download_url(stub, bad_url)
+    assert secret not in str(exc_info.value)
+
+
+def test_gh_asset_rejects_traversal_and_non_https_url(tmp_path: Path) -> None:
+    bad_assets = json.dumps({"assets": [{"name": "../evil.apk", "url": "https://example.invalid/evil.apk"}]})
+    stub = _StubModule(tmp_path, run_fn=lambda cmd, **kw: (0, bad_assets, ""))
+    assert mod.gh_asset(stub, "/usr/bin/gh", "o/r", "v1", "*.apk") is None
+
+    http_assets = json.dumps({"assets": [{"name": "app.apk", "url": "http://example.invalid/app.apk"}]})
+    stub_http = _StubModule(tmp_path, run_fn=lambda cmd, **kw: (0, http_assets, ""))
+    assert mod.gh_asset(stub_http, "/usr/bin/gh", "o/r", "v1", "*.apk") is None
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_msg"),
+    [
+        ({"device": "-flag"}, "invalid device identifier"),
+        ({"device": "dev;id"}, "invalid device identifier"),
+        ({"device": "dev\n"}, "invalid device identifier"),
+        ({"package": "../evil"}, "invalid package identifier"),
+        ({"package": "com.example\u202e.app"}, "invalid package identifier"),
+        ({"gh_repo": "owner/../repo"}, "invalid gh_repo: expected owner/repo"),
+        ({"gh_pattern": "../x.apk"}, "invalid gh_pattern"),
+        ({"gh_tag": "--help"}, "invalid gh_tag"),
+        ({"version_name": ""}, "invalid version_name"),
+        ({"version_name": "   "}, "invalid version_name"),
+        ({"version_name": "1.0\n2"}, "invalid version_name"),
+        ({"version_name": "1.0\u202e"}, "invalid version_name"),
+        ({"version_name": "x" * (mod.MAX_VERSION_NAME_LEN + 1)}, "invalid version_name"),
+        ({"checksum": "not-a-hash"}, "invalid checksum: expected 64-character hex SHA-256"),
+        ({"signer_sha256": "xyz"}, "signer_sha256 must be a 64-character hex SHA-256"),
+        ({"installer": "-bad"}, "invalid installer package identifier"),
+        ({"required_apk_entry": "../secret", "signer_sha256": SIGNER}, "invalid required_apk_entry"),
+        ({"install_user": "0;id"}, "invalid install_user"),
+        ({"install_timeout": 0}, "install_timeout must be an integer between 1 and"),
+        ({"download_timeout": 999999}, "download_timeout must be an integer between 1 and"),
+    ],
+)
+def test_main_rejects_invalid_params(mocker: Any, tmp_path: Path, override: dict[str, Any], expected_msg: str) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    args: dict[str, Any] = {
+        "device": "dev",
+        "package": "com.example.app",
+        "connect": False,
+    }
+    if "gh_repo" not in override and "url" not in override:
+        args["apk_path"] = str(apk)
+    args.update(override)
+    out = run_module(mocker, args)
+    assert out["failed"] is True
+    assert expected_msg in out["msg"]
+
+
+@pytest.mark.parametrize("version_name", ["1.0 (42)", "1.0;id", "2.0-rc1 [nightly]", "x" * mod.MAX_VERSION_NAME_LEN])
+def test_validate_module_params_accepts_freeform_version_name(tmp_path: Path, version_name: str) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    stub = _StubModule(
+        tmp_path,
+        params={
+            "device": "dev",
+            "package": "com.example.app",
+            "apk_path": str(apk),
+            "version_name": version_name,
+            "extra_args": [],
+            "install_user": "0",
+            "work_profile_user": "10",
+            "install_timeout": 180,
+            "download_timeout": 1800,
+            "detached_timeout": 300,
+        },
+    )
+    assert mod._validate_module_params(stub) is True
+
+
+def test_run_command_wrapper_enforces_safe_flags_and_fail_closed(tmp_path: Path) -> None:
+    seen_kw: list[dict[str, Any]] = []
+    secret = _join("CANARY", "_EXC42")
+
+    def ok_run(cmd: Any, **kw: Any) -> tuple[int, str, str]:
+        seen_kw.append(dict(kw))
+        return (0, "ok", "")
+
+    stub = _StubModule(tmp_path, run_fn=ok_run)
+    assert mod._invoke_run_command(stub, ["echo", "hi"]) == (0, "ok", "")
+    assert seen_kw[0]["use_unsafe_shell"] is False
+    assert seen_kw[0]["expand_user_and_vars"] is False
+
+    def raise_os(cmd: Any, **kw: Any) -> tuple[int, str, str]:
+        raise OSError(_join("Bear", "er ", secret))
+
+    stub_exc = _StubModule(tmp_path, run_fn=raise_os)
+    with pytest.raises(RuntimeError) as exc_info:
+        mod._invoke_run_command(stub_exc, ["adb"])
+    assert secret not in str(exc_info.value)
+
+    stub_bad = _StubModule(tmp_path, run_fn=lambda cmd, **kw: (True, "x", "y"))
+    with pytest.raises(RuntimeError, match="invalid result"):
+        mod._invoke_run_command(stub_bad, ["adb"])
+
+
+def test_resign_apk_sanitizes_stderr(tmp_path: Path) -> None:
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    apksigner = sdk / "apksigner"
+    apksigner.write_text("#!/bin/sh\n")
+    ks = tmp_path / "debug.keystore"
+    ks.write_bytes(b"ks")
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    secret = _join("CANARY", "_KS77")
+    err_text = _join("failed: --ks-p", "ass pass:", secret)
+    stub = _StubModule(
+        tmp_path,
+        params={
+            "apksigner_bin": str(apksigner),
+            "keystore": str(ks),
+            "keystore_pass": secret,
+            "key_alias": "androiddebugkey",
+        },
+        run_fn=lambda cmd, **kw: (1, "", err_text),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.resign_apk(stub, str(apk))
+    assert "apksigner sign failed" in str(exc_info.value)
+    assert secret not in str(exc_info.value)
+
+
+def test_verify_signer_and_package_uses_timeout_and_sanitizes_err(tmp_path: Path) -> None:
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    for name in ("apksigner", "aapt2"):
+        (sdk / name).write_text("#!/bin/sh\n")
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    secret = _join("sample", "val88")
+    seen_cmds: list[Any] = []
+
+    def fail_verify(cmd: Any, **kw: Any) -> tuple[int, str, str]:
+        seen_cmds.append(cmd)
+        return (1, "", _join("X-Api", "-Key: ", secret))
+
+    stub = _StubModule(
+        tmp_path,
+        params={
+            "signer_sha256": SIGNER,
+            "apksigner_bin": str(sdk / "apksigner"),
+            "package": "com.example.app",
+        },
+        run_fn=fail_verify,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.verify_signer_and_package(stub, str(apk))
+    assert seen_cmds[0][:2] == ["/usr/bin/timeout", str(mod.DEFAULT_FAST_TIMEOUT)]
+    assert secret not in str(exc_info.value)

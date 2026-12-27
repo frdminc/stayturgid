@@ -7,6 +7,7 @@ Usage: deploy_termux.py <oneui-device|fireos-device|stock-android-device|host>
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLAYBOOK = REPO_ROOT / "ansible" / "playbooks" / "fleet" / "termux-userland.yml"
 REQUIREMENTS = REPO_ROOT / "ansible" / "requirements.yml"
+DEFAULT_ANSIBLE_TIMEOUT_SECONDS = 1800
 # IdentityAgent=none + IdentitiesOnly=yes: never reach the 1Password agent (Touch ID prompt
 # for unrelated keys, e.g. vps-primary, t2e 2026-10-17); bare-IP/localhost targets match no Host block.
 SSH_OPTS = [
@@ -43,16 +45,30 @@ from ansible_context import (
 from secretspec_exec import secretspec_run
 
 
+def _ansible_timeout() -> int:
+    raw = os.environ.get("STAYTURGID_ANSIBLE_TIMEOUT", str(DEFAULT_ANSIBLE_TIMEOUT_SECONDS))
+    try:
+        value = int(raw)
+        return value if value > 0 else DEFAULT_ANSIBLE_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_ANSIBLE_TIMEOUT_SECONDS
+
+
 def ssh_target(host: str) -> str:
     return ac.resolve_ssh(host) or host
 
 
 def verify_ssh(target: str) -> bool:
-    result = subprocess.run(
-        ["ssh"] + SSH_OPTS + [target, "echo termux_ssh_ok"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["ssh"] + SSH_OPTS + [target, "echo termux_ssh_ok"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     return result.returncode == 0 and "termux_ssh_ok" in (result.stdout or "")
 
 
@@ -101,9 +117,11 @@ def main(argv: list[str] | None = None) -> int:
         check=True,
         stdout=subprocess.DEVNULL,
         cwd=REPO_ROOT,
+        timeout=300,
     )
 
-    rc = subprocess.run(
+    timeout = _ansible_timeout()
+    rc = boot.run_in_process_group(
         secretspec_run(
             "ansible-playbook",
             str(PLAYBOOK),
@@ -112,7 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
         env=resolved_env(REPO_ROOT),
         cwd=REPO_ROOT,
-    ).returncode
+        timeout=timeout,
+        label="ansible-playbook",
+    )
     if rc == 0:
         print(f"Done. Verify: ssh {target} '~/.stayturgid/bin/stayturgid_repair.py'")
     return rc
@@ -127,6 +147,9 @@ if __name__ == "__main__":
     except AnsibleConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
+    except subprocess.TimeoutExpired as exc:
+        print(f"ERROR: command timed out after {exc.timeout}s", file=sys.stderr)
+        sys.exit(124)
     except subprocess.CalledProcessError as exc:
         print(f"ERROR: command failed: {exc}", file=sys.stderr)
         sys.exit(exc.returncode or 1)

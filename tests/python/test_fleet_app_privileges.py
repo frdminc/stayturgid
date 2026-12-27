@@ -209,3 +209,66 @@ def test_shizuku_role_reconciles_background_execution_policy():
     assert "package: moe.shizuku.privileged.api" in task_file
     assert "battery_unrestricted: true" in task_file
     assert "af.shizuku.manager.receiver.HeadlessStartStopReceiver" in task_file
+
+
+def _load_harden_fleet_apps():
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("harden_fleet_apps", repo_root / "control/bin/harden_fleet_apps.py")
+    assert spec and spec.loader
+    hfa = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hfa)
+    return hfa
+
+
+@pytest.mark.parametrize("timeout_mode", ["exception", "rc124"])
+def test_harden_fleet_apps_exits_124_on_package_probe_timeout(monkeypatch, capsys, timeout_mode):
+    import subprocess
+
+    hfa = _load_harden_fleet_apps()
+    monkeypatch.setattr(hfa.dev, "resolve_adb", lambda _alias: "100.0.0.11:5555")
+    monkeypatch.setattr(hfa.dev, "adb_bin", lambda: "adb")
+    monkeypatch.setattr(hfa, "load_profiles", lambda: [{"package": "com.termux", "battery_unrestricted": True}])
+
+    def fake_subproc_run(cmd, **kw):
+        joined = " ".join(cmd)
+        if "connect" in joined:
+            if timeout_mode == "exception":
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 15))
+            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+        if "pm list packages" in joined:
+            if timeout_mode == "exception":
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 60))
+            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(hfa.subprocess, "run", fake_subproc_run)
+
+    rc = hfa.main(["oneui-device"])
+    assert rc == 124
+    err = capsys.readouterr().err
+    assert "package state unknown" in err
+
+
+@pytest.mark.parametrize("connect_mode", ["exception", "rc124"])
+def test_harden_fleet_apps_keeps_adb_connect_timeout_best_effort(monkeypatch, connect_mode):
+    import subprocess
+
+    hfa = _load_harden_fleet_apps()
+    monkeypatch.setattr(hfa.dev, "resolve_adb", lambda _alias: "100.0.0.11:5555")
+    monkeypatch.setattr(hfa.dev, "adb_bin", lambda: "adb")
+    monkeypatch.setattr(hfa, "load_profiles", lambda: [{"package": "com.missing", "battery_unrestricted": True}])
+
+    def fake_subproc_run(cmd, **kw):
+        joined = " ".join(cmd)
+        if "connect" in joined:
+            if connect_mode == "exception":
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 15))
+            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
+        if "pm list packages" in joined:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(hfa.subprocess, "run", fake_subproc_run)
+    assert hfa.main(["oneui-device"]) == 0
