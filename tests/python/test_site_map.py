@@ -557,6 +557,23 @@ def test_strict_yaml_rejects_bombs_depth_and_node_caps(tmp_path: Path) -> None:
         sm.load_site_map(site_dir=site, product_root=product, map_path=chain_file)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "contract_version: 1\n\x00\n",
+        "contract_version: 1\n\x07\n",
+        "contract_version: 1\n\x1b\n",
+    ],
+)
+def test_strict_yaml_wraps_loader_init_reader_error(tmp_path: Path, body: str) -> None:
+    site, product = _make_site(tmp_path)
+    map_file = tmp_path / "bad_char.yml"
+    map_file.write_text(body, encoding="utf-8")
+    with pytest.raises(sm.SiteMapError, match="cannot parse site map") as excinfo:
+        sm.load_site_map(site_dir=site, product_root=product, map_path=map_file)
+    assert isinstance(excinfo.value.__cause__, yaml.reader.ReaderError)
+
+
 # --- unknown keys, paths, serverapps, is_physically_within -----------------
 
 

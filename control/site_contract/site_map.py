@@ -240,15 +240,17 @@ _StrictSiteMapLoader.add_constructor("tag:yaml.org,2002:str", _StrictSiteMapLoad
 
 
 def _safe_load_site_map_yaml(text: str, *, source: Path) -> Any:
-    loader = _StrictSiteMapLoader(text)
+    loader: _StrictSiteMapLoader | None = None
     try:
+        loader = _StrictSiteMapLoader(text)
         return loader.get_single_data()
     except SiteMapError:
         raise
     except (yaml.YAMLError, RecursionError, ValueError, UnicodeError, OverflowError, TypeError) as exc:
         raise SiteMapError(f"cannot parse site map {source}: {exc}") from exc
     finally:
-        loader.dispose()
+        if loader is not None:
+            loader.dispose()
 
 
 def _validate_text_no_controls(text: str, *, label: str) -> None:
