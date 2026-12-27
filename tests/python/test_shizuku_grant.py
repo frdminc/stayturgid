@@ -112,9 +112,13 @@ def _run_module(
         "R5CX1234ABC",
         "emulator-5554",
         "localhost:5555",
+        "localhost.:5555",
         "100.101.1.2:5555",
         "192.168.1.20:5555",
         "phone-1.ts.net:5555",
+        "oneui-device.example.org.:5555",
+        ("a" * 63 + ".") * 3 + ("a" * 61) + ":5555",
+        ("a" * 63 + ".") * 3 + ("a" * 61) + ".:65535",
         "[::1]:5555",
         "[fe80::1]:5555",
         "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
@@ -139,11 +143,19 @@ def test_validate_device_accepts_valid_targets(device: str) -> None:
         ["localhost:5555"],
         _StrSubclass("localhost:5555"),
         "a" * 256,
+        "a" * 261,
         "-d",
         "--help",
         "-localhost:5555",
         "dev..one",
         "host..local:5555",
+        "oneui-device..example.org.:5555",
+        "oneui-device.example.org..:5555",
+        ".oneui-device.example.org.:5555",
+        ".:5555",
+        "..:5555",
+        ("a" * 63 + ".") * 3 + ("a" * 62) + ":5555",
+        ("a" * 63 + ".") * 3 + ("a" * 62) + ".:5555",
         "localhost:0",
         "localhost:65536",
         "localhost:05555",
@@ -151,6 +163,9 @@ def test_validate_device_accepts_valid_targets(device: str) -> None:
         ":5555",
         "a:b:5555",
         "999.999.999.999:5555",
+        "999.999.999.999.:5555",
+        "100.101.1.2.:5555",
+        "12345.:5555",
         "[::1%eth0]:5555",
         "[not-ipv6]:5555",
         "[::1]:0",
@@ -556,6 +571,18 @@ def test_main_sanitizes_before_truncation_on_bytes_timeout_and_oserror(mocker: A
     assert mod.REDACTED in out_os["msg"]
 
 
+def test_main_accepts_trailing_dot_dns_target(mocker: Any) -> None:
+    out, calls, warnings = _run_module(
+        mocker,
+        dict(device="oneui-device.example.org.:5555", package="com.machiav3lli.fdroid", connect=True),
+    )
+    assert out["changed"] is True
+    assert out["uid"] == "10002"
+    assert warnings == []
+    assert any("adb connect oneui-device.example.org.:5555" in " ".join(c) for c, _ in calls)
+    assert any("adb -s oneui-device.example.org.:5555 shell" in " ".join(c) for c, _ in calls)
+
+
 def test_main_sanitizes_adb_shell_probe_failure(mocker: Any) -> None:
     secret = _join("S3c", "Ret", "Tok", "4242")
     out, _, _ = _run_module(
@@ -568,6 +595,97 @@ def test_main_sanitizes_adb_shell_probe_failure(mocker: Any) -> None:
     assert secret not in out["msg"]
     assert "\x9b" not in out["msg"]
     assert mod.REDACTED in out["msg"]
+
+
+def test_oversized_output_withholds_url_credentials_across_cap_boundary(mocker: Any) -> None:
+    cap = mod.MAX_COMMAND_OUTPUT_BYTES
+    secret = _join("S3c", "Ret", "Pass", "9876")
+    prefix_cred = _join("https://", "alice", ":", secret)
+    full_url = prefix_cred + "@example.com/api"
+
+    # Case 1: cap cuts right before '@' (removing the '@' that marks URL userinfo).
+    # Case 2: cap cuts right inside the password.
+    cut_before_at = ("A" * (cap - len(prefix_cred))) + full_url
+    cut_mid_pass = ("B" * (cap - (len(prefix_cred) - 4))) + full_url
+    assert len(cut_before_at) > cap
+    assert len(cut_mid_pass) > cap
+
+    for payload in (cut_before_at, cut_mid_pass):
+        payload_bytes = payload.encode("utf-8")
+        assert mod._coerce_bounded_output(payload, "stderr") == mod.OVERSIZED_OUTPUT_MESSAGE
+        assert mod._coerce_bounded_output(payload_bytes, "stderr") == mod.OVERSIZED_OUTPUT_MESSAGE
+        assert mod._coerce_bounded_output(payload, "stdout") == mod.OVERSIZED_OUTPUT_MESSAGE
+        assert mod._coerce_bounded_output(payload_bytes, "stdout") == mod.OVERSIZED_OUTPUT_MESSAGE
+
+        for raw in (payload, payload_bytes, bytearray(payload_bytes), memoryview(payload_bytes)):
+            sanitized = mod.sanitize_diagnostic(raw)
+            assert sanitized == mod.OVERSIZED_OUTPUT_MESSAGE
+            assert secret not in sanitized
+            assert secret[:6] not in sanitized
+            formatted = mod.format_diagnostic(raw)
+            assert formatted == mod.OVERSIZED_OUTPUT_MESSAGE
+            assert secret not in formatted
+            assert secret[:6] not in formatted
+
+    # End-to-end shell probe failure (str and bytes stderr) must withhold oversized stderr without leaking credentials.
+    for raw_err in (cut_before_at, cut_before_at.encode("utf-8"), cut_mid_pass):
+        out_probe, _, _ = _run_module(
+            mocker,
+            dict(device="localhost:5555", package="com.machiav3lli.fdroid", connect=False),
+            cmd_results=[("shell true", (1, "", raw_err))],
+            expect_fail=True,
+        )
+        assert "no adb shell on localhost:5555" in out_probe["msg"]
+        assert mod.OVERSIZED_OUTPUT_MESSAGE in out_probe["msg"]
+        assert secret not in out_probe["msg"]
+        assert secret[:6] not in out_probe["msg"]
+
+    # End-to-end pm grant failure falling back to oversized stdout must also withhold without leaking credentials.
+    out_grant, _, _ = _run_module(
+        mocker,
+        dict(device="localhost:5555", package="com.machiav3lli.fdroid", connect=False),
+        cmd_results=[("pm grant", (1, cut_before_at, ""))],
+        expect_fail=True,
+    )
+    assert mod.OVERSIZED_OUTPUT_MESSAGE in out_grant["msg"]
+    assert secret not in out_grant["msg"]
+    assert secret[:6] not in out_grant["msg"]
+
+    # Oversized stdout from pm list packages or dumpsys package fails closed without invoking pm grant.
+    out_pm, calls_pm, _ = _run_module(
+        mocker,
+        dict(device="localhost:5555", package="com.machiav3lli.fdroid", connect=False),
+        cmd_results=[
+            ("pm list packages -U", (0, "package:com.machiav3lli.fdroid uid:10002\n" + ("X" * cap), "")),
+        ],
+        expect_fail=True,
+    )
+    assert mod.OVERSIZED_OUTPUT_MESSAGE in out_pm["msg"]
+    assert not any("pm grant" in " ".join(c) for c, _ in calls_pm)
+
+    out_ds, calls_ds, _ = _run_module(
+        mocker,
+        dict(device="localhost:5555", package="com.machiav3lli.fdroid", connect=False),
+        cmd_results=[
+            (
+                "dumpsys package",
+                (0, "moe.shizuku.manager.permission.API_V23:\n  granted=true\n" + ("Y" * cap), ""),
+            ),
+        ],
+        expect_fail=True,
+    )
+    assert "exceeded" in out_ds["msg"]
+    assert not any("pm grant" in " ".join(c) for c, _ in calls_ds)
+
+    # Normal-size output (including exact cap boundary) stays unchanged and redacts URL credentials normally.
+    exact_cap = ("Z" * (cap - len(full_url))) + full_url
+    assert len(exact_cap) == cap
+    assert mod._coerce_bounded_output(exact_cap, "stderr") == exact_cap
+    assert mod._coerce_bounded_output(exact_cap.encode("utf-8"), "stderr") == exact_cap
+    redacted_exact = mod.sanitize_diagnostic(exact_cap)
+    assert redacted_exact != mod.OVERSIZED_OUTPUT_MESSAGE
+    assert secret not in redacted_exact
+    assert redacted_exact.endswith("https://[REDACTED]@example.com/api")
 
 
 # ---------------------------------------------------------------------------
@@ -605,11 +723,20 @@ def test_sanitize_diagnostic_bounds_oversized_inputs_and_edge_types(monkeypatch:
 
     monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", spy)
     cap = mod.MAX_COMMAND_OUTPUT_BYTES
-    assert mod.sanitize_diagnostic(b"a" * (cap + 100)) == "ok"
-    assert mod.sanitize_diagnostic(bytearray(b"b" * (cap + 50))) == "ok"
-    assert mod.sanitize_diagnostic(memoryview(b"c" * (cap + 25))) == "ok"
-    assert mod.sanitize_diagnostic("d" * (cap + 10)) == "ok"
-    assert [len(v) for v in seen] == [cap, cap, cap, cap]
+    # Oversized inputs are withheld with a fixed safe message and never sliced before redaction.
+    assert mod.sanitize_diagnostic(b"a" * (cap + 100)) == mod.OVERSIZED_OUTPUT_MESSAGE
+    assert mod.sanitize_diagnostic(bytearray(b"b" * (cap + 50))) == mod.OVERSIZED_OUTPUT_MESSAGE
+    assert mod.sanitize_diagnostic(memoryview(b"c" * (cap + 25))) == mod.OVERSIZED_OUTPUT_MESSAGE
+    assert mod.sanitize_diagnostic(memoryview(b"e" * (cap + 4)).cast("I")) == mod.OVERSIZED_OUTPUT_MESSAGE
+    assert mod.sanitize_diagnostic("d" * (cap + 10)) == mod.OVERSIZED_OUTPUT_MESSAGE
+    assert seen == []
+
+    # Normal-size inputs up to the cap are forwarded intact.
+    assert mod.sanitize_diagnostic(b"a" * cap) == "ok"
+    assert mod.sanitize_diagnostic(bytearray(b"b" * 16)) == "ok"
+    assert mod.sanitize_diagnostic(memoryview(b"c" * 16).cast("I")) == "ok"
+    assert mod.sanitize_diagnostic("d" * 16) == "ok"
+    assert [len(v) for v in seen] == [cap, 16, 16, 16]
 
     monkeypatch.undo()
 
@@ -617,8 +744,12 @@ def test_sanitize_diagnostic_bounds_oversized_inputs_and_edge_types(monkeypatch:
         def __str__(self) -> str:
             raise RuntimeError("boom")
 
+    released_mv = memoryview(b"abc")
+    released_mv.release()
+    assert mod.sanitize_diagnostic(released_mv) == "<unprintable>"
     assert mod.sanitize_diagnostic(None) == ""
     assert mod.sanitize_diagnostic(_HostileStr()) == "<unprintable>"
+    assert mod.sanitize_diagnostic(mod.OVERSIZED_OUTPUT_MESSAGE) == mod.OVERSIZED_OUTPUT_MESSAGE
     with pytest.raises(ValueError):
         mod.format_diagnostic("ok", max_chars=True)
     with pytest.raises(ValueError):

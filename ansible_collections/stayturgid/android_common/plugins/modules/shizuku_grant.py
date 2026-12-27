@@ -95,7 +95,7 @@ from ansible_collections.stayturgid.android_common.plugins.module_utils.shizuku_
 REDACTED = _SHARED_REDACTED
 TRUNCATED_SUFFIX = "...[truncated]"
 
-MAX_DEVICE_LENGTH = 255
+MAX_DEVICE_LENGTH = 260
 MAX_PACKAGE_LENGTH = 255
 MAX_PERMISSION_LENGTH = 255
 MAX_UID_LENGTH = 10
@@ -106,13 +106,14 @@ MAX_ARGV_LEN = 16
 MAX_ARG_CHARS = 4096
 MAX_COMMAND_OUTPUT_BYTES = 1024 * 1024
 MAX_DIAGNOSTIC_CHARS = 2048
+OVERSIZED_OUTPUT_MESSAGE = "<output omitted: exceeds %d-byte limit>" % MAX_COMMAND_OUTPUT_BYTES
 
 _UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 _USB_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
 )
 _NUMERIC_DOTTED_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
 _PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
@@ -199,12 +200,13 @@ def _validate_device(device: Any) -> str:
         if len(parts) != 2:
             raise ValueError("device target must use host:port format")
         host_part, port_part = parts
-        if not host_part or len(host_part) > 253 or not _PORT_RE.fullmatch(port_part):
+        host_without_dot = host_part[:-1] if host_part.endswith(".") else host_part
+        if not host_without_dot or len(host_without_dot) > 253 or not _PORT_RE.fullmatch(port_part):
             raise ValueError("device host:port is invalid")
         port = int(port_part)
         if port < 1 or port > 65535:
             raise ValueError("device port must be in range 1..65535")
-        if _NUMERIC_DOTTED_RE.fullmatch(host_part):
+        if _NUMERIC_DOTTED_RE.fullmatch(host_without_dot):
             try:
                 ipaddress.IPv4Address(host_part)
             except ValueError as exc:
@@ -296,15 +298,17 @@ def _extract_package_uid(pm_output: str, pkg: str) -> Optional[str]:
 
 
 def _coerce_bounded_output(value: Any, name: str) -> str:
+    """Coerce run_command output, withholding oversized payloads instead of slicing before redaction."""
     if value is None:
         return ""
     if type(value) is str:
         if len(value) > MAX_COMMAND_OUTPUT_BYTES:
-            return value[:MAX_COMMAND_OUTPUT_BYTES]
+            return OVERSIZED_OUTPUT_MESSAGE
         return value
     if type(value) is bytes:
-        bounded = value[:MAX_COMMAND_OUTPUT_BYTES]
-        return bounded.decode("utf-8", errors="replace")
+        if len(value) > MAX_COMMAND_OUTPUT_BYTES:
+            return OVERSIZED_OUTPUT_MESSAGE
+        return value.decode("utf-8", errors="replace")
     raise ValueError("run_command %s must be str, bytes, or None" % name)
 
 
@@ -316,19 +320,24 @@ def _coerce_bounded_output(value: Any, name: str) -> str:
 def sanitize_diagnostic(text: Any) -> str:
     """Delegate diagnostic sanitization and secret redaction to shared diag_redact."""
     if type(text) is bytes:
-        bounded: Any = text[:MAX_COMMAND_OUTPUT_BYTES]
+        if len(text) > MAX_COMMAND_OUTPUT_BYTES:
+            return OVERSIZED_OUTPUT_MESSAGE
+        bounded: Any = text
     elif type(text) is bytearray:
-        bounded = bytes(text[:MAX_COMMAND_OUTPUT_BYTES])
+        if len(text) > MAX_COMMAND_OUTPUT_BYTES:
+            return OVERSIZED_OUTPUT_MESSAGE
+        bounded = bytes(text)
     elif type(text) is memoryview:
         try:
-            if text.ndim == 1 and text.itemsize == 1:
-                bounded = text[:MAX_COMMAND_OUTPUT_BYTES].tobytes()
-            else:
-                bounded = text.cast("B")[:MAX_COMMAND_OUTPUT_BYTES].tobytes()
+            if text.nbytes > MAX_COMMAND_OUTPUT_BYTES:
+                return OVERSIZED_OUTPUT_MESSAGE
+            bounded = text.tobytes()
         except (ValueError, TypeError, BufferError):
             return "<unprintable>"
-    elif type(text) is str and len(text) > MAX_COMMAND_OUTPUT_BYTES:
-        bounded = text[:MAX_COMMAND_OUTPUT_BYTES]
+    elif type(text) is str:
+        if len(text) > MAX_COMMAND_OUTPUT_BYTES:
+            return OVERSIZED_OUTPUT_MESSAGE
+        bounded = text
     else:
         bounded = text
     return _shared_sanitize_diagnostic(bounded, max_len=None, single_line=False)
@@ -458,6 +467,16 @@ def _make_guarded_run_command(
         out = _coerce_bounded_output(raw_out, "stdout")
         err = _coerce_bounded_output(raw_err, "stderr")
 
+        if (
+            rc == 0
+            and len(adb_argv) == 5
+            and adb_argv[3] == "shell"
+            and adb_argv[4].startswith("dumpsys package ")
+            and (type(raw_out) is str or type(raw_out) is bytes)
+            and len(raw_out) > MAX_COMMAND_OUTPUT_BYTES
+        ):
+            raise ValueError("dumpsys package stdout exceeded %d-byte limit" % MAX_COMMAND_OUTPUT_BYTES)
+
         if rc == 0 and len(adb_argv) == 5 and adb_argv[3] == "shell" and adb_argv[4].startswith("pm path "):
             try:
                 _ok, out = _filter_pm_path_output(out)
@@ -531,6 +550,9 @@ def main() -> None:
             return
 
         rc, out, err = _run_adb_shell(guarded_run, device, "pm list packages -U %s" % shlex.quote(pkg))
+        if rc == 0 and out == OVERSIZED_OUTPUT_MESSAGE:
+            module.fail_json(msg="pm list packages output for %s on %s: %s" % (pkg, device, out))
+            return
         uid = _extract_package_uid(out, pkg) if rc == 0 else None
         if not uid:
             msg = "%s not installed on %s" % (pkg, device)
