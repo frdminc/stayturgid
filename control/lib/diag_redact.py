@@ -422,7 +422,7 @@ def _scan_ppk_line(line: str, max_inline: int) -> tuple[str, int, bool]:
 
         j_cnt, k_cnt = _ppk_token_span(line, best_idx + len(best_tag))
         count_tok = line[j_cnt:k_cnt]
-        if not count_tok.isdigit():
+        if not (count_tok.isascii() and count_tok.isdigit()):
             out.append(line[pos:k_cnt])
             pos = k_cnt
             continue

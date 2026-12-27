@@ -998,3 +998,15 @@ def test_linear_time_adversarial_inputs() -> None:
         t16 = _measure_process_time(build(base_n * 16), max_len=None, reps=5)
         assert t4 <= max(t1 * 12.0, 0.01), f"{name} 4N ratio too high: N={t1:.5f}s 4N={t4:.5f}s"
         assert t16 <= max(t1 * 48.0, 0.02), f"{name} 16N ratio too high: N={t1:.5f}s 16N={t16:.5f}s"
+
+
+def test_ppk_superscript_digits_do_not_crash() -> None:
+    raw = _join("Private-", "Lines: ²")
+    cleaned = sanitize_diagnostic(raw)
+    assert cleaned == raw
+    assert sanitize_diagnostic(cleaned) == cleaned
+    # Fullwidth/Arabic-Indic digits also stay non-crashing and idempotent.
+    for tok in ("²", "₂", "٢", "２"):
+        sample = _join("Private-", "Lines: ", tok)
+        out = sanitize_diagnostic(sample)
+        assert sanitize_diagnostic(out) == out
