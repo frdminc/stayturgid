@@ -15,11 +15,16 @@ Never touches ForceCommand / peer-help lines outside the block.
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 import re
 import socket
+import stat
 import subprocess
+import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -41,10 +46,208 @@ MAC_PEER_ALIAS = "mac"
 STATE_SUBDIR = "et-mac"
 
 _PUBKEY_LINE = re.compile(r"^(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-\S+|sk-ssh-\S+)\s+\S+")
+_VALID_STRICT_HOST_KEY = frozenset({"yes", "no", "ask", "accept-new", "off"})
+_BAD_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_MAX_READ_BYTES = 1 * 1024 * 1024
+_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC: int = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY: int = getattr(os, "O_DIRECTORY", 0)
+
+
+# --- validation & safe I/O helpers -------------------------------------------
+
+
+def _has_bad_char(value: str) -> bool:
+    return any(unicodedata.category(ch) in _BAD_UNICODE_CATEGORIES for ch in value)
+
+
+def _is_clean_str(value: object) -> bool:
+    return isinstance(value, str) and not _has_bad_char(value)
+
+
+def _is_valid_port(port: object) -> bool:
+    return type(port) is int and 1 <= port <= 65535
+
+
+def _is_valid_host(host: object) -> bool:
+    return isinstance(host, str) and bool(host) and not _has_bad_char(host) and not any(ch.isspace() for ch in host)
+
+
+def _validate_port(port: object, name: str = "port") -> int:
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise ValueError(f"{name} must be an integer between 1 and 65535 (got {port!r})")
+    return port
+
+
+def _validate_timeout(timeout: object) -> int:
+    if type(timeout) is not int or not (1 <= timeout <= 86400):
+        raise ValueError(f"timeout must be an integer between 1 and 86400 (got {timeout!r})")
+    return timeout
+
+
+def _validate_ssh_token(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+    if value.startswith("-"):
+        raise ValueError(f"{name} must not start with '-': {value!r}")
+    if any(ch.isspace() for ch in value) or _has_bad_char(value):
+        raise ValueError(f"{name} must not contain whitespace or control/bidi/NUL characters")
+    return value
+
+
+def _validate_identity(value: object, name: str = "identity") -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty filename segment")
+    if value in (".", "..") or "/" in value or "\\" in value:
+        raise ValueError(f"{name} must be a single safe filename segment: {value!r}")
+    if value.startswith("-"):
+        raise ValueError(f"{name} must not start with '-': {value!r}")
+    if any(ch.isspace() for ch in value) or _has_bad_char(value):
+        raise ValueError(f"{name} must not contain whitespace or control/bidi/NUL characters")
+    return value
+
+
+def _sanitize_cache_host(host: object) -> str:
+    if not isinstance(host, str) or _has_bad_char(host):
+        raise ValueError("host must be a string without control/bidi/NUL characters")
+    safe = re.sub(r"[^\w.-]+", "_", host.strip())
+    if not safe or safe in (".", "..") or safe.startswith("."):
+        raise ValueError(f"Invalid pubkey cache host: {host!r}")
+    return safe
+
+
+def _sanitize_error(text: str, limit: int = 200) -> str:
+    cleaned: list[str] = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t"):
+            cleaned.append(" ")
+        elif unicodedata.category(ch) in _BAD_UNICODE_CATEGORIES:
+            continue
+        else:
+            cleaned.append(ch)
+    return " ".join("".join(cleaned).split())[:limit]
+
+
+def _safe_home() -> Path:
+    home = os.environ.get("HOME", "")
+    if not home or home != home.strip() or _has_bad_char(home) or not os.path.isabs(home):
+        raise ValueError("HOME must be set to an absolute path without outer whitespace or control/bidi characters")
+    return Path(home)
+
+
+def _read_regular_text(path: Path, max_bytes: int = _MAX_READ_BYTES) -> str:
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise OSError(errno.EFBIG, f"File exceeds {max_bytes} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = (max_bytes + 1) - total
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(errno.EFBIG, f"File exceeds {max_bytes} bytes: {path}")
+            chunks.append(chunk)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return b"".join(chunks).decode("utf-8", errors="strict")
+
+
+def _no_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _loads_strict_json(raw: str) -> Any:
+    def _parse_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON float not allowed: {token!r}")
+        return val
+
+    return json.loads(
+        raw,
+        object_pairs_hook=_no_duplicate_pairs,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_float,
+    )
+
+
+def _atomic_write_text(path: Path, content: str, mode: int = 0o644) -> None:
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, f"Refusing to overwrite symlink: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, f"Refusing to overwrite non-regular file: {path}")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
+        tmp_path = Path(tmp_name)
+        closed = False
+        replaced = False
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                closed = True  # os.fdopen takes ownership of fd
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+            replaced = True
+        except BaseException:
+            if not closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if not replaced:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        os.fsync(dir_fd)
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def config_root() -> Path:
-    return Path(os.environ.get("STAYTURGID_CONFIG", os.path.expanduser("~/.config/stayturgid")))
+    override = os.environ.get("STAYTURGID_CONFIG")
+    if override is not None and override != "":
+        if _has_bad_char(override):
+            raise ValueError("STAYTURGID_CONFIG contains invalid control/bidi/NUL characters")
+        return Path(override)
+    return _safe_home() / ".config" / "stayturgid"
 
 
 def state_dir() -> Path:
@@ -58,21 +261,21 @@ def control_facts_path() -> Path:
 
 
 def pubkey_cache_path(host: str) -> Path:
-    safe = re.sub(r"[^\w.-]+", "_", host.strip()) or "host"
+    safe = _sanitize_cache_host(host)
     return state_dir() / f"{safe}.pub"
 
 
 def default_authorized_keys() -> Path:
-    return Path(os.path.expanduser("~/.ssh/authorized_keys"))
+    return _safe_home() / ".ssh" / "authorized_keys"
 
 
 def default_devices_conf() -> Path:
-    return Path(
-        os.environ.get(
-            "STAYTURGID_DEVICES_CONF",
-            str(config_root() / "devices.conf"),
-        )
-    )
+    override = os.environ.get("STAYTURGID_DEVICES_CONF")
+    if override is not None and override != "":
+        if _has_bad_char(override):
+            raise ValueError("STAYTURGID_DEVICES_CONF contains invalid control/bidi/NUL characters")
+        return Path(override)
+    return config_root() / "devices.conf"
 
 
 def ssh_strict_host_key() -> str:
@@ -81,18 +284,32 @@ def ssh_strict_host_key() -> str:
     Set ``STAYTURGID_SSH_STRICT_HOST_KEY=yes`` (or ``ask``) and optionally
     ``STAYTURGID_SSH_KNOWN_HOSTS=/path/to/known_hosts`` to pin keys (review L6).
     """
-    raw = (
-        os.environ.get("STAYTURGID_SSH_STRICT_HOST_KEY")
-        or os.environ.get("STAYTURGID_SSH_STRICTHOSTKEYCHECKING")
-        or "accept-new"
-    ).strip()
-    return raw or "accept-new"
+    raw = os.environ.get("STAYTURGID_SSH_STRICT_HOST_KEY")
+    if raw is None or raw == "":
+        raw = os.environ.get("STAYTURGID_SSH_STRICTHOSTKEYCHECKING")
+    if raw is None or raw == "":
+        return "accept-new"
+    if _has_bad_char(raw) or raw != raw.strip():
+        raise ValueError(f"Invalid StrictHostKeyChecking value: {raw!r}")
+    norm = raw.lower()
+    if norm not in _VALID_STRICT_HOST_KEY:
+        raise ValueError(f"Invalid StrictHostKeyChecking value: {raw!r}")
+    return norm
+
+
+def _ssh_known_hosts() -> str:
+    raw = os.environ.get("STAYTURGID_SSH_KNOWN_HOSTS")
+    if raw is None or raw == "":
+        return ""
+    if _has_bad_char(raw) or any(ch.isspace() for ch in raw):
+        raise ValueError("STAYTURGID_SSH_KNOWN_HOSTS must not contain whitespace or control/bidi/NUL characters")
+    return raw
 
 
 def ssh_host_key_cli_opts() -> list[str]:
     """``-o`` options for subprocess ssh regarding host keys."""
     opts = [f"StrictHostKeyChecking={ssh_strict_host_key()}"]
-    known = os.environ.get("STAYTURGID_SSH_KNOWN_HOSTS", "").strip()
+    known = _ssh_known_hosts()
     if known:
         opts.append(f"UserKnownHostsFile={known}")
     return opts
@@ -101,7 +318,7 @@ def ssh_host_key_cli_opts() -> list[str]:
 def ssh_host_key_config_lines(indent: str = "    ") -> list[str]:
     """Lines for an OpenSSH config Host block."""
     lines = [f"{indent}StrictHostKeyChecking {ssh_strict_host_key()}"]
-    known = os.environ.get("STAYTURGID_SSH_KNOWN_HOSTS", "").strip()
+    known = _ssh_known_hosts()
     if known:
         lines.append(f"{indent}UserKnownHostsFile {known}")
     return lines
@@ -112,21 +329,18 @@ def ssh_host_key_config_lines(indent: str = "    ") -> list[str]:
 
 def load_control_facts() -> dict[str, Any]:
     path = control_facts_path()
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
-    return {}
+    try:
+        raw = _read_regular_text(path)
+        data = _loads_strict_json(raw)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_control_facts(facts: dict[str, Any]) -> None:
     path = control_facts_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    path.chmod(0o644)
+    payload = json.dumps(facts, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    _atomic_write_text(path, payload, mode=0o644)
 
 
 def merge_control_facts(
@@ -140,6 +354,8 @@ def merge_control_facts(
     identity: str | None = None,
     hostname: str | None = None,
 ) -> dict[str, Any]:
+    validated_et_port = _validate_port(et_port, "et_port") if et_port is not None else None
+    validated_ssh_port = _validate_port(ssh_port, "ssh_port") if ssh_port is not None else None
     facts = load_control_facts()
     if user:
         facts["user"] = user
@@ -147,10 +363,10 @@ def merge_control_facts(
         facts["tailscale_ip"] = tailscale_ip
     if lan_ip is not None:
         facts["lan_ip"] = lan_ip or ""
-    if et_port is not None:
-        facts["et_port"] = int(et_port)
-    if ssh_port is not None:
-        facts["ssh_port"] = int(ssh_port)
+    if validated_et_port is not None:
+        facts["et_port"] = validated_et_port
+    if validated_ssh_port is not None:
+        facts["ssh_port"] = validated_ssh_port
     if aliases is not None:
         facts["aliases"] = list(aliases)
     if identity:
@@ -169,12 +385,16 @@ def merge_control_facts(
 
 
 def normalize_pubkey_line(line: str, *, comment: str | None = None) -> str | None:
-    line = (line or "").strip()
-    if not line or line.startswith("#"):
+    if not _is_clean_str(line):
         return None
-    if not _PUBKEY_LINE.match(line):
+    if comment is not None and not _is_clean_str(comment):
         return None
-    parts = line.split()
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if not _PUBKEY_LINE.match(stripped):
+        return None
+    parts = stripped.split()
     if len(parts) < 2:
         return None
     key_type, key_body = parts[0], parts[1]
@@ -185,6 +405,7 @@ def normalize_pubkey_line(line: str, *, comment: str | None = None) -> str | Non
 
 
 def cache_pubkey(host: str, line: str) -> str | None:
+    _sanitize_cache_host(host)
     norm = normalize_pubkey_line(line, comment=f"{host}-fleet")
     if not norm:
         # keep original comment if valid key
@@ -192,8 +413,7 @@ def cache_pubkey(host: str, line: str) -> str | None:
     if not norm:
         return None
     path = pubkey_cache_path(host)
-    path.write_text(norm + "\n", encoding="utf-8")
-    path.chmod(0o644)
+    _atomic_write_text(path, norm + "\n", mode=0o644)
     return norm
 
 
@@ -201,8 +421,8 @@ def list_cached_pubkeys() -> list[str]:
     lines: list[str] = []
     for path in sorted(state_dir().glob("*.pub")):
         try:
-            raw = path.read_text(encoding="utf-8").strip()
-        except OSError:
+            raw = _read_regular_text(path).strip()
+        except (OSError, ValueError):
             continue
         norm = normalize_pubkey_line(raw)
         if norm:
@@ -222,6 +442,9 @@ def list_cached_pubkeys() -> list[str]:
 
 def collect_fleet_pubkey(host: str, *, timeout: int = 12) -> tuple[bool, str]:
     """SSH to inventory host and slurp id_ed25519_fleet.pub."""
+    host = _validate_ssh_token(host, "host")
+    _sanitize_cache_host(host)
+    timeout = _validate_timeout(timeout)
     cmd = [
         "ssh",
         "-o",
@@ -233,6 +456,7 @@ def collect_fleet_pubkey(host: str, *, timeout: int = 12) -> tuple[bool, str]:
         cmd.extend(["-o", opt])
     cmd.extend(
         [
+            "--",
             host,
             f"cat ~/.ssh/{FLEET_IDENTITY}.pub 2>/dev/null || "
             f"cat /data/data/com.termux/files/home/.ssh/{FLEET_IDENTITY}.pub",
@@ -241,19 +465,21 @@ def collect_fleet_pubkey(host: str, *, timeout: int = 12) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout + 5,
         )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, str(e)[:200]
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "ssh failed").strip()[:200]
-        return False, err
-    line = (proc.stdout or "").strip().splitlines()
-    if not line:
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as e:
+        return False, _sanitize_error(str(e))
+    if type(proc.returncode) is not int or proc.returncode != 0:
+        err = _sanitize_error(proc.stderr or proc.stdout or "ssh failed")
+        return False, err or "ssh failed"
+    lines = (proc.stdout or "").strip().splitlines()
+    if not lines:
         return False, "empty pubkey"
-    cached = cache_pubkey(host, line[0])
+    cached = cache_pubkey(host, lines[0])
     if not cached:
         return False, "invalid pubkey"
     return True, cached
@@ -262,22 +488,16 @@ def collect_fleet_pubkey(host: str, *, timeout: int = 12) -> tuple[bool, str]:
 def hosts_from_devices_conf(path: Path | None = None) -> list[str]:
     conf = path or default_devices_conf()
     try:
-        from stayturgid_device import iter_devices_conf
-
-        return [name for name, *_ in iter_devices_conf(str(conf))]
-    except (ImportError, AttributeError):
-        pass
+        text = _read_regular_text(conf)
+    except (OSError, ValueError):
+        return []
     hosts: list[str] = []
-    try:
-        text = conf.read_text(encoding="utf-8")
-    except OSError:
-        return hosts
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if parts:
+        if len(parts) >= 3:
             hosts.append(parts[0])
     return hosts
 
@@ -309,6 +529,14 @@ def apply_authorized_keys(
 # --- device SSH config -------------------------------------------------------
 
 
+def _validate_optional_ssh_token(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if value == "":
+        return ""
+    return _validate_ssh_token(value, name)
+
+
 def render_device_ssh_config(
     *,
     user: str,
@@ -319,14 +547,20 @@ def render_device_ssh_config(
     hostname_aliases: list[str] | None = None,
 ) -> str:
     """Render Host block for Termux → Mac (et bootstrap + plain ssh)."""
+    user = _validate_ssh_token(user, "user")
+    tailscale_ip = _validate_ssh_token(tailscale_ip, "tailscale_ip")
+    lan_ip = _validate_optional_ssh_token(lan_ip, "lan_ip")
+    identity = _validate_identity(identity, "identity")
     host_tokens: list[str] = []
     for a in aliases or ["mac", "macbook"]:
-        if a and a not in host_tokens:
-            host_tokens.append(a)
+        tok = _validate_optional_ssh_token(a, "alias")
+        if tok and tok not in host_tokens:
+            host_tokens.append(tok)
     for a in hostname_aliases or []:
-        if a and a not in host_tokens:
-            host_tokens.append(a)
-    if tailscale_ip and tailscale_ip not in host_tokens:
+        tok = _validate_optional_ssh_token(a, "hostname_alias")
+        if tok and tok not in host_tokens:
+            host_tokens.append(tok)
+    if tailscale_ip not in host_tokens:
         host_tokens.append(tailscale_ip)
     if lan_ip and lan_ip not in host_tokens:
         host_tokens.append(lan_ip)
@@ -373,10 +607,12 @@ def apply_device_ssh_config_text(existing: str, fragment: str) -> tuple[str, boo
 
 
 def etserver_listening(port: int = DEFAULT_ET_PORT, host: str = "127.0.0.1") -> bool:
+    if not _is_valid_port(port) or not _is_valid_host(host):
+        return False
     try:
-        with socket.create_connection((host, int(port)), timeout=2):
+        with socket.create_connection((host, port), timeout=2):
             return True
-    except OSError:
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -385,13 +621,15 @@ def etserver_launchd_running() -> bool | None:
     try:
         proc = subprocess.run(
             ["launchctl", "print", "system/homebrew.mxcl.et"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0:
+    if type(proc.returncode) is not int or proc.returncode != 0:
         return False
     out = proc.stdout or ""
     if "state = running" in out:
@@ -409,12 +647,19 @@ def probe_control_ssh(
     timeout: int = 10,
 ) -> tuple[bool, str]:
     """BatchMode ssh to control node (from a device, or Mac loopback)."""
+    host_token = _validate_ssh_token(host_token, "host_token")
+    timeout = _validate_timeout(timeout)
+    if user is not None and user != "":
+        _validate_ssh_token(user, "user")
+    if identity is not None and identity != "":
+        _validate_identity(identity, "identity")
     facts = load_control_facts()
     target = host_token
-    if user or facts.get("user"):
-        u = user or facts.get("user")
+    raw_user = user if user else facts.get("user")
+    if raw_user:
+        u = _validate_ssh_token(raw_user, "user")
         # if host_token is bare IP, prefix user
-        if "@" not in target and u:
+        if "@" not in target:
             target = f"{u}@{target}" if re.match(r"^[\d.]+$", host_token) else target
     cmd = [
         "ssh",
@@ -429,16 +674,25 @@ def probe_control_ssh(
     ]
     for opt in ssh_host_key_cli_opts():
         cmd.extend(["-o", opt])
-    ident = identity or facts.get("identity") or FLEET_IDENTITY
+    raw_ident = identity if identity else (facts.get("identity") or FLEET_IDENTITY)
+    ident = _validate_identity(raw_ident, "identity")
     # only force -i when path exists (device) or absolute
-    id_path = Path(os.path.expanduser(f"~/.ssh/{ident}"))
+    id_path = _safe_home() / ".ssh" / ident
     if id_path.is_file():
         cmd.extend(["-i", str(id_path)])
-    cmd.extend([target, "true"])
+    cmd.extend(["--", target, "true"])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, str(e)[:200]
-    if proc.returncode == 0:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + 5,
+        )
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as e:
+        return False, _sanitize_error(str(e))
+    if type(proc.returncode) is int and proc.returncode == 0:
         return True, "ok"
-    return False, (proc.stderr or proc.stdout or "fail").strip()[:200]
+    err = _sanitize_error(proc.stderr or proc.stdout or "fail")
+    return False, err or "fail"
