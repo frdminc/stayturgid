@@ -67,8 +67,15 @@ _TOKEN_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("/webhooks/", re.compile(r"(/(?:api/(?:v\d+/)?)?webhooks/)\d+/[A-Za-z0-9._-]+"), rf"\1{REDACTED}"),
     ("/hooks/catch/", re.compile(r"/hooks/catch/\d+/[A-Za-z0-9._-]+"), f"/hooks/catch/{REDACTED}"),
 )
-_URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,15}://")
-_URL_AUTH_STOP = frozenset(" \t\r\n/?#\"'<>,;)")
+_RAW_TAIL_LOOKAHEAD = 4_096
+_TRUNCATED_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sk-(?!redacted\b)|gh[pousr]_|github_pat_|AIza|ya29\.|GOCSPX-|AKIA|ASIA|xox[baprs]-|(?:rk|pk|sk)_(?:live|test)_|eyJ|npm_|pypi-|hf_)"
+    r"|(?<![0-9])\d{8,11}:AA"
+    r"|/services/T|/webhooks/|/hooks/catch/"
+)
+_URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,15}:(?://|\\\/\\\/|\\\\\/\\\\\/)")
+_URL_AUTH_HARD_STOP = frozenset(" \t\r\n/?#\"'<>")
+_URL_AUTH_SOFT_STOP = frozenset(",;)")
 _PLACEHOLDERS = frozenset({"", "[redacted]", "<redacted>", "***", "none", "null", "true", "false"})
 _ENV_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_.-]*\}")
 _AUTH_SCHEMES = frozenset(
@@ -85,7 +92,7 @@ _HEADER_RE = re.compile(
     r"""(?i)(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|x-access-token|private-token|x-csrf-token|x-session-token|http\.extraheader)(?P<trail>\\"|["']?)(?P<sep>[ \t]*[:=][ \t]*)"""
 )
 _CLI_FLAG_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_-])(?P<flag>--oauth2-bearer|--token|--api-key|--api_key|--password|--secret|--auth|--bearer|--header|--user|-u)(?P<sep>\\",[ \t]*|["'],[ \t]*|[ \t]*=[ \t]*|[ \t]+|(?<=-[uU])(?=[^\s=]))"""
+    r"""(?i)(?<![A-Za-z0-9_-])(?P<flag>--oauth2-bearer|--token|--api-key|--api_key|--password|--secret|--auth|--bearer|--header|--user|-u|(?-i:-H))(?P<sep>\\",[ \t]*|["'],[ \t]*|[ \t]*=[ \t]*|[ \t]+|(?<=-(?:[uU]|(?-i:H)))(?=[^\s=]))"""
 )
 _BEARER_PREFIX_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(?P<prefix>Bearer(?:[ \t]+token)?)[ \t]+")
 _BASIC_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(Basic)[ \t]+([A-Za-z0-9+/=_-]{4,})")
@@ -113,37 +120,63 @@ def _is_scheme_redacted(raw: str) -> bool:
     return len(parts) == 2 and parts[0].lower() in _AUTH_SCHEMES and _is_placeholder(parts[1])
 
 
-def _coerce_and_cap(value: object, max_len: int | None, max_bytes: int | None) -> str:
+def _is_hws(ch: str) -> bool:
+    return ch != "\n" and ch.isspace()
+
+
+def _coerce_and_cap(value: object, max_len: int | None, max_bytes: int | None) -> tuple[str, bool]:
     if value is None:
-        return ""
+        return "", False
     capped = max_len is not None or max_bytes is not None
-    raw_limit = _MAX_RAW_CHARS * 4
+    char_limit = _MAX_RAW_CHARS + _RAW_TAIL_LOOKAHEAD
+    raw_limit = char_limit * 4
+    raw_truncated = False
     if isinstance(value, str):
         text = value
     elif isinstance(value, (bytes, bytearray)):
-        raw = bytes(value[:raw_limit]) if capped else bytes(value)
+        if capped and len(value) > raw_limit:
+            raw = bytes(value[:raw_limit])
+            raw_truncated = True
+        else:
+            raw = bytes(value)
         text = raw.decode("utf-8", errors="replace")
     elif isinstance(value, memoryview):
         try:
             if capped:
                 if value.ndim == 1 and value.itemsize == 1:
-                    raw = value[:raw_limit].tobytes()
+                    if len(value) > raw_limit:
+                        raw = value[:raw_limit].tobytes()
+                        raw_truncated = True
+                    else:
+                        raw = value.tobytes()
                 else:
                     try:
-                        raw = value.cast("B")[:raw_limit].tobytes()
+                        bview = value.cast("B")
+                        if len(bview) > raw_limit:
+                            raw = bview[:raw_limit].tobytes()
+                            raw_truncated = True
+                        else:
+                            raw = bview.tobytes()
                     except (TypeError, ValueError):
-                        raw = value.tobytes()[:raw_limit]
+                        full = value.tobytes()
+                        if len(full) > raw_limit:
+                            raw = full[:raw_limit]
+                            raw_truncated = True
+                        else:
+                            raw = full
             else:
                 raw = value.tobytes()
         except (ValueError, TypeError, BufferError):
-            return "<unprintable>"
+            return "<unprintable>", False
         text = raw.decode("utf-8", errors="replace")
     else:
         try:
             text = str(value)
         except Exception:
-            return "<unprintable>"
-    return text[:_MAX_RAW_CHARS] if capped else text
+            return "<unprintable>", False
+    if capped and len(text) > char_limit:
+        return text[:char_limit], True
+    return text, raw_truncated
 
 
 def _leading_quote(text: str, start: int) -> str:
@@ -164,8 +197,14 @@ def _match_open_quote(text: str, pos: int) -> tuple[str, int]:
 
 def _scan_quoted_end(text: str, start: int, quote: str) -> tuple[int, bool]:
     i, n = start, len(text)
+    first_nl = -1
     if quote == r"\"":
-        while i < n and text[i] != "\n":
+        while i < n:
+            if text[i] == "\n":
+                if first_nl == -1:
+                    first_nl = i
+                i += 1
+                continue
             if text[i] == "\\":
                 j = i
                 while j < n and text[j] == "\\":
@@ -183,15 +222,20 @@ def _scan_quoted_end(text: str, start: int, quote: str) -> tuple[int, bool]:
             if text[i] == '"':
                 return i, False
             i += 1
-        return i, False
-    while i < n and text[i] != "\n":
-        if text[i] == "\\" and i + 1 < n and text[i + 1] != "\n":
+        return (first_nl if first_nl != -1 else i), False
+    while i < n:
+        if text[i] == "\n":
+            if first_nl == -1:
+                first_nl = i
+            i += 1
+            continue
+        if text[i] == "\\" and i + 1 < n:
             i += 2
             continue
         if text[i] == quote:
             return i, True
         i += 1
-    return i, False
+    return (first_nl if first_nl != -1 else i), False
 
 
 def _scan_unquoted_end(
@@ -458,12 +502,56 @@ def _redact_ppk_blocks(text: str) -> str:
     return "".join(out)
 
 
+def _scan_url_auth_end(text: str, auth_start: int) -> int:
+    rlen, i, n = len(REDACTED), auth_start, len(text)
+    bracket_depth = 0
+    brace_depth = 0
+    saw_colon = False
+    while i < n:
+        ch = text[i]
+        if ch == "[" and text[i : i + rlen].lower() == "[redacted]":
+            i += rlen
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            m_env = _ENV_PLACEHOLDER_RE.match(text, i)
+            if m_env is not None:
+                i = m_env.end()
+                continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+        elif bracket_depth == 0 and brace_depth == 0:
+            if ch in _URL_AUTH_HARD_STOP:
+                break
+            if ch in _URL_AUTH_SOFT_STOP:
+                j = i + 1
+                while j < n and text[j] in _URL_AUTH_SOFT_STOP:
+                    j += 1
+                if j < n and _URL_SCHEME_RE.match(text, j) is not None:
+                    break
+                if not saw_colon:
+                    break
+                i = j
+                continue
+            if ch == ":":
+                saw_colon = True
+        i += 1
+    return i
+
+
 def _redact_url_userinfo(text: str) -> str:
     out: list[str] = []
     pos = 0
     while (m := _URL_SCHEME_RE.search(text, pos)) is not None:
         auth_start = m.end()
-        auth_end = _scan_unquoted_end(text, auth_start, _URL_AUTH_STOP)
+        auth_end = _scan_url_auth_end(text, auth_start)
         at = text.rfind("@", auth_start, auth_end)
         if at <= auth_start:
             out.append(text[pos:auth_end])
@@ -484,7 +572,7 @@ def _redact_auth_value(raw: str) -> str:
 
 def _scan_auth_scheme_tail(text: str, scheme: str, val_end: int, stop: frozenset[str]) -> tuple[str, int]:
     after_ws = val_end
-    while after_ws < len(text) and text[after_ws] in " \t":
+    while after_ws < len(text) and _is_hws(text[after_ws]):
         after_ws += 1
     if after_ws >= len(text) or text[after_ws] == "\n":
         return _redact_auth_value(scheme), val_end
@@ -506,47 +594,56 @@ def _scan_auth_scheme_tail(text: str, scheme: str, val_end: int, stop: frozenset
 
 
 def _redact_headers(text: str) -> str:
-    out, pos = [], 0
-    while (m := _HEADER_RE.search(text, pos)) is not None:
+    out: list[str] = []
+    emit_pos = 0
+    search_pos = 0
+    while (m := _HEADER_RE.search(text, search_pos)) is not None:
         start, val_start = m.start(), m.end()
         lead = _leading_quote(text, start)
         trail, name, sep = m.group("trail"), m.group("name").lower(), m.group("sep")
         bad_left = not lead and start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_-")
         if bad_left or (trail and lead != trail):
-            pos = val_start
+            search_pos = val_start
             continue
-        if val_start >= len(text):
+        val_end_ws = val_start
+        while val_end_ws < len(text) and _is_hws(text[val_end_ws]):
+            val_end_ws += 1
+        if val_end_ws >= len(text):
             break
-        out.append(text[pos:val_start])
+        out.append(text[emit_pos:val_end_ws])
         enclosing, is_auth = (lead if lead and not trail else ""), "authorization" in name
         if not enclosing:
-            quote, q_start = _match_open_quote(text, val_start)
+            quote, q_start = _match_open_quote(text, val_end_ws)
             if quote:
                 val_end, closed = _scan_quoted_end(text, q_start, quote)
                 raw = text[q_start:val_end]
                 repl = _redact_auth_value(raw) if is_auth else (raw if _is_placeholder(raw) else REDACTED)
                 out.append(quote + repl + quote)
-                pos = val_end + (len(quote) if closed else 0)
+                emit_pos = val_end + (len(quote) if closed else 0)
+                search_pos = emit_pos
                 continue
         if enclosing:
-            val_end, closed = _scan_quoted_end(text, val_start, enclosing)
-            raw = text[val_start:val_end]
+            val_end, closed = _scan_quoted_end(text, val_end_ws, enclosing)
+            raw = text[val_end_ws:val_end]
             repl = _redact_auth_value(raw) if is_auth else (raw if _is_placeholder(raw) else REDACTED)
             out.append(repl + ("" if closed else enclosing))
-            pos = val_end
+            emit_pos = val_end
+            search_pos = emit_pos
             continue
         stop = _UNQUOTED_STOP if trail or ("=" in sep and name != "http.extraheader") else _NL_STOP
         inner_q = stop is _UNQUOTED_STOP
-        val_end = _scan_unquoted_end(text, val_start, stop, allow_inner_quotes=inner_q)
-        raw = text[val_start:val_end]
-        if is_auth and inner_q and raw.lower() in _AUTH_SCHEMES and val_end < len(text) and text[val_end] in " \t":
+        val_end = _scan_unquoted_end(text, val_end_ws, stop, allow_inner_quotes=inner_q)
+        raw = text[val_end_ws:val_end]
+        if is_auth and inner_q and raw.lower() in _AUTH_SCHEMES and val_end < len(text) and _is_hws(text[val_end]):
             repl, val_end = _scan_auth_scheme_tail(text, raw, val_end, stop)
             out.append(repl)
-            pos = val_end
+            emit_pos = val_end
+            search_pos = emit_pos
             continue
         out.append(_redact_auth_value(raw) if is_auth else (raw if _is_placeholder(raw) else REDACTED))
-        pos = val_end
-    out.append(text[pos:])
+        emit_pos = val_end
+        search_pos = emit_pos
+    out.append(text[emit_pos:])
     return "".join(out)
 
 
@@ -560,9 +657,19 @@ def _is_already_redacted_header(raw: str) -> bool:
     )
 
 
+def _looks_like_header(raw: str) -> bool:
+    stripped = raw.lstrip()
+    colon = stripped.find(":")
+    if colon <= 0 or any(ch.isspace() for ch in stripped[:colon]):
+        return False
+    return not stripped[colon:].startswith(("://", r":\/", r":\\/"))
+
+
 def _redact_cli_flags(text: str) -> str:
-    out, pos = [], 0
-    while (m := _CLI_FLAG_RE.search(text, pos)) is not None:
+    out: list[str] = []
+    emit_pos = 0
+    search_pos = 0
+    while (m := _CLI_FLAG_RE.search(text, search_pos)) is not None:
         val_start = m.end()
         if val_start >= len(text):
             break
@@ -572,31 +679,32 @@ def _redact_cli_flags(text: str) -> str:
             lead_q = r"\"" if sep.startswith(r"\"") else sep[0]
             start = m.start()
             if start < len(lead_q) or text[start - len(lead_q) : start] != lead_q:
-                pos = val_start
+                search_pos = val_start
                 continue
         quote, q_start = _match_open_quote(text, val_start)
         if is_argv and not quote:
-            pos = val_start
+            search_pos = val_start
             continue
         flag = m.group("flag").lower()
-        out.append(text[pos:val_start])
+        out.append(text[emit_pos:val_start])
         if quote:
             val_end, closed = _scan_quoted_end(text, q_start, quote)
             raw, next_pos = text[q_start:val_end], val_end + (len(quote) if closed else 0)
         else:
-            stop = _NL_STOP if flag == "--header" else _CLI_STOP
+            stop = _NL_STOP if flag in ("--header", "-h") else _CLI_STOP
             val_end = _scan_unquoted_end(text, val_start, stop)
             raw, next_pos = text[val_start:val_end], val_end
         keep = _is_placeholder(raw)
         if not keep and flag in ("-u", "--user"):
             colon = raw.find(":")
             keep = colon == -1 or _is_placeholder(raw[colon + 1 :])
-        elif not keep and flag == "--header":
-            keep = _is_already_redacted_header(raw)
+        elif not keep and flag in ("--header", "-h"):
+            keep = (flag == "-h" and not _looks_like_header(raw)) or _is_already_redacted_header(raw)
         repl = raw if keep else REDACTED
         out.append((quote + repl + quote) if quote else repl)
-        pos = next_pos
-    out.append(text[pos:])
+        emit_pos = next_pos
+        search_pos = emit_pos
+    out.append(text[emit_pos:])
     return "".join(out)
 
 
@@ -648,39 +756,65 @@ def _redact_bearer_basic(text: str) -> str:
 
 
 def _redact_kv_secrets(text: str) -> str:
-    out, pos = [], 0
-    while (m := _KV_SECRET_RE.search(text, pos)) is not None:
+    out: list[str] = []
+    emit_pos = 0
+    search_pos = 0
+    while (m := _KV_SECRET_RE.search(text, search_pos)) is not None:
         trail, val_start = m.group("trail"), m.end()
         if val_start >= len(text):
             break
         if trail:
             j = m.start()
-            while j > pos and (text[j - 1].isalnum() or text[j - 1] in "_-"):
+            while j > emit_pos and (text[j - 1].isalnum() or text[j - 1] in "_-"):
                 j -= 1
             tlen = len(trail)
-            if j - tlen < pos or text[j - tlen : j] != trail:
-                pos = val_start
+            if j - tlen < emit_pos or text[j - tlen : j] != trail:
+                search_pos = val_start
                 continue
-        out.append(text[pos:val_start])
-        quote, q_start = _match_open_quote(text, val_start)
+        val_end_ws = val_start
+        while val_end_ws < len(text) and _is_hws(text[val_end_ws]):
+            val_end_ws += 1
+        if val_end_ws >= len(text):
+            break
+        out.append(text[emit_pos:val_end_ws])
+        quote, q_start = _match_open_quote(text, val_end_ws)
         if quote:
             val_end, closed = _scan_quoted_end(text, q_start, quote)
             raw = text[q_start:val_end]
             repl = raw if (_is_placeholder(raw) or _is_scheme_redacted(raw)) else REDACTED
             out.append(quote + repl + quote)
-            pos = val_end + (len(quote) if closed else 0)
+            emit_pos = val_end + (len(quote) if closed else 0)
+            search_pos = emit_pos
             continue
-        val_end = _scan_unquoted_end(text, val_start, _UNQUOTED_STOP, allow_inner_quotes=True)
-        raw = text[val_start:val_end]
-        if raw.lower() in ("bearer", "basic") and val_end < len(text) and text[val_end] in " \t":
+        val_end = _scan_unquoted_end(text, val_end_ws, _UNQUOTED_STOP, allow_inner_quotes=True)
+        raw = text[val_end_ws:val_end]
+        if raw.lower() in ("bearer", "basic") and val_end < len(text) and _is_hws(text[val_end]):
             repl, val_end = _scan_auth_scheme_tail(text, raw, val_end, _UNQUOTED_STOP)
             out.append(repl)
-            pos = val_end
+            emit_pos = val_end
+            search_pos = emit_pos
             continue
         out.append(raw if _is_placeholder(raw) else REDACTED)
-        pos = val_end
-    out.append(text[pos:])
+        emit_pos = val_end
+        search_pos = emit_pos
+    out.append(text[emit_pos:])
     return "".join(out)
+
+
+def _redact_truncated_token_tail(text: str) -> str:
+    i = len(text)
+    while i > 0 and text[i - 1] not in " \t\n\"'<>":
+        i -= 1
+    m = _TRUNCATED_TOKEN_PREFIX_RE.search(text, i)
+    if m is None:
+        return text
+    return text[: m.start()] + REDACTED
+
+
+def _cut_atomic_redacted(text: str, cut: int) -> str:
+    rlen = len(REDACTED)
+    idx = text.find(REDACTED, max(0, cut - rlen + 1), cut + rlen - 1)
+    return text[: idx if idx != -1 and idx < cut < idx + rlen else cut]
 
 
 def _apply_limits(text: str, max_len: int | None, max_bytes: int | None) -> str:
@@ -693,9 +827,7 @@ def _apply_limits(text: str, max_len: int | None, max_bytes: int | None) -> str:
         cut = min(cut, max_len - len(suffix))
     if max_bytes is not None:
         cut = min(cut, len(raw_bytes[: max_bytes - len(suffix)].decode("utf-8", errors="ignore")))
-    rlen = len(REDACTED)
-    idx = text.find(REDACTED, max(0, cut - rlen + 1), cut + rlen - 1)
-    return text[: idx if idx != -1 and idx < cut < idx + rlen else cut] + suffix
+    return _cut_atomic_redacted(text, cut) + suffix
 
 
 def sanitize_diagnostic(
@@ -708,7 +840,8 @@ def sanitize_diagnostic(
     """Scrub control characters, redact secrets, and truncate diagnostic text."""
     if (max_len is not None and max_len <= 0) or (max_bytes is not None and max_bytes <= 0):
         return ""
-    text = _coerce_and_cap(value, max_len, max_bytes)
+    capped = max_len is not None or max_bytes is not None
+    text, raw_truncated = _coerce_and_cap(value, max_len, max_bytes)
     if not text:
         return ""
     text = text.replace("\r\n", "\n").translate(_PRE_ANSI_TRANSLATE)
@@ -719,7 +852,9 @@ def sanitize_diagnostic(
     for hint, pattern, repl in _TOKEN_RULES:
         if hint in text:
             text = pattern.sub(repl, text)
-    if "://" in text:
+    if raw_truncated:
+        text = _redact_truncated_token_tail(text)
+    if "://" in text or r":\/" in text or r":\\/" in text:
         text = _redact_url_userinfo(text)
     if ":" in text or "=" in text:
         text = _redact_headers(text)
@@ -728,6 +863,8 @@ def sanitize_diagnostic(
     if ":" in text or "=" in text:
         text = _redact_kv_secrets(text)
     text = _redact_bearer_basic(text)
+    if capped and len(text) > _MAX_RAW_CHARS:
+        text = _cut_atomic_redacted(text, _MAX_RAW_CHARS)
     if single_line:
         text = _WS_RE.sub(" ", text).strip()
     return _apply_limits(text, max_len, max_bytes)
