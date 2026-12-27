@@ -20,7 +20,10 @@ from __future__ import annotations
 import datetime
 import os
 import re
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -59,16 +62,23 @@ def log(msg: str) -> None:
 
 
 def read_devices():
-    if not CONF.is_file():
+    try:
+        if not CONF.is_file():
+            return
+    except OSError:
         return
     try:
-        from stayturgid_device import iter_monitor_hosts
-
-        yield from iter_monitor_hosts(str(CONF))
-        return
+        rows = list(dev.iter_monitor_hosts(str(CONF)))
     except Exception:
-        pass
-    for line in CONF.read_text().splitlines():
+        rows = None
+    if rows is not None:
+        yield from rows
+        return
+    try:
+        content = CONF.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+    for line in content.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -79,22 +89,107 @@ def read_devices():
             yield name, ts_ip, lan
 
 
+_HOST_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_MAX_STATE_BYTES = 64
+
+
+def _valid_host(host: str) -> bool:
+    return bool(_HOST_RE.fullmatch(host)) and host != "." and ".." not in host
+
+
 def read_state(host: str) -> int:
+    if not _valid_host(host):
+        log("Refusing state read for invalid host: %r" % (host,))
+        return 0
+    if os.path.islink(STATE_DIR):
+        log("Refusing state read through symlinked state dir: %r" % (str(STATE_DIR),))
+        return 0
     p = STATE_DIR / host
+    if os.path.islink(p):
+        log("Refusing state read through symlinked state file for host: %r" % (host,))
+        return 0
+    if os.path.dirname(os.path.realpath(p)) != os.path.realpath(STATE_DIR):
+        log("Refusing state read outside state dir for host: %r" % (host,))
+        return 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        return int(p.read_text().strip() or "0")
-    except (OSError, ValueError):
+        fd = os.open(p, flags)
+    except OSError:
+        return 0
+    raw = b""
+    f = None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return 0
+        f = os.fdopen(fd, "rb")
+        raw = f.read(_MAX_STATE_BYTES + 1)
+    except OSError:
+        return 0
+    finally:
+        try:
+            if f is not None:
+                f.close()
+            else:
+                os.close(fd)
+        except OSError:
+            pass
+    if len(raw) > _MAX_STATE_BYTES:
+        return 0
+    try:
+        text = raw.decode("ascii").strip()
+        if not text or not text.isdigit():
+            return 0
+        return int(text)
+    except (UnicodeDecodeError, ValueError):
         return 0
 
 
 def write_state(host: str, n: int) -> None:
+    if not _valid_host(host):
+        log("Refusing state write for invalid host: %r" % (host,))
+        return
+    if os.path.islink(STATE_DIR):
+        log("Refusing state write through symlinked state dir: %r" % (str(STATE_DIR),))
+        return
+    path = STATE_DIR / host
+    if os.path.islink(path):
+        log("Refusing state write to symlink target for host: %r" % (host,))
+        return
+    if os.path.dirname(os.path.realpath(path)) != os.path.realpath(STATE_DIR):
+        log("Refusing state write outside state dir for host: %r" % (host,))
+        return
+    tmp_path: str | None = None
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_DIR / (host + ".tmp")
-        tmp.write_text(str(n))
-        tmp.rename(STATE_DIR / host)
-    except OSError:
-        pass
+        # Re-check after mkdir in case state_dir or target became a symlink.
+        if os.path.islink(STATE_DIR):
+            log("Refusing state write through symlinked state dir: %r" % (str(STATE_DIR),))
+            return
+        if os.path.islink(path):
+            log("Refusing state write to symlink target for host: %r" % (host,))
+            return
+        fd, tmp_path = tempfile.mkstemp(prefix=".fire-help-", dir=STATE_DIR)
+        f = None
+        try:
+            os.fchmod(fd, 0o600)
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            f.write(str(n))
+            f.flush()
+        finally:
+            if f is not None:
+                f.close()
+            else:
+                os.close(fd)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as e:
+        log("Failed to write state for %s: %s" % (host, e))
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def adb_targets(name: str, ts_ip: str, lan_ip: str) -> list[str]:
@@ -115,7 +210,11 @@ def adb_targets(name: str, ts_ip: str, lan_ip: str) -> list[str]:
         seen.add(t)
         out.append(t)
 
-    usb = dev.usb_serial_for(name)
+    try:
+        usb = (dev.usb_serial_for(name) or "").strip()
+    except (OSError, ValueError) as e:
+        log("%s failed to read USB serial: %s" % (name, e))
+        return out
     if usb in ("", "-"):
         log("%s has no USB serial in devices.conf: no identity-checked adb endpoint" % name)
         return out
@@ -124,8 +223,9 @@ def adb_targets(name: str, ts_ip: str, lan_ip: str) -> list[str]:
     except Exception:
         resolved = ""
     # resolve_adb answers with the bare alias when nothing is reachable: not an endpoint to adb connect.
-    if resolved and resolved != name:
-        add(resolved)
+    resolved_str = resolved.strip() if isinstance(resolved, str) else ""
+    if resolved_str and resolved_str != name:
+        add(resolved_str)
     return out
 
 
@@ -136,7 +236,12 @@ _MANAGED_SHIZUKU_VERSION_RE = re.compile(r"(?:ShizukuTendCF|Shizuku\+)\s+\d+(?:\
 def shizuku_tendcf_revision(text: str | None) -> int | None:
     """Read the revision of either managed manager label in a diagnostic report."""
     match = _MANAGED_SHIZUKU_VERSION_RE.search(text or "")
-    return int(match.group(1)) if match else None
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
 def ensure_wireless_debugging(target: str, name: str | None = None) -> str:
@@ -149,15 +254,18 @@ def ensure_wireless_debugging(target: str, name: str | None = None) -> str:
     del name  # kept so existing callers can still pass the host label
     try:
         fph._ensure_connected(target)
-    except SystemExit as e:
+    except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
         return "skip:%s" % e
-    cur = fph._shell(target, "settings get global adb_wifi_enabled", timeout=10)
-    val = (cur.stdout or "").strip().replace("\r", "")
-    if val in ("1", "true"):
-        return "up"
-    fph._shell(target, "settings put global adb_wifi_enabled 1", timeout=10)
-    time.sleep(1)
-    again = fph._shell(target, "settings get global adb_wifi_enabled", timeout=10)
+    try:
+        cur = fph._shell(target, "settings get global adb_wifi_enabled", timeout=10)
+        val = (cur.stdout or "").strip().replace("\r", "")
+        if val in ("1", "true"):
+            return "up"
+        fph._shell(target, "settings put global adb_wifi_enabled 1", timeout=10)
+        time.sleep(1)
+        again = fph._shell(target, "settings get global adb_wifi_enabled", timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "FAILED:%s" % e
     val2 = (again.stdout or "").strip().replace("\r", "")
     if val2 in ("1", "true"):
         return "repaired"
@@ -168,17 +276,21 @@ def needs_help(target: str) -> tuple[bool, bool]:
     """Return (need_shizuku, need_handsets)."""
     try:
         fph._ensure_connected(target)
-    except SystemExit as e:
+    except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
         log("%s connect fail: %s" % (target, e))
         return False, False
-    sh = fph._shell(target, "pgrep -f '[s]hizuku_(plus_)?server' >/dev/null && echo up", timeout=10)
-    need_sh = "up" not in (sh.stdout or "")
-    hs = fph._shell(
-        target,
-        "toybox nc -z 127.0.0.1 %d >/dev/null 2>&1 && echo up || echo down" % HANDSETS_PORT,
-        timeout=10,
-    )
-    need_hs = "up" not in (hs.stdout or "")
+    try:
+        sh = fph._shell(target, "pgrep -f '[s]hizuku_(plus_)?server' >/dev/null && echo up", timeout=10)
+        need_sh = "up" not in (sh.stdout or "")
+        hs = fph._shell(
+            target,
+            "toybox nc -z 127.0.0.1 %d >/dev/null 2>&1 && echo up || echo down" % HANDSETS_PORT,
+            timeout=10,
+        )
+        need_hs = "up" not in (hs.stdout or "")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("%s probe fail: %s" % (target, e))
+        return False, False
     return need_sh, need_hs
 
 
@@ -188,15 +300,27 @@ def help_host(name: str, ts_ip: str, lan_ip: str) -> None:
     if not targets:
         log("%s no adb targets" % name)
         return
+    try:
+        usb = (dev.usb_serial_for(name) or "").strip()
+    except (OSError, ValueError) as e:
+        log("%s failed to read USB serial: %s" % (name, e))
+        return
+    if usb in ("", "-"):
+        log("%s has no USB serial in devices.conf: no identity-checked adb endpoint" % name)
+        return
     target = None
-    usb = dev.usb_serial_for(name)
     for t in targets:
         try:
             fph._ensure_connected(t)
-        except SystemExit:
+        except (SystemExit, OSError, subprocess.TimeoutExpired):
             continue
         # Whatever answered must be this device, not the phone that now holds its old address.
-        if t != usb and not dev.endpoint_identity_ok(t, usb, report=log):
+        try:
+            identity_ok = t == usb or dev.endpoint_identity_ok(t, usb, report=log)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("%s identity check error for %s: %s" % (name, t, e))
+            continue
+        if not identity_ok:
             continue
         target = t
         break
@@ -222,10 +346,18 @@ def help_host(name: str, ts_ip: str, lan_ip: str) -> None:
 
     actions = ["wifi=%s" % wifi]
     if need_sh:
-        rc = fph.cmd_shizuku_start(target)
+        try:
+            rc = fph.cmd_shizuku_start(target)
+        except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
+            log("%s shizuku start error via %s: %s" % (name, target, e))
+            rc = 1
         actions.append("shizuku=%s" % ("ok" if rc == 0 else "fail"))
     if need_hs:
-        rc = fph.cmd_handsets_start(target, HANDSETS_PORT)
+        try:
+            rc = fph.cmd_handsets_start(target, HANDSETS_PORT)
+        except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
+            log("%s handsets start error via %s: %s" % (name, target, e))
+            rc = 1
         actions.append("handsets=%s" % ("ok" if rc == 0 else "fail"))
     log("%s help via %s: %s" % (name, target, " ".join(actions)))
     # Re-check
@@ -239,9 +371,18 @@ def help_host(name: str, ts_ip: str, lan_ip: str) -> None:
 def main() -> int:
     if SKIP:
         return 0
-    if not CONF.is_file():
+    try:
+        if not CONF.is_file():
+            return 0
+    except OSError as e:
+        log("cannot access %s: %s" % (CONF, e))
         return 0
-    for name, ts_ip, lan_ip in read_devices():
+    try:
+        devices = list(read_devices())
+    except Exception as e:
+        log("failed reading devices from %s: %s" % (CONF, e))
+        return 0
+    for name, ts_ip, lan_ip in devices:
         if name not in FIRE_HOSTS:
             continue
         try:
@@ -252,4 +393,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130)
