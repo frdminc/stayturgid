@@ -64,10 +64,10 @@ it off without deleting code.
 
 ### 2. Plist template (`templates/<name>.plist.j2`)
 
-| Pattern          | Keys                                                          | Example                   |
-| ---------------- | ------------------------------------------------------------- | ------------------------- |
-| KeepAlive server | `RunAtLoad: true`, `KeepAlive: true`, `ThrottleInterval`      | hermes-gateway, dashboard |
-| Interval cron    | `RunAtLoad: true`, `StartInterval` or `StartCalendarInterval` | fleet-health, fire-help   |
+| Pattern          | Keys                                                                        | Example                   |
+| ---------------- | --------------------------------------------------------------------------- | ------------------------- |
+| KeepAlive server | `RunAtLoad: true`, `KeepAlive: {SuccessfulExit: false}`, `ThrottleInterval` | hermes-gateway, dashboard |
+| Interval cron    | `RunAtLoad: true`, `StartInterval` or `StartCalendarInterval`               | fleet-health, fire-help   |
 
 Always include `StandardOutPath` and `StandardErrorPath` — even `/dev/null` is
 better than launchd's default windmill logs.
@@ -216,13 +216,19 @@ it later never requires a registry schema/contract_version bump.
 
 ```xml
 <key>RunAtLoad</key><true/>
-<key>KeepAlive</key><true/>
+<key>KeepAlive</key>
+<dict>
+    <key>SuccessfulExit</key>
+    <false/>
+</dict>
 <key>ThrottleInterval</key><integer>30</integer>
 ```
 
-Use when the process should run forever and restart on crash. `ThrottleInterval`
-prevents rapid crash loops. For servers with an HTTP health endpoint, add
-`health_url` to the service entry in `agents_ensure.yml`.
+Use when the process should run forever and restart on abnormal exit. Avoid bare
+`<KeepAlive><true/>` (#321): conditional `SuccessfulExit: false` lets a clean
+exit `0` stop restart loops, while abnormal exits stay throttled by
+`ThrottleInterval` to prevent rapid crash loops. For servers with an HTTP health
+endpoint, add `health_url` to the service entry in `agents_ensure.yml`.
 
 ### Interval-based (periodic job)
 
