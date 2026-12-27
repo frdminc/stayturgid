@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -658,16 +659,37 @@ def api_pending_ui_done(host: str):
     mac_path = Path(os.path.expanduser("~")) / ".config" / "stayturgid" / "state" / "pending_ui.json"
     updated = False
     if mac_path.is_file():
+        tmp_path: str | None = None
         try:
-            with open(mac_path) as f:
+            with open(mac_path, encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
             if data.get("host") == host:
                 data["status"] = "done"
-                with open(mac_path, "w") as f:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=mac_path.parent,
+                    prefix=".pending_ui.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = f.name
                     json.dump(data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, mac_path)
+                tmp_path = None
                 updated = True
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            print(f"warning: failed to update {mac_path}: {exc}", file=sys.stderr)
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     # 2. Update Device-side pending UI file
     serial = None
