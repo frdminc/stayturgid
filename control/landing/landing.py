@@ -85,6 +85,10 @@ class _UnsafeFileError(OSError):
     """Raised when a file or directory fails non-symlink regular-file checks."""
 
 
+class _StateCapacityError(ValueError):
+    """Raised when serialized state exceeds MAX_STATE_BYTES."""
+
+
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _BIDI_AND_ZW_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _LINE_SEP_RE = re.compile(r"\r\n|\r|\u2028|\u2029")
@@ -241,6 +245,13 @@ def _parse_int_bounded(raw: str) -> int:
     return int(raw)
 
 
+def _parse_float_finite(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise _StrictJsonError("non-finite JSON float")
+    return value
+
+
 def _reject_json_constant(name: str) -> Any:
     raise _StrictJsonError(f"disallowed JSON constant: {name}")
 
@@ -294,6 +305,7 @@ def _strict_json_loads(text: str, *, max_bytes: int = MAX_STATE_BYTES) -> dict[s
         loaded = json.loads(
             text,
             parse_int=_parse_int_bounded,
+            parse_float=_parse_float_finite,
             parse_constant=_reject_json_constant,
             object_pairs_hook=_reject_dup_keys,
         )
@@ -426,7 +438,10 @@ def _write_atomic_checked(path: Path, data: bytes, *, max_bytes: int = MAX_STATE
     leaf = path.name
     if _validate_template_name(leaf) is None:
         raise _UnsafeFileError("invalid target filename")
-    dir_fd = _open_parent_dir_nofollow(path)
+    if _validate_path_str(str(path), max_len=MAX_PATH_LEN) is None:
+        raise _UnsafeFileError("invalid target path")
+    target_path = path if path.is_absolute() else Path.cwd() / path
+    dir_fd = _open_parent_dir_nofollow(target_path)
     tmp_name: str | None = None
     try:
         try:
@@ -467,35 +482,50 @@ def _safe_read_json_file(path: Path) -> tuple[dict[str, Any] | None, bool]:
         return None, True
 
 
-def _safe_load_state() -> dict[str, Any]:
+def _serialize_state(data: dict[str, Any]) -> bytes:
+    payload = (json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    if len(payload) > MAX_STATE_BYTES:
+        raise _StateCapacityError("state payload exceeds max write bytes")
+    return payload
+
+
+def _load_state_checked() -> tuple[dict[str, Any], bool]:
+    """Load state and return (data, ok), where ok=False means existing state was rejected."""
     if state.load_state is not _ORIG_LOAD_STATE:
         try:
-            loaded = state.load_state()
+            loaded: object = state.load_state()
         except (OSError, ValueError, TypeError, RecursionError):
-            return {}
-        return loaded if isinstance(loaded, dict) else {}
+            return {}, False
+        if isinstance(loaded, dict):
+            return loaded, True
+        return {}, False
 
     runtime, existed = _safe_read_json_file(state.STATE_FILE)
     if runtime is not None:
-        return runtime
+        return runtime, True
     if existed:
-        return {}
+        return {}, False
     legacy, _ = _safe_read_json_file(state.CATALOG_FILE)
     if legacy is not None:
         try:
-            payload = (json.dumps(legacy, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            payload = _serialize_state(legacy)
             _write_atomic_checked(state.STATE_FILE, payload, max_bytes=MAX_STATE_BYTES)
-        except OSError:
+        except (OSError, ValueError, TypeError):
             pass
-        return legacy
-    return {}
+        return legacy, True
+    return {}, True
+
+
+def _safe_load_state() -> dict[str, Any]:
+    loaded, _ok = _load_state_checked()
+    return loaded
 
 
 def _safe_write_state(data: dict[str, Any]) -> None:
     if state.write_state is not _ORIG_WRITE_STATE:
         state.write_state(data)
         return
-    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = _serialize_state(data)
     _write_atomic_checked(state.STATE_FILE, payload, max_bytes=MAX_STATE_BYTES)
 
 
@@ -526,8 +556,8 @@ def _load_services() -> list[dict[str, Any]]:
     return services
 
 
-def _load_hidden() -> list[str]:
-    raw = _safe_load_state().get("hidden", [])
+def _extract_hidden(loaded: dict[str, Any]) -> list[str]:
+    raw = loaded.get("hidden", [])
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -538,19 +568,33 @@ def _load_hidden() -> list[str]:
     return out
 
 
+def _load_hidden() -> list[str]:
+    return _extract_hidden(_safe_load_state())
+
+
 def _load_last_scan() -> str:
     raw = _safe_load_state().get("last_scan", "")
     return _sanitize_field_str(raw, max_bytes=128)
 
 
-def _save_hidden(hidden: list[str]) -> None:
+def _save_hidden_for_state(base: dict[str, Any], hidden: list[str]) -> None:
     valid_hidden = sorted({u for u in (_validate_service_url(x) for x in hidden[:MAX_HIDDEN_URLS]) if u is not None})
-    data = dict(_safe_load_state())
+    data = dict(base)
     data["hidden"] = valid_hidden
+    _safe_write_state(data)
+
+
+def _save_hidden(hidden: list[str]) -> bool:
+    loaded, ok = _load_state_checked()
+    if not ok:
+        _emit_diag("refusing to save hidden services: existing state could not be loaded safely")
+        return False
     try:
-        _safe_write_state(data)
-    except OSError as exc:
+        _save_hidden_for_state(loaded, hidden)
+    except (OSError, ValueError, TypeError) as exc:
         _emit_diag(f"failed to save hidden services: {exc}")
+        return False
+    return True
 
 
 def _emit_diag(message: str) -> None:
@@ -623,10 +667,13 @@ def _run_bounded(
     )
     buffers: dict[int, bytearray] = {}
     streams: dict[int, str] = {}
-    stdout_fd = proc.stdout.fileno() if proc.stdout is not None else -1
-    stderr_fd = proc.stderr.fileno() if proc.stderr is not None else -1
-    sel = selectors.DefaultSelector()
+    stdout_fd = -1
+    stderr_fd = -1
+    sel: selectors.BaseSelector | None = None
     try:
+        stdout_fd = proc.stdout.fileno() if proc.stdout is not None else -1
+        stderr_fd = proc.stderr.fileno() if proc.stderr is not None else -1
+        sel = selectors.DefaultSelector()
         for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
             if stream is not None:
                 fd = stream.fileno()
@@ -637,7 +684,6 @@ def _run_bounded(
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _reap_process_group(proc)
                 raise subprocess.TimeoutExpired(list(cmd), timeout)
             events = sel.select(timeout=min(remaining, 0.2))
             for key, _mask in events:
@@ -652,25 +698,26 @@ def _run_bounded(
                 buf = buffers[fd]
                 buf.extend(chunk)
                 if len(buf) > max_output_bytes:
-                    _reap_process_group(proc)
                     raise _OutputLimitExceeded(f"{streams[fd]} exceeded {max_output_bytes} bytes")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _reap_process_group(proc)
             raise subprocess.TimeoutExpired(list(cmd), timeout)
-        try:
-            rc = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            _reap_process_group(proc)
-            raise
-    except KeyboardInterrupt:
+        rc = proc.wait(timeout=remaining)
+    except BaseException:
         _reap_process_group(proc)
         raise
     finally:
-        sel.close()
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
-                stream.close()
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     stdout_bytes = bytes(buffers.get(stdout_fd, b""))
     stderr_bytes = bytes(buffers.get(stderr_fd, b""))
     return rc, stdout_bytes.decode("utf-8", errors="replace"), stderr_bytes.decode("utf-8", errors="replace")
@@ -715,12 +762,25 @@ def hide() -> tuple[str, int]:
     url = _validate_service_url(raw_url)
     if url is None:
         return "", 400
-    hidden = _load_hidden()
+    loaded, ok = _load_state_checked()
+    if not ok:
+        _emit_diag("refusing to save hidden services: existing state could not be loaded safely")
+        return "", 409
+    hidden = _extract_hidden(loaded)
     if url not in hidden:
         if len(hidden) >= MAX_HIDDEN_URLS:
             return "", 400
         hidden.append(url)
-    _save_hidden(hidden)
+    try:
+        _save_hidden_for_state(loaded, hidden)
+    except _StateCapacityError:
+        return "", 400
+    except (ValueError, TypeError) as exc:
+        _emit_diag(f"failed to save hidden services: {exc}")
+        return "", 400
+    except OSError as exc:
+        _emit_diag(f"failed to save hidden services: {exc}")
+        return "", 500
     return "", 204
 
 

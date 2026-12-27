@@ -532,3 +532,264 @@ def test_http_routes_render_hide_rescan_health_and_main(tmp_path: Path, monkeypa
             landing._parse_port(bad_port)
     with patch.object(landing.app, "run", side_effect=KeyboardInterrupt):
         assert landing.main(["--port", "8088"]) == 130
+
+
+def test_finite_float_parsing_and_serialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw in ('{"n": 1e400}', '{"n": -1e400}', '{"services": [{"url": "http://example"}], "n": 1e400}'):
+        with pytest.raises(landing._StrictJsonError):
+            landing._strict_json_loads(raw)
+
+    runtime = tmp_path / "services.json"
+    monkeypatch.setattr(state, "STATE_FILE", runtime)
+    with pytest.raises(ValueError):
+        landing._safe_write_state({"services": [], "bad": float("inf")})
+    assert not runtime.exists()
+
+    # Non-finite value returned by a monkeypatched loader is rejected cleanly by _save_hidden.
+    monkeypatch.setattr(state, "load_state", lambda: {"services": [], "hidden": [], "bad": float("nan")})
+    stderr_buf = io.StringIO()
+    with patch.object(landing.sys, "stderr", stderr_buf):
+        assert landing._save_hidden(["http://example"]) is False
+    assert not runtime.exists()
+    assert "failed to save hidden services" in stderr_buf.getvalue()
+
+    # Legacy migration handles ValueError from serialization without crashing.
+    monkeypatch.setattr(state, "load_state", landing._ORIG_LOAD_STATE)
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text('{"services": [], "hidden": []}', encoding="utf-8")
+    monkeypatch.setattr(state, "CATALOG_FILE", catalog)
+    with patch.object(landing, "_serialize_state", side_effect=ValueError("non-finite")):
+        loaded, ok = landing._load_state_checked()
+    assert ok is True
+    assert loaded == {"services": [], "hidden": []}
+    assert not runtime.exists()
+
+
+def test_relative_state_paths_normalized_without_resolving_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    rel_target = Path("services.json")
+    landing._write_atomic_checked(rel_target, b'{"services": []}\n')
+    assert rel_target.is_file()
+    assert stat.S_IMODE(rel_target.stat().st_mode) == 0o600
+
+    rel_nested = Path("sub/services.json")
+    landing._write_atomic_checked(rel_nested, b'{"services": []}\n')
+    assert rel_nested.is_file()
+    assert stat.S_IMODE(rel_nested.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(rel_nested.stat().st_mode) == 0o600
+
+    # Relative symlinked parent and parent traversal must still be rejected.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "sym_rel").symlink_to(outside)
+    with pytest.raises(OSError):
+        landing._write_atomic_checked(Path("sym_rel/state.json"), b"{}")
+    assert list(outside.iterdir()) == []
+    with pytest.raises(landing._UnsafeFileError):
+        landing._write_atomic_checked(Path("../escape.json"), b"{}")
+
+    # Relative STATE_FILE works for migration and /hide.
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"services": [{"url": "http://example", "label": "Ex", "group": "mac"}]}))
+    monkeypatch.setattr(state, "CATALOG_FILE", catalog)
+    monkeypatch.setattr(state, "STATE_FILE", Path("migrated.json"))
+    client = landing.app.test_client()
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 204
+    saved = json.loads((tmp_path / "migrated.json").read_text(encoding="utf-8"))
+    assert saved["hidden"] == ["http://example"]
+
+
+def test_hide_refuses_to_overwrite_rejected_existing_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = tmp_path / "services.json"
+    monkeypatch.setattr(state, "STATE_FILE", runtime)
+    client = landing.app.test_client()
+
+    # Valid JSON exceeding MAX_STATE_BYTES must be left untouched.
+    oversized = json.dumps({"services": [{"url": "http://example"}], "pad": "x" * (landing.MAX_STATE_BYTES + 16)})
+    runtime.write_text(oversized, encoding="utf-8")
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 409
+    assert runtime.read_text(encoding="utf-8") == oversized
+    assert landing._save_hidden(["http://example"]) is False
+    assert runtime.read_text(encoding="utf-8") == oversized
+
+    # Corrupt JSON must be left untouched.
+    runtime.write_text("{not valid json", encoding="utf-8")
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 409
+    assert runtime.read_text(encoding="utf-8") == "{not valid json"
+
+    # Existing state with overflowing float must be left untouched.
+    overflow_json = '{"services":[{"url":"http://example"}],"n":1e400}'
+    runtime.write_text(overflow_json, encoding="utf-8")
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 409
+    assert runtime.read_text(encoding="utf-8") == overflow_json
+
+    # Existing symlink must be left untouched.
+    real = tmp_path / "real.json"
+    real.write_text('{"keep": true}\n', encoding="utf-8")
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(real)
+    monkeypatch.setattr(state, "STATE_FILE", sym)
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 409
+    assert real.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+    # Monkeypatched loader error must not invoke write_state.
+    written: list[dict[str, object]] = []
+    monkeypatch.setattr(state, "load_state", lambda: (_ for _ in ()).throw(OSError("boom")))
+    monkeypatch.setattr(state, "write_state", lambda data: written.append(dict(data)))
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 409
+    assert written == []
+
+    # Monkeypatched loader returning non-dict must not invoke write_state.
+    monkeypatch.setattr(state, "load_state", lambda: ["not", "a", "dict"])
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 409
+    assert written == []
+
+    # Missing state file (and no legacy catalog) still allows normal /hide creation.
+    monkeypatch.setattr(state, "load_state", landing._ORIG_LOAD_STATE)
+    monkeypatch.setattr(state, "write_state", landing._ORIG_WRITE_STATE)
+    monkeypatch.setattr(state, "CATALOG_FILE", tmp_path / "no_catalog.json")
+    fresh = tmp_path / "fresh.json"
+    monkeypatch.setattr(state, "STATE_FILE", fresh)
+    assert client.post("/hide", data={"url": "http://example"}).status_code == 204
+    assert json.loads(fresh.read_text(encoding="utf-8")) == {"hidden": ["http://example"]}
+
+
+def test_hide_returns_400_when_serialized_state_exceeds_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Compact JSON with 2,090 distinct 2,000-byte ASCII URLs fits under 4 MiB,
+    # while indented serialization exceeds 4 MiB.
+    prefix = "http://example.com/"
+    pad_len = 2000 - len(prefix) - 6
+    urls = [f"{prefix}{i:06d}{'a' * pad_len}" for i in range(2090)]
+    compact = json.dumps({"hidden": urls}, separators=(",", ":"))
+    assert len(compact.encode("utf-8")) < landing.MAX_STATE_BYTES
+    assert len(json.dumps({"hidden": urls}, indent=2, sort_keys=True).encode("utf-8")) > landing.MAX_STATE_BYTES
+
+    runtime = tmp_path / "services.json"
+    runtime.write_text(compact, encoding="utf-8")
+    monkeypatch.setattr(state, "STATE_FILE", runtime)
+    client = landing.app.test_client()
+
+    assert client.post("/hide", data={"url": ""}).status_code == 204
+    stderr_buf = io.StringIO()
+    with patch.object(landing.sys, "stderr", stderr_buf):
+        resp = client.post("/hide", data={"url": "http://example.com/new"})
+    assert resp.status_code == 400
+    assert stderr_buf.getvalue() == ""
+    assert runtime.read_text(encoding="utf-8") == compact
+
+
+def test_run_bounded_reaps_child_and_closes_pipes_on_selector_and_read_errors() -> None:
+    class _FakePipe:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+            self.closed = False
+
+        def fileno(self) -> int:
+            return self._fd
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        pid = 99999
+
+        def __init__(self) -> None:
+            self.stdout = _FakePipe(101)
+            self.stderr = _FakePipe(102)
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    # Failure in selectors.DefaultSelector() still reaps child and closes pipes.
+    proc1 = _FakeProc()
+    reaped1: list[object] = []
+    with (
+        patch.object(landing.subprocess, "Popen", return_value=proc1),
+        patch.object(landing.selectors, "DefaultSelector", side_effect=OSError(errno.EMFILE, "too many open files")),
+        patch.object(landing, "_reap_process_group", side_effect=lambda p: reaped1.append(p)),
+    ):
+        with pytest.raises(OSError):
+            landing._run_bounded(["dummy"], timeout=5.0)
+    assert reaped1 == [proc1]
+    assert proc1.stdout.closed is True
+    assert proc1.stderr.closed is True
+
+    # Failure in sel.register() reaps child and closes selector and pipes.
+    proc2 = _FakeProc()
+    reaped2: list[object] = []
+
+    class _FailRegisterSelector:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def register(self, fileobj: object, events: int) -> None:
+            raise OSError(errno.ENOMEM, "no memory")
+
+        def close(self) -> None:
+            self.closed = True
+
+    sel2 = _FailRegisterSelector()
+    with (
+        patch.object(landing.subprocess, "Popen", return_value=proc2),
+        patch.object(landing.os, "set_blocking"),
+        patch.object(landing.selectors, "DefaultSelector", return_value=sel2),
+        patch.object(landing, "_reap_process_group", side_effect=lambda p: reaped2.append(p)),
+    ):
+        with pytest.raises(OSError):
+            landing._run_bounded(["dummy"], timeout=5.0)
+    assert reaped2 == [proc2]
+    assert sel2.closed is True
+    assert proc2.stdout.closed is True
+    assert proc2.stderr.closed is True
+
+    # Failure in os.read() reaps child and closes selector and pipes.
+    proc3 = _FakeProc()
+    reaped3: list[object] = []
+
+    class _Key:
+        def __init__(self, fd: int, fileobj: object) -> None:
+            self.fd = fd
+            self.fileobj = fileobj
+
+    class _OneShotSelector:
+        def __init__(self) -> None:
+            self.closed = False
+            self._map: dict[int, object] = {}
+
+        def register(self, fileobj: Any, events: int) -> None:
+            self._map[fileobj.fileno()] = fileobj
+
+        def get_map(self) -> dict[int, object]:
+            return self._map
+
+        def select(self, timeout: float | None = None) -> list[tuple[_Key, int]]:
+            return [(_Key(101, self._map[101]), 1)]
+
+        def unregister(self, fileobj: Any) -> None:
+            self._map.pop(fileobj.fileno(), None)
+
+        def close(self) -> None:
+            self.closed = True
+
+    sel3 = _OneShotSelector()
+    with (
+        patch.object(landing.subprocess, "Popen", return_value=proc3),
+        patch.object(landing.os, "set_blocking"),
+        patch.object(landing.os, "read", side_effect=OSError(errno.EIO, "io error")),
+        patch.object(landing.selectors, "DefaultSelector", return_value=sel3),
+        patch.object(landing, "_reap_process_group", side_effect=lambda p: reaped3.append(p)),
+    ):
+        with pytest.raises(OSError):
+            landing._run_bounded(["dummy"], timeout=5.0)
+    assert reaped3 == [proc3]
+    assert sel3.closed is True
+    assert proc3.stdout.closed is True
+    assert proc3.stderr.closed is True
