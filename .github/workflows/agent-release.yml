@@ -58,7 +58,7 @@ defaults:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-build-ubuntu-2604' || 'ubuntu-latest' }}
     permissions:
       contents: read
     container:
@@ -104,7 +104,7 @@ jobs:
     # APK is crafted to hurt its parser, nothing worth stealing is on this runner.
     needs: build
     if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.sign)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-check-ubuntu-2604' || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -130,7 +130,7 @@ jobs:
     # The only job with the release key, and it has no write token: it signs and uploads, nothing else.
     # `environment` is restricted to master, so no other branch can read the secrets.
     needs: [build, check]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-sign-ubuntu-2604' || 'ubuntu-latest' }}
     environment: agent-release
     permissions:
       contents: read
@@ -170,7 +170,7 @@ jobs:
     # It binds the content to the tag (fleet certificate, our package, versionCode == the tag's number) and
     # hands the digest it approved to `release`, so the job with the write token never parses the APK.
     needs: [build, sign]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-verify-ubuntu-2604' || 'ubuntu-latest' }}
     permissions:
       contents: read
     outputs:
@@ -198,7 +198,7 @@ jobs:
     # The only job with a write token, and it has no key and no environment secret. It publishes the file
     # `verify` approved (same SHA-256) and parses nothing.
     needs: [build, verify]
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-release-ubuntu-2604' || 'ubuntu-latest' }}
     permissions:
       contents: write
     steps:
