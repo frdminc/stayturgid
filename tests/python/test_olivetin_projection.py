@@ -430,3 +430,767 @@ def test_merge_config_rejects_missing_or_malformed_ids() -> None:
             product_version="1",
             product_commit="c",
         )
+
+
+# ── Hardening: YAML, validation, symlink, and atomic write guards ───────────
+
+
+class _PlanError(RuntimeError):
+    pass
+
+
+class _ForeignError(RuntimeError):
+    pass
+
+
+def _merge_kwargs(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "fragment_text": "actions:\n  - id: stayturgid_ok\n    shell: echo ok\n",
+        "user_text": None,
+        "listen_address": "127.0.0.1:1337",
+        "webui_dir": "/opt/olivetin/webui",
+        "product_version": "1.0.0",
+        "product_commit": "c" * 40,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_load_action_list_rejects_oversized_and_bad_unicode_inputs() -> None:
+    import pytest
+
+    huge = "actions: []\n" + ("#" * (op._MAX_YAML_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        op.merge_config(**_merge_kwargs(fragment_text=huge))
+
+    # Fewer characters than _MAX_YAML_BYTES, but > _MAX_YAML_BYTES UTF-8 bytes.
+    utf8_huge = "actions: []\n#" + ("é" * (op._MAX_YAML_BYTES // 2 + 16))
+    assert len(utf8_huge) <= op._MAX_YAML_BYTES
+    with pytest.raises(ValueError, match="exceeds"):
+        op.merge_config(**_merge_kwargs(user_text=utf8_huge))
+
+    with pytest.raises(ValueError, match="invalid Unicode"):
+        op.merge_config(**_merge_kwargs(user_text="actions: []\n# \ud800"))
+
+
+def test_load_action_list_rejects_duplicate_keys_and_allows_merge_override() -> None:
+    import pytest
+
+    dup_action_key = "actions:\n  - id: stayturgid_a\n    id: stayturgid_b\n    shell: echo hi\n"
+    with pytest.raises(ValueError, match="duplicate key"):
+        op.merge_config(**_merge_kwargs(fragment_text=dup_action_key))
+
+    dup_bool_int = "actions: []\nextra:\n  1: a\n  true: b\n"
+    with pytest.raises(ValueError, match="duplicate key"):
+        op.merge_config(**_merge_kwargs(fragment_text=dup_bool_int))
+
+    dup_nan = "actions: []\nextra:\n  .nan: a\n  .nan: b\n"
+    with pytest.raises(ValueError, match="duplicate key"):
+        op.merge_config(**_merge_kwargs(fragment_text=dup_nan))
+
+    merge_ok = (
+        "base: &base\n"
+        "  shell: echo from-base\n"
+        "actions:\n"
+        "  - <<: *base\n"
+        "    id: stayturgid_merged\n"
+        "    shell: echo overridden\n"
+    )
+    rendered = op.merge_config(**_merge_kwargs(fragment_text=merge_ok))
+    parsed = yaml.safe_load(rendered.decode("utf-8"))
+    assert parsed["actions"] == [{"shell": "echo overridden", "id": "stayturgid_merged"}]
+
+
+def test_load_action_list_rejects_depth_bombs_aliases_cycles_and_bad_scalars() -> None:
+    import pytest
+
+    too_deep = "actions: []\nextra: " + ("[" * 40) + "1" + ("]" * 40) + "\n"
+    with pytest.raises(ValueError, match="depth"):
+        op.merge_config(**_merge_kwargs(fragment_text=too_deep))
+
+    # Exponential DAG expansion with few aliases (< _MAX_YAML_ALIASES) and small input.
+    lines = ["actions: []", "a0: &a0 [x, x]"]
+    for idx in range(1, 20):
+        lines.append(f"a{idx}: &a{idx} [*a{idx - 1}, *a{idx - 1}]")
+    with pytest.raises(ValueError, match="expanded node count"):
+        op.merge_config(**_merge_kwargs(fragment_text="\n".join(lines) + "\n"))
+
+    # Direct alias count bomb.
+    many_aliases = "actions: []\nbase: &b 1\nitems: [" + ", ".join(["*b"] * 120) + "]\n"
+    with pytest.raises(ValueError, match="alias count"):
+        op.merge_config(**_merge_kwargs(fragment_text=many_aliases))
+
+    # Cyclic self-reference.
+    cyclic = "actions: []\nloop: &l\n  self: *l\n"
+    with pytest.raises(ValueError, match="cyclic"):
+        op.merge_config(**_merge_kwargs(fragment_text=cyclic))
+
+    with pytest.raises(ValueError, match="YAML mapping key"):
+        op.merge_config(**_merge_kwargs(fragment_text="actions: []\n123: bad\n"))
+
+    with pytest.raises(ValueError, match="non-finite"):
+        op.merge_config(**_merge_kwargs(fragment_text="actions: []\nextra: .inf\n"))
+
+    with pytest.raises(ValueError, match="control or format|NUL"):
+        op.merge_config(**_merge_kwargs(fragment_text='actions:\n  - id: stayturgid_a\n    shell: "echo \\u202e"\n'))
+
+    # Newlines and tabs remain permitted inside shell blocks.
+    multiline = "actions:\n  - id: stayturgid_a\n    shell: |\n      echo one\n      \techo two\n"
+    assert b"stayturgid_a" in op.merge_config(**_merge_kwargs(fragment_text=multiline))
+
+
+def test_load_action_list_catches_recursion_error(monkeypatch: Any) -> None:
+    import pytest
+
+    def _boom(self: Any) -> Any:
+        raise RecursionError("synthetic recursion")
+
+    monkeypatch.setattr(op._UniqueKeySafeLoader, "get_single_data", _boom)
+    with pytest.raises(ValueError, match="cannot parse"):
+        op.merge_config(**_merge_kwargs())
+
+
+def test_merge_config_rejects_bad_ids_and_header_injection() -> None:
+    import pytest
+
+    for bad_id in (
+        " stayturgid_a",
+        "stayturgid_a ",
+        "stayturgid_a\n",
+        "stayturgid_\x00a",
+        "stayturgid_\u202ea",
+        "stayturgid_\u2028a",
+    ):
+        yaml_doc = yaml.safe_dump({"actions": [{"id": bad_id, "shell": "echo x"}]})
+        with pytest.raises(ValueError):
+            op.merge_config(**_merge_kwargs(fragment_text=yaml_doc))
+
+    for field_name in ("product_version", "product_commit", "listen_address", "webui_dir"):
+        for bad_val in ("", " bad", "bad ", "ok\ninjected: true", "ok\x00x", "ok\u202ex", "ok\u2029x"):
+            with pytest.raises(ValueError):
+                op.merge_config(**_merge_kwargs(**{field_name: bad_val}))
+
+
+def test_merge_config_wraps_safe_dump_errors_and_size_cap(monkeypatch: Any) -> None:
+    import pytest
+
+    def _fail_dump(*args: Any, **kwargs: Any) -> str:
+        raise RecursionError("dump boom")
+
+    monkeypatch.setattr(yaml, "safe_dump", _fail_dump)
+    with pytest.raises(ValueError, match="cannot serialize"):
+        op.merge_config(**_merge_kwargs())
+
+    monkeypatch.setattr(op, "_MAX_LIVE_CONFIG_BYTES", 32)
+    monkeypatch.setattr(yaml, "safe_dump", lambda *args, **kwargs: "actions: []\n" + ("x" * 64))
+    with pytest.raises(ValueError, match="exceeds"):
+        op.merge_config(**_merge_kwargs())
+
+
+def test_build_projection_validates_site_ns_port_and_home(tmp_path: Path, monkeypatch: Any) -> None:
+    import pytest
+
+    site = _init_site(tmp_path)
+    home = tmp_path / "home"
+    live = _seed_live_config(home)
+    fragment = b"actions:\n  - id: stayturgid_a\n    shell: echo a\n"
+
+    for bad_ns in ("../evil", "a/b", "a\\b", " example", "example\n", "bad\x00ns", "UPPER"):
+        monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m, ns=bad_ns: ns)
+        with pytest.raises(_PlanError, match="site_ns"):
+            op.build_projection(
+                site_dir=site,
+                site_map=object(),
+                fragment_content=fragment,
+                olivetin_port=1337,
+                product_version="1.0.0",
+                product_commit="c" * 40,
+                home=home,
+                exc=_PlanError,
+                foreign_exc=_ForeignError,
+            )
+
+    monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m: "example")
+    bad_ports: list[Any] = [True, False, 0, -1, 65536, "1337"]
+    for bad_port in bad_ports:
+        with pytest.raises(_PlanError, match="port"):
+            op.build_projection(
+                site_dir=site,
+                site_map=object(),
+                fragment_content=fragment,
+                olivetin_port=bad_port,
+                product_version="1.0.0",
+                product_commit="c" * 40,
+                home=home,
+                exc=_PlanError,
+                foreign_exc=_ForeignError,
+            )
+
+    for bad_home in (Path("relative/home"), Path(str(home) + "/../other"), Path(str(home) + " ")):
+        with pytest.raises(_PlanError, match="home"):
+            op.build_projection(
+                site_dir=site,
+                site_map=object(),
+                fragment_content=fragment,
+                olivetin_port=1337,
+                product_version="1.0.0",
+                product_commit="c" * 40,
+                home=bad_home,
+                exc=_PlanError,
+                foreign_exc=_ForeignError,
+            )
+
+    for bad_env in ("", "relative/home", f" {home}", f"{home}\n"):
+        monkeypatch.setenv("HOME", bad_env)
+        with pytest.raises(_PlanError, match="HOME"):
+            op.build_projection(
+                site_dir=site,
+                site_map=object(),
+                fragment_content=fragment,
+                olivetin_port=1337,
+                product_version="1.0.0",
+                product_commit="c" * 40,
+                home=None,
+                exc=_PlanError,
+                foreign_exc=_ForeignError,
+            )
+
+    monkeypatch.setattr(op.os, "environ", {"HOME": f"{home}\x00x"})
+    with pytest.raises(_PlanError, match="HOME"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=None,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    monkeypatch.undo()
+    monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m: "example")
+
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    plan = op.build_projection(
+        site_dir=site,
+        site_map=object(),
+        fragment_content=fragment,
+        olivetin_port=1337,
+        product_version="1.0.0",
+        product_commit="c" * 40,
+        home=None,
+        exc=_PlanError,
+        foreign_exc=_ForeignError,
+    )
+    assert plan.action == "overwrite"
+    assert plan.live_path == live
+
+
+def test_has_generated_header_and_build_projection_refuse_symlinks_and_non_regular(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import os
+
+    import pytest
+
+    site = _init_site(tmp_path)
+    home = tmp_path / "home"
+    real_target = tmp_path / "real_config.yaml"
+    real_target.write_text(LIVE_HEADER + "actions: []\n", encoding="utf-8")
+    assert op._has_generated_header(real_target) is True
+
+    link_target = tmp_path / "link_config.yaml"
+    link_target.symlink_to(real_target)
+    assert op._has_generated_header(link_target) is False
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "config.yaml").write_text(LIVE_HEADER + "actions: []\n", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    assert op._has_generated_header(link_dir / "config.yaml") is False
+    assert op._has_generated_header(real_dir) is False
+    assert op._has_generated_header(tmp_path / "missing.yaml") is False
+
+    fifo = tmp_path / "config.fifo"
+    os.mkfifo(fifo)
+    assert op._has_generated_header(fifo) is False
+
+    monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m: "example")
+    fragment = b"actions:\n  - id: stayturgid_a\n    shell: echo a\n"
+
+    # Symlinked live config leaf.
+    live = _live_config_path(home)
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.symlink_to(real_target)
+    with pytest.raises(_PlanError, match="refusing unsafe"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    live.unlink()
+
+    # FIFO live config leaf.
+    os.mkfifo(live)
+    with pytest.raises(_PlanError, match="regular file"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    live.unlink()
+
+    # Directory live config leaf.
+    live.mkdir()
+    with pytest.raises(_PlanError, match="regular file"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    live.rmdir()
+
+    # Symlinked user-actions.yaml.
+    _seed_live_config(home)
+    user_dir = site / "olivetin"
+    user_dir.mkdir()
+    real_user = tmp_path / "real-user.yaml"
+    real_user.write_text("actions: []\n", encoding="utf-8")
+    user_link = user_dir / "user-actions.yaml"
+    user_link.symlink_to(real_user)
+    with pytest.raises(_PlanError, match="cannot safely open"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    user_link.unlink()
+
+    # Symlinked olivetin parent dir in site_dir.
+    user_dir.rmdir()
+    real_user_dir = tmp_path / "real-user-dir"
+    real_user_dir.mkdir()
+    (real_user_dir / "user-actions.yaml").write_text("actions: []\n", encoding="utf-8")
+    user_dir.symlink_to(real_user_dir)
+    with pytest.raises(_PlanError, match="symlinked or inaccessible parent"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    user_dir.unlink()
+
+    # Symlinked live config ancestor directory.
+    live_home2 = tmp_path / "home2"
+    (live_home2 / ".config").mkdir(parents=True)
+    (live_home2 / ".config" / "example").symlink_to(real_dir)
+    with pytest.raises(_PlanError, match="symlinked or inaccessible parent"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=fragment,
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=live_home2,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+
+
+def test_build_projection_fd_content_equals_header_boundary(tmp_path: Path, monkeypatch: Any) -> None:
+    site = _init_site(tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m: "example")
+    padding = "x" * op._MAX_HEADER_BYTES
+    fragment = f"actions:\n  - id: stayturgid_big\n    shell: {padding}\n".encode("utf-8")
+    expected = op.merge_config(
+        fragment_text=fragment.decode("utf-8"),
+        user_text=None,
+        listen_address="127.0.0.1:1337",
+        webui_dir=str(home / ".local" / "share" / "olivetin" / "webui"),
+        product_version="1.0.0",
+        product_commit="c" * 40,
+    )
+    live = _seed_live_config(home, content=expected.decode("utf-8"))
+    plan = op.build_projection(
+        site_dir=site,
+        site_map=object(),
+        fragment_content=fragment,
+        olivetin_port=1337,
+        product_version="1.0.0",
+        product_commit="c" * 40,
+        home=home,
+        exc=_PlanError,
+        foreign_exc=_ForeignError,
+    )
+    assert plan.action == "skip"
+
+    # One trailing byte must trigger overwrite instead of matching prefix.
+    live.write_bytes(expected + b"\n")
+    plan2 = op.build_projection(
+        site_dir=site,
+        site_map=object(),
+        fragment_content=fragment,
+        olivetin_port=1337,
+        product_version="1.0.0",
+        product_commit="c" * 40,
+        home=home,
+        exc=_PlanError,
+        foreign_exc=_ForeignError,
+    )
+    assert plan2.action == "overwrite"
+
+
+def test_open_parent_dir_fd_darwin_root_symlinks(monkeypatch: Any) -> None:
+    import errno
+    import os
+    import stat
+
+    import pytest
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    real_lstat = os.lstat
+    real_close = os.close
+
+    calls: list[tuple[str, int | None]] = []
+    fake_fds = {100: "/", 101: "/private", 102: "/private/var", 103: "/private/var/folders"}
+    next_fd = {"val": 100}
+    closed: set[int] = set()
+
+    def _fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        assert flags & os.O_NOFOLLOW
+        assert flags & os.O_DIRECTORY
+        assert flags & os.O_CLOEXEC
+        calls.append((str(path), dir_fd))
+        fd = next_fd["val"]
+        next_fd["val"] += 1
+        return fd
+
+    def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> Any:
+        if str(path) == "var" and dir_fd == 100:
+            return os.stat_result((stat.S_IFLNK | 0o755, 1, 1, 1, 0, 0, 11, 0, 0, 0))
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def _fake_readlink(path: Any, *, dir_fd: int | None = None) -> str:
+        assert str(path) == "var" and dir_fd == 100
+        return "private/var"
+
+    def _fake_close(fd: int) -> None:
+        if fd in fake_fds:
+            closed.add(fd)
+            return
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", _fake_open)
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    monkeypatch.setattr(os, "readlink", _fake_readlink)
+    monkeypatch.setattr(os, "close", _fake_close)
+    fd = op._open_parent_dir_fd(Path("/var/folders"))
+    assert fd == 103
+    assert calls == [("/", None), ("private", 100), ("var", 101), ("folders", 102)]
+    assert closed == {100, 101, 102}
+
+    # Non-root-owned /var symlink must fail closed with ELOOP.
+    next_fd["val"] = 100
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda path, *, dir_fd=None: os.stat_result((stat.S_IFLNK | 0o755, 1, 1, 1, 501, 0, 11, 0, 0, 0)),
+    )
+    with pytest.raises(OSError) as excinfo:
+        op._open_parent_dir_fd(Path("/var/folders"))
+    assert excinfo.value.errno == errno.ELOOP
+
+    # Unexpected symlink target must fail closed with ELOOP.
+    next_fd["val"] = 100
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    monkeypatch.setattr(os, "readlink", lambda path, *, dir_fd=None: "evil/var")
+    with pytest.raises(OSError) as excinfo2:
+        op._open_parent_dir_fd(Path("/var/folders"))
+    assert excinfo2.value.errno == errno.ELOOP
+
+
+def test_apply_projection_toctou_foreign_symlink_and_mode_preservation(tmp_path: Path, monkeypatch: Any) -> None:
+    import os
+    import stat
+
+    import pytest
+
+    site = _init_site(tmp_path)
+    home = tmp_path / "home"
+    live = _seed_live_config(home)
+    monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m: "example")
+    fragment = b"actions:\n  - id: stayturgid_a\n    shell: echo a\n"
+
+    plan = op.build_projection(
+        site_dir=site,
+        site_map=object(),
+        fragment_content=fragment,
+        olivetin_port=1337,
+        product_version="1.0.0",
+        product_commit="c" * 40,
+        home=home,
+        exc=_PlanError,
+        foreign_exc=_ForeignError,
+    )
+    assert plan.action == "overwrite"
+
+    # TOCTOU: live file replaced with foreign content between plan and apply.
+    foreign_bytes = b"# user-owned config\nactions: []\n"
+    live.write_bytes(foreign_bytes)
+    with pytest.raises(_ForeignError, match="generated header"):
+        op.apply_projection(plan)
+    assert live.read_bytes() == foreign_bytes
+    assert list(live.parent.iterdir()) == [live]
+
+    # TOCTOU: live file replaced with symlink between plan and apply.
+    outside = tmp_path / "outside.yaml"
+    outside.write_text(LIVE_HEADER + "actions: []\n", encoding="utf-8")
+    live.unlink()
+    live.symlink_to(outside)
+    with pytest.raises(_PlanError, match="refusing unsafe"):
+        op.apply_projection(plan)
+    assert outside.read_text(encoding="utf-8") == LIVE_HEADER + "actions: []\n"
+    live.unlink()
+
+    # Mode preservation: 0o600, 0o640, 0o644, 0o444 stay exact; unsafe bits stripped to 0o644.
+    for initial_mode, expected_mode in (
+        (0o600, 0o600),
+        (0o640, 0o640),
+        (0o644, 0o644),
+        (0o444, 0o444),
+        (0o666, 0o644),
+        (0o755, 0o644),
+        (0o4666, 0o644),
+    ):
+        live.unlink(missing_ok=True)
+        _seed_live_config(home)
+        os.chmod(live, initial_mode)
+        op.apply_projection(plan)
+        actual_mode = stat.S_IMODE(live.stat().st_mode)
+        assert actual_mode == expected_mode, f"{oct(initial_mode)} -> {oct(actual_mode)} != {oct(expected_mode)}"
+        assert live.read_bytes() == plan.content
+        assert list(live.parent.iterdir()) == [live]
+
+
+def test_apply_projection_short_writes_concurrent_swap_and_base_exception_cleanup(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import os
+
+    import pytest
+
+    home = tmp_path / "home"
+    live = _seed_live_config(home)
+    before = live.read_bytes()
+    content = (LIVE_HEADER + "actions:\n  - id: stayturgid_x\n    shell: echo ok\n").encode("utf-8")
+    plan = op.ProjectionPlan(
+        action="overwrite",
+        live_path=live,
+        content=content,
+        reason="test",
+        exc=_PlanError,
+        foreign_exc=_ForeignError,
+    )
+
+    real_write = os.write
+    real_fsync = os.fsync
+    write_sizes: list[int] = []
+    fsync_count = {"n": 0}
+
+    def _short_write(fd: int, data: Any) -> int:
+        chunk = bytes(data[:7])
+        write_sizes.append(len(chunk))
+        return real_write(fd, chunk)
+
+    def _counting_fsync(fd: int) -> None:
+        fsync_count["n"] += 1
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "write", _short_write)
+    monkeypatch.setattr(os, "fsync", _counting_fsync)
+    op.apply_projection(plan)
+    assert len(write_sizes) > 1
+    assert fsync_count["n"] == 2
+    assert live.read_bytes() == content
+    assert list(live.parent.iterdir()) == [live]
+
+    # BaseException during write must unlink the temporary file and preserve live config.
+    live.write_bytes(before)
+
+    def _interrupt_write(fd: int, data: Any) -> int:
+        raise KeyboardInterrupt("boom")
+
+    monkeypatch.setattr(os, "write", _interrupt_write)
+    with pytest.raises(KeyboardInterrupt):
+        op.apply_projection(plan)
+    assert live.read_bytes() == before
+    assert list(live.parent.iterdir()) == [live]
+
+    # Concurrent inode replacement right before os.replace must abort and clean up temp file.
+    monkeypatch.setattr(os, "write", real_write)
+    real_lstat = os.lstat
+
+    def _changed_ino(path: Any, *, dir_fd: int | None = None) -> Any:
+        st = real_lstat(path, dir_fd=dir_fd)
+        return os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino + 1,
+                st.st_dev,
+                st.st_nlink,
+                st.st_uid,
+                st.st_gid,
+                st.st_size,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "lstat", _changed_ino)
+    with pytest.raises(_PlanError, match="changed concurrently"):
+        op.apply_projection(plan)
+    assert live.read_bytes() == before
+    assert list(live.parent.iterdir()) == [live]
+
+    # Vanished target, FIFO, directory, and symlinked parent must fail closed.
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    live.unlink()
+    with pytest.raises(_PlanError, match="disappeared"):
+        op.apply_projection(plan)
+
+    os.mkfifo(live)
+    with pytest.raises(_PlanError, match="regular file"):
+        op.apply_projection(plan)
+    live.unlink()
+
+    live.mkdir()
+    with pytest.raises(_PlanError, match="regular file"):
+        op.apply_projection(plan)
+    live.rmdir()
+
+    real_parent = tmp_path / "real_olivetin_parent"
+    real_parent.mkdir()
+    (real_parent / "config.yaml").write_bytes(before)
+    live.parent.rmdir()
+    live.parent.symlink_to(real_parent)
+    with pytest.raises(_PlanError, match="symlinked or inaccessible parent"):
+        op.apply_projection(plan)
+
+
+def test_build_projection_fragment_and_user_actions_bounds_and_utf8(tmp_path: Path, monkeypatch: Any) -> None:
+    import os
+
+    import pytest
+
+    site = _init_site(tmp_path)
+    home = tmp_path / "home"
+    _seed_live_config(home)
+    monkeypatch.setattr("control.site_contract.serverapps.load_site_ns", lambda _s, _m: "example")
+
+    with pytest.raises(_PlanError, match="exceeds"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=b"a" * (op._MAX_YAML_BYTES + 1),
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+
+    with pytest.raises(_PlanError, match="not valid UTF-8"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=b"\xff\xfe",
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+
+    user_dir = site / "olivetin"
+    user_dir.mkdir()
+    user_file = user_dir / "user-actions.yaml"
+    os.mkfifo(user_file)
+    with pytest.raises(_PlanError, match="regular file"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=b"actions: []\n",
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+    user_file.unlink()
+
+    user_file.write_bytes(b"a" * (op._MAX_YAML_BYTES + 1))
+    with pytest.raises(_PlanError, match="exceeds"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=b"actions: []\n",
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
+
+    user_file.write_bytes(b"\xff\xfe")
+    with pytest.raises(_PlanError, match="not valid UTF-8"):
+        op.build_projection(
+            site_dir=site,
+            site_map=object(),
+            fragment_content=b"actions: []\n",
+            olivetin_port=1337,
+            product_version="1.0.0",
+            product_commit="c" * 40,
+            home=home,
+            exc=_PlanError,
+            foreign_exc=_ForeignError,
+        )
