@@ -18,6 +18,7 @@
           - packages
           - --user
           - "0"
+        expand_argument_vars: false
       register: _installed_package_list
       check_mode: false
       changed_when: false
@@ -131,6 +132,7 @@
       - "{{ _apk.start_broadcast_action }}"
       - -n
       - "{{ _apk.start_broadcast_component }}"
+    expand_argument_vars: false
   register: _service_start
   changed_when: false
   failed_when: >-
@@ -173,6 +175,7 @@
       - "{{ _bootstrap_adb }}"
       - shell
       - cmd package unstop {{ _apk.id }}
+    expand_argument_vars: false
   register: _apk_unstop
   # Output is identical whether or not it was stopped, so it can't report change.
   changed_when: false
@@ -195,6 +198,8 @@
         r=$(settings get system accelerometer_rotation 2>/dev/null);
         monkey -p {{ _apk.id }} -c android.intent.category.LAUNCHER 1 2>/dev/null;
         case "$r" in 0|1) settings put system accelerometer_rotation "$r" ;; esac
+    # Keep device-side $r literal; ansible-core expands $VAR on the controller by default.
+    expand_argument_vars: false
   changed_when: false
   failed_when: false
   # A launcher intent visibly foregrounds the app. It is only a fallback for
@@ -219,6 +224,7 @@
       - pm
       - path
       - "{{ stayturgid_native_agent_shizuku_package }}"
+    expand_argument_vars: false
   register: _shizuku_present
   check_mode: false
   changed_when: false

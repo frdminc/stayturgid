@@ -17,6 +17,7 @@
 - name: Read current value of each device quirk
   ansible.builtin.command:
     argv: [adb, -s, "{{ _quirk_adb }}", shell, "{{ item['get'] }}"]
+    expand_argument_vars: false
   loop: "{{ stayturgid_device_quirks | default([]) }}"
   loop_control:
     label: "{{ item['name'] }}"
@@ -29,6 +30,7 @@
 - name: Apply each device quirk that differs
   ansible.builtin.command:
     argv: [adb, -s, "{{ _quirk_adb }}", shell, "{{ item.item['set'] }}"]
+    expand_argument_vars: false
   loop: "{{ _quirk_state.results | default([]) }}"
   loop_control:
     label: "{{ item.item['name'] }}"
@@ -42,6 +44,7 @@
 - name: Read back each device quirk that was applied
   ansible.builtin.command:
     argv: [adb, -s, "{{ _quirk_adb }}", shell, "{{ item.item.item['get'] }}"]
+    expand_argument_vars: false
   loop: "{{ _quirk_set.results | default([]) | rejectattr('skipped', 'defined') | list }}"
   loop_control:
     label: "{{ item.item.item['name'] }}"

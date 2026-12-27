@@ -63,6 +63,7 @@
           - am
           - force-stop
           - com.termux
+        expand_argument_vars: false
       delegate_to: localhost
       changed_when: true
       when:
@@ -89,6 +90,7 @@
           - start
           - -n
           - com.termux/.app.TermuxActivity
+        expand_argument_vars: false
       delegate_to: localhost
       changed_when: false
       failed_when: false
