@@ -113,7 +113,8 @@ def _safe_exc_text(exc: BaseException) -> str:
 def _validate_host(raw_host: Any) -> str:
     if not isinstance(raw_host, str):
         raise ValueError("host must be a string")
-    if not raw_host or len(raw_host) > _MAX_HOST_LEN:
+    trimmed = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not trimmed or len(trimmed) > _MAX_HOST_LEN:
         raise ValueError("host length must be between 1 and %d" % _MAX_HOST_LEN)
     for ch in raw_host:
         code = ord(ch)
@@ -140,9 +141,6 @@ def _validate_host(raw_host: Any) -> str:
         return raw_host
     except ValueError:
         pass
-    trimmed = raw_host[:-1] if raw_host.endswith(".") else raw_host
-    if not trimmed:
-        raise ValueError("host must not be empty")
     labels = trimmed.split(".")
     for label in labels:
         if _HOSTNAME_LABEL_RE.match(label) is None:
