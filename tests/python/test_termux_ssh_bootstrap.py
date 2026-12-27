@@ -344,3 +344,90 @@ def test_ensure_termux_userland_times_out(monkeypatch):
         tr.ensure_termux_userland(
             lambda c: (0, "", ""), "serial", timeout_s=300, sleep=lambda s: None, clock=lambda: next(clock)
         )
+
+
+def test_run_bootstrap_playbook_timeout_kills_real_process_group_including_grandchild(tmp_path, monkeypatch, capsys):
+    import os
+    import select
+    import signal
+    import sys
+
+    site = tmp_path / "site"
+    (site / "inventory").mkdir(parents=True)
+    config = site / "ansible.cfg"
+    config.write_text("[defaults]\ninventory = inventory/hosts.yml\n", encoding="utf-8")
+    (site / "inventory" / "hosts.yml").write_text("all:\n  hosts:\n    oneui-device:\n", encoding="utf-8")
+    context = boot.AnsibleContext(
+        config=config,
+        inventory=site / "inventory" / "hosts.yml",
+        collections_path=site / "collections",
+        source="ANSIBLE_CONFIG",
+    )
+
+    grandchild_code = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+    )
+    leader_code = (
+        "import subprocess, sys, time; "
+        f"child = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}], stdout=subprocess.PIPE, text=True); "
+        "assert child.stdout.readline() == 'ready\\n'; "
+        "print(child.pid, flush=True); "
+        "time.sleep(60)"
+    )
+
+    with subprocess.Popen(
+        [sys.executable, "-c", leader_code],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            assert proc.stdout is not None
+            assert select.select([proc.stdout], [], [], 5)[0]
+            grandchild_pid = int(proc.stdout.readline().strip())
+            os.kill(grandchild_pid, 0)
+
+            monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: ["oneui-device"])
+            monkeypatch.setattr(boot, "secretspec_run", lambda *argv: ["secretspec", "run", "--", *argv])
+            monkeypatch.setattr(boot.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0))
+            monkeypatch.setattr(boot, "_ansible_timeout", lambda: 0.1)
+            monkeypatch.setattr(boot, "TERM_GRACE_SECONDS", 0.2)
+            monkeypatch.setattr(boot, "KILL_GRACE_SECONDS", 2.0)
+            monkeypatch.setattr(boot.subprocess, "Popen", lambda *a, **k: proc)
+
+            rc = boot.run_bootstrap_playbook(boot.REPO_ROOT, ["oneui-device"], context=context)
+
+            assert rc == 124
+            assert proc.returncode is not None
+            with pytest.raises(ProcessLookupError):
+                os.kill(grandchild_pid, 0)
+            assert "bootstrap ansible-playbook timed out after 0.1s" in capsys.readouterr().err
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.returncode is None:
+                proc.wait(timeout=5)
+
+
+def test_run_in_process_group_file_not_found_omits_command_argv(tmp_path, monkeypatch, capsys):
+    def fake_popen(*args, **kwargs):
+        raise FileNotFoundError("no such file or directory")
+
+    monkeypatch.setattr(boot.subprocess, "Popen", fake_popen)
+    sentinel = "missing-wrapper-sentinel"
+    rc = boot.run_in_process_group(
+        [sentinel, "--opaque-arg"],
+        env={},
+        cwd=tmp_path,
+        timeout=5,
+        label="bootstrap ansible-playbook",
+    )
+
+    captured = capsys.readouterr()
+    assert rc == 127
+    assert captured.out == ""
+    assert captured.err.strip() == "ERROR: bootstrap ansible-playbook command not found"
+    assert sentinel not in captured.err
+    assert "--opaque-arg" not in captured.err

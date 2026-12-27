@@ -56,7 +56,19 @@ def recorded(monkeypatch):
         calls.append((list(cmd), kwargs))
         return type("R", (), {"returncode": 0})()
 
+    class FakeProc:
+        pid = 12345
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return (None, None)
+
+    def fake_popen(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        return FakeProc()
+
     monkeypatch.setattr(boot.subprocess, "run", fake_run)
+    monkeypatch.setattr(boot.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(boot, "secretspec_run", lambda *argv: list(argv))
     monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: [limit.split("&")[-1]])
     return calls
@@ -75,6 +87,7 @@ def test_passed_context_pins_playbook_env_and_collections(tmp_path, recorded) ->
     cmd, kwargs = _playbook_call(recorded)
     assert kwargs["env"]["ANSIBLE_CONFIG"] == str(config)
     assert kwargs["env"]["ANSIBLE_CONFIG"] != str(_ROOT / "ansible" / "ansible.cfg")
+    assert kwargs["start_new_session"] is True
     assert cmd[-2:] == ["--limit", "oneui-device"]
     assert ["-i", str(context.inventory)] == cmd[cmd.index("-i") : cmd.index("-i") + 2]
     galaxy = next(c for c, _ in recorded if c[0] == "ansible-galaxy")
@@ -87,6 +100,7 @@ def test_without_context_resolves_site_from_environment(tmp_path, monkeypatch, r
     assert boot.run_bootstrap_playbook(_ROOT, ["oneui-device"]) == 0
     _, kwargs = _playbook_call(recorded)
     assert kwargs["env"]["ANSIBLE_CONFIG"] == str(config.resolve())
+    assert kwargs["start_new_session"] is True
     galaxy = next(c for c, _ in recorded if c[0] == "ansible-galaxy")
     assert galaxy[galaxy.index("-p") + 1] == str((config.parent / "site-collections").resolve())
 
@@ -94,6 +108,7 @@ def test_without_context_resolves_site_from_environment(tmp_path, monkeypatch, r
 def test_unresolvable_site_raises_before_any_subprocess(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("ANSIBLE_CONFIG", str(tmp_path / "missing.cfg"))
     monkeypatch.setattr(boot.subprocess, "run", lambda *a, **k: pytest.fail("nothing may run blind"))
+    monkeypatch.setattr(boot.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing may run blind"))
     with pytest.raises(AnsibleConfigError, match="missing"):
         boot.run_bootstrap_playbook(_ROOT, ["oneui-device"])
 
@@ -106,6 +121,7 @@ def test_zero_host_limit_raises_before_any_subprocess(tmp_path, monkeypatch) -> 
 
     monkeypatch.setattr(boot, "require_limit_hosts", zero)
     monkeypatch.setattr(boot.subprocess, "run", lambda *a, **k: pytest.fail("nothing may run on zero hosts"))
+    monkeypatch.setattr(boot.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing may run on zero hosts"))
     with pytest.raises(AnsibleConfigError, match="zero hosts"):
         boot.run_bootstrap_playbook(_ROOT, ["no-such-host"], context=context)
 
@@ -116,6 +132,7 @@ def test_blank_or_pattern_hosts_never_reach_a_subprocess(tmp_path, monkeypatch, 
     context = _context(_site(tmp_path))
     monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: pytest.fail("not a host name"))
     monkeypatch.setattr(boot.subprocess, "run", lambda *a, **k: pytest.fail("nothing may run"))
+    monkeypatch.setattr(boot.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing may run"))
     with pytest.raises(AnsibleConfigError):
         boot.run_bootstrap_playbook(_ROOT, hosts, context=context)
 
@@ -124,6 +141,7 @@ def test_host_must_be_exactly_one_member_of_the_bootstrap_group(tmp_path, monkey
     context = _context(_site(tmp_path))
     monkeypatch.setattr(boot, "require_limit_hosts", lambda ctx, limit: ["oneui-device", "other"])
     monkeypatch.setattr(boot.subprocess, "run", lambda *a, **k: pytest.fail("nothing may run"))
+    monkeypatch.setattr(boot.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing may run"))
     with pytest.raises(AnsibleConfigError, match="not exactly one host"):
         boot.run_bootstrap_playbook(_ROOT, ["oneui-device"], context=context)
 
@@ -188,8 +206,16 @@ def test_deploy_termux_bootstrap_fallback_passes_resolved_context(tmp_path, monk
         seen["context"] = kwargs.get("context")
         return 0
 
+    class FakeProc:
+        pid = 12345
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return (None, None)
+
     monkeypatch.setattr(dt.boot, "run_bootstrap_playbook", fake_playbook)
     monkeypatch.setattr(dt.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(dt.boot.subprocess, "Popen", lambda *a, **k: FakeProc())
     assert dt.main(["oneui-device"]) == 0
     assert seen["hosts"] == ["oneui-device"]
     assert seen["context"] is not None

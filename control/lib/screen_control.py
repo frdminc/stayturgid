@@ -103,8 +103,10 @@ def is_input_command(args):
 
 
 def _run(args, **kw):
+    check = kw.pop("check", False)
+    timeout = kw.pop("timeout", 30)
     try:
-        return subprocess.run(args, capture_output=True, text=True, **kw)
+        return subprocess.run(args, capture_output=True, text=True, check=check, timeout=timeout, **kw)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -288,6 +290,7 @@ def ssh_presence(host, action, label, agent):
             capture_output=True,
             text=True,
             timeout=limit,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return 124, "ssh presence timed out after %ss (action=%s)" % (limit, action)

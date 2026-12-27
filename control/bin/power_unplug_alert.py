@@ -39,7 +39,7 @@ def parse_source(out: str) -> str | None:
 
 def power_source() -> str | None:
     try:
-        out = subprocess.run(["pmset", "-g", "ps"], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["pmset", "-g", "ps"], capture_output=True, text=True, timeout=10, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_source(out)
@@ -63,7 +63,8 @@ def ring(sound: Path = SOUND_FILE, secs: int = ALERT_SEC) -> bool:
 
 def wait_for_change() -> None:
     """Block until macOS posts a power-source change; an error just backs off."""
-    r = subprocess.run(["notifyutil", "-1", "-w", NOTIFY_KEY], capture_output=True, check=False)
+    # Intentionally unbounded: blocks on Darwin notification with zero CPU until a power-source event fires.
+    r = subprocess.run(["notifyutil", "-1", "-w", NOTIFY_KEY], capture_output=True, check=False, timeout=None)
     if r.returncode != 0:
         time.sleep(5)
 

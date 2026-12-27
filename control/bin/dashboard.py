@@ -313,6 +313,7 @@ def _rish_probe(hostname: str) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             timeout=15,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False, "rish probe timed out or SSH is unavailable"
@@ -351,8 +352,10 @@ def _run(args, **kw):
     args = list(args)
     if args and args[0] == "adb":
         args[0] = adb_bin()
+    check = kw.pop("check", False)
+    timeout = kw.pop("timeout", 30)
     try:
-        return subprocess.run(args, capture_output=True, text=True, **kw)
+        return subprocess.run(args, capture_output=True, text=True, check=check, timeout=timeout, **kw)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -374,12 +377,12 @@ def get_pending_ui(hostname: str) -> dict | None:
                 if data.get("host") == hostname and data.get("status") == "pending":
                     data["elapsed_s"] = int(time.time() - data.get("started_at", time.time()))
                     return data
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+            print(f"warning: failed to read {mac_path}: {exc}", file=sys.stderr)
 
     # 2. Check Device-side pending UI file
     serial = None
-    for name, usb, ts_ip, lan, label in iter_devices_conf(str(DEVICES_CONF)):
+    for name, usb, _ts_ip, _lan, _label in iter_devices_conf(str(DEVICES_CONF)):
         if name == hostname:
             serial = usb if usb != "-" else ""  # no USB serial: no identity-checked endpoint
             break
@@ -393,8 +396,8 @@ def get_pending_ui(hostname: str) -> dict | None:
                     data["is_device"] = True
                     data["serial"] = serial
                     return data
-            except Exception:
-                pass
+            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                print(f"warning: failed to parse device pending_ui for {hostname}: {exc}", file=sys.stderr)
     return None
 
 
@@ -644,10 +647,13 @@ def api_probe(host: str):
 @app.route("/api/shizuku/<host>", methods=["POST"])
 def api_shizuku(host: str):
     """Open Shizuku and immediately verify Termux rish authorization."""
-    known = {name for name, *_row in iter_devices_conf(str(DEVICES_CONF))}
-    if host not in known:
+    canonical_host = next(
+        (name for name, *_row in iter_devices_conf(str(DEVICES_CONF)) if name == host),
+        None,
+    )
+    if canonical_host is None:
         return '<div class="probe-error">Unknown host: %s</div>' % escape(host), 404  # nosemgrep
-    ok, message = request_shizuku_authorization(host)
+    ok, message = request_shizuku_authorization(canonical_host)
     cls = "ok" if ok else "warn"
     return '<div class="shizuku-result %s"><strong>Shizuku:</strong> %s</div>' % (cls, escape(message))  # nosemgrep
 
@@ -693,7 +699,7 @@ def api_pending_ui_done(host: str):
 
     # 2. Update Device-side pending UI file
     serial = None
-    for name, usb, ts_ip, lan, label in iter_devices_conf(str(DEVICES_CONF)):
+    for name, usb, _ts_ip, _lan, _label in iter_devices_conf(str(DEVICES_CONF)):
         if name == host:
             serial = usb if usb != "-" else ""  # no USB serial: no identity-checked endpoint
             break
@@ -702,6 +708,8 @@ def api_pending_ui_done(host: str):
         if rc == 0 and out.strip():
             try:
                 data = json.loads(out.strip())
+                if not isinstance(data, dict):
+                    raise ValueError(f"expected JSON object, got {type(data).__name__}")
                 data["status"] = "done"
                 content = json.dumps(data)
                 subprocess.run(
@@ -710,6 +718,7 @@ def api_pending_ui_done(host: str):
                     text=True,
                     capture_output=True,
                     timeout=2.0,
+                    check=False,
                 )
                 updated = True
                 mac_adb_shell(
@@ -722,8 +731,8 @@ def api_pending_ui_done(host: str):
                     "android.intent.category.HOME",
                     timeout=5.0,
                 )
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                print(f"warning: failed to update device pending_ui for {host}: {exc}", file=sys.stderr)
 
     if updated:
         return f'<div class="shizuku-result ok" style="color: #98c379;"><strong>Done signal sent</strong> for {escape(host)}</div>'  # nosemgrep

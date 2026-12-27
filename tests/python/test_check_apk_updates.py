@@ -128,7 +128,12 @@ def test_main_skips_own_release_and_notifies_on_mismatch(monkeypatch: pytest.Mon
     monkeypatch.setattr(cau, "resolve_target", lambda route: "telegram:838808636:44130")
 
     sent: dict[str, list[str]] = {}
-    monkeypatch.setattr(cau.subprocess, "run", lambda args, **kw: sent.setdefault("args", args))
+
+    def fake_run(args, **kw):
+        sent["args"] = args
+        return cau.subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(cau.subprocess, "run", fake_run)
 
     cau.main()
 
@@ -164,7 +169,12 @@ def _patch_notifier(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[li
     state_path = tmp_path / "apk-updates.json"
     monkeypatch.setattr(cau, "STATE_PATH", str(state_path))
     sent: list[str] = []
-    monkeypatch.setattr(cau, "hermes_notify", lambda msg: sent.append(msg))
+
+    def _notify(msg: str) -> bool:
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(cau, "hermes_notify", _notify)
     return sent, state_path
 
 
@@ -352,9 +362,75 @@ def test_hermes_route_falls_back_when_route_missing_from_register(
 def test_hermes_notify_sends_to_resolved_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """check_apk_updates.hermes_notify() must use the route-resolved target, not a literal."""
     monkeypatch.setattr(cau, "resolve_target", lambda route: "telegram:838808636:44130")
-    sent: dict[str, list[str]] = {}
-    monkeypatch.setattr(cau.subprocess, "run", lambda args, **kw: sent.setdefault("args", args))
+    sent: dict[str, object] = {}
 
-    cau.hermes_notify("a message")
+    def fake_run(args, **kw):
+        sent["args"] = args
+        sent["timeout"] = kw.get("timeout")
+        return cau.subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(cau.subprocess, "run", fake_run)
+
+    assert cau.hermes_notify("a message") is True
 
     assert sent["args"] == ["hermes", "send", "-t", "telegram:838808636:44130", "a message"]
+    assert sent["timeout"] == 30
+
+
+def test_hermes_notify_handles_timeout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cau, "resolve_target", lambda route: "telegram:838808636:44130")
+
+    def fake_timeout(args, **kw):
+        raise cau.subprocess.TimeoutExpired(args, kw.get("timeout", 30))
+
+    monkeypatch.setattr(cau.subprocess, "run", fake_timeout)
+
+    assert cau.hermes_notify("a message") is False
+
+    assert "hermes notify failed" in capsys.readouterr().err
+
+
+def test_hermes_notify_returns_false_on_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cau, "resolve_target", lambda route: "telegram:838808636:44130")
+    monkeypatch.setattr(
+        cau.subprocess,
+        "run",
+        lambda args, **kw: cau.subprocess.CompletedProcess(args, 1),
+    )
+
+    assert cau.hermes_notify("a message") is False
+    assert "exited with status 1" in capsys.readouterr().err
+
+
+def test_main_retries_after_notify_timeout_or_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "apk-updates.json"
+    monkeypatch.setattr(cau, "STATE_PATH", str(state_path))
+    monkeypatch.setattr(cau, "lookup_latest_tag", lambda gh_repo: ("v2.0.0", True))
+
+    attempts = {"count": 0}
+    outcomes = iter([False, True])
+
+    def fake_notify(msg: str) -> bool:
+        attempts["count"] += 1
+        return next(outcomes)
+
+    monkeypatch.setattr(cau, "hermes_notify", fake_notify)
+
+    # First run: notify fails/times out -> state must NOT advance.
+    cau.main()
+    assert attempts["count"] == 1
+    assert not state_path.exists()
+    assert "preserving previous notification state" in capsys.readouterr().err
+
+    # Second run: retries and succeeds -> state advances.
+    cau.main()
+    assert attempts["count"] == 2
+    assert json.loads(state_path.read_text())["updates"]
+
+    # Third run: unchanged and already notified -> does not re-notify.
+    cau.main()
+    assert attempts["count"] == 2
