@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import math
 import os
 import re
 import sys
@@ -27,9 +28,31 @@ ACCESS_LOG = ROOT / "logs" / "access-monitor.log"
 ERROR_LOG = ROOT / "logs" / "errors.log"
 STATE_DIR = ROOT / "state" / "fleet-health"
 CONSECUTIVE_ALERT = 2
+_MAX_HOURS = 87600.0
+_MAX_INT_DIGITS = 18
 
 LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(\S+)\s+(.*)$")
 SEVERITY_TOKENS = {"EMERG", "ALERT", "CRIT", "ERR", "WARNING", "NOTICE", "INFO", "DEBUG"}
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _cutoff(hours: float) -> dt.datetime:
+    if (
+        isinstance(hours, bool)
+        or not isinstance(hours, (int, float))
+        or not math.isfinite(hours)
+        or not (0 < hours <= _MAX_HOURS)
+    ):
+        raise ValueError("hours must be a finite number in (0, %g]" % _MAX_HOURS)
+    try:
+        return dt.datetime.now() - dt.timedelta(hours=float(hours))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("hours out of range: %r" % (hours,)) from exc
+
+
+def _sanitize_text(text: str) -> str:
+    return _CTRL_RE.sub(" ", _ANSI_RE.sub("", text)).strip()
 
 
 def parse_ts(s: str) -> dt.datetime | None:
@@ -66,32 +89,37 @@ def record_host_and_rest(host: str, rest: str) -> tuple[str, str] | None:
 def latest_per_host(log_path: Path, since: dt.datetime | None) -> dict[str, tuple[dt.datetime, str]]:
     """host -> (timestamp, scrape body) for last matching scrape."""
     out: dict[str, tuple[dt.datetime, str]] = {}
-    if not log_path.is_file():
+    try:
+        if not log_path.is_file():
+            return out
+    except (OSError, ValueError):
         return out
     try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
+        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = LINE_RE.match(line.strip())
+                if not m:
+                    continue
+                ts_s, host, rest = m.group(1), m.group(2), m.group(3)
+                normalized = record_host_and_rest(host, rest)
+                if normalized is None:
+                    continue
+                host, rest = normalized
+                host = _sanitize_text(host)
+                if not host or host in ("health",):
+                    continue
+                body = scrape_rest(rest)
+                if body is None:
+                    continue
+                body = _sanitize_text(body)
+                ts = parse_ts(ts_s)
+                if ts is None:
+                    continue
+                if since and ts < since:
+                    continue
+                out[host] = (ts, body)
     except OSError:
-        return out
-    for line in text.splitlines():
-        m = LINE_RE.match(line.strip())
-        if not m:
-            continue
-        ts_s, host, rest = m.group(1), m.group(2), m.group(3)
-        normalized = record_host_and_rest(host, rest)
-        if normalized is None:
-            continue
-        host, rest = normalized
-        if host in ("health",):
-            continue
-        body = scrape_rest(rest)
-        if body is None:
-            continue
-        ts = parse_ts(ts_s)
-        if ts is None:
-            continue
-        if since and ts < since:
-            continue
-        out[host] = (ts, body)
+        return {}
     return out
 
 
@@ -100,15 +128,26 @@ ISSUES_RE = re.compile(r"issues=([^\s]+)")
 
 def read_consecutive() -> dict[str, int]:
     out: dict[str, int] = {}
-    if not STATE_DIR.is_dir():
+    try:
+        if not STATE_DIR.is_dir():
+            return out
+        for p in STATE_DIR.iterdir():
+            try:
+                if not p.is_file():
+                    continue
+            except OSError:
+                continue
+            try:
+                raw = p.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                out[p.name] = 0
+                continue
+            if raw and raw.isascii() and raw.isdigit() and len(raw) <= _MAX_INT_DIGITS:
+                out[p.name] = int(raw)
+            else:
+                out[p.name] = 0
+    except OSError:
         return out
-    for p in STATE_DIR.iterdir():
-        if not p.is_file():
-            continue
-        try:
-            out[p.name] = int(p.read_text().strip() or "0")
-        except (OSError, ValueError):
-            out[p.name] = 0
     return out
 
 
@@ -153,25 +192,39 @@ def ok_host_names(ok_hosts: list[str]) -> set[str]:
 
 
 def recent_access_lost(hours: float) -> list[str]:
-    if not ACCESS_LOG.is_file():
+    try:
+        since = _cutoff(hours)
+    except ValueError:
         return []
-    since = dt.datetime.now() - dt.timedelta(hours=hours)
+    try:
+        if not ACCESS_LOG.is_file():
+            return []
+    except (OSError, ValueError):
+        return []
     hits: list[str] = []
     try:
-        for line in ACCESS_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
-            if "LOST" in line or "unreachable on all paths (consecutive: 2)" in line:
-                m = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
-                if not m:
-                    continue
-                ts = parse_ts(m.group(1))
-                if ts and ts >= since:
-                    hits.append(line.strip())
+        with ACCESS_LOG.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "LOST" in line or "unreachable on all paths (consecutive: 2)" in line:
+                    m = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+                    if not m:
+                        continue
+                    ts = parse_ts(m.group(1))
+                    if ts and ts >= since:
+                        hits.append(_sanitize_text(line))
     except OSError:
         return []
     return hits[-5:]
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except KeyboardInterrupt:
+        return 130
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--hours",
@@ -186,7 +239,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    if not LOG.is_file():
+    try:
+        since = _cutoff(args.hours)
+    except ValueError as exc:
+        print("ERROR: invalid --hours (%s)" % exc, file=sys.stderr)
+        return 2
+
+    try:
+        log_exists = LOG.is_file()
+    except (OSError, ValueError) as exc:
+        print("ALERT: cannot access fleet-health.log at %s: %s" % (LOG, exc), file=sys.stderr)
+        return 2
+    if not log_exists:
         print(
             "ALERT: fleet-health.log missing at %s — launchd com.stayturgid.fleet-health "
             "may not be installed (run: ansible-playbook ansible/playbooks/control_node/agents.yml)" % LOG,
@@ -194,7 +258,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    since = dt.datetime.now() - dt.timedelta(hours=args.hours)
     latest = latest_per_host(LOG, since)
     consec = read_consecutive()
 
@@ -269,35 +332,42 @@ def main(argv: list[str] | None = None) -> int:
     print("Next: prefer fixing native-agent/a11y/repair before OPTIONS 43-45; see docs/STATUS.md.")
     # Show grouped device errors.  The raw errors.log is deliberately left
     # untouched for forensic detail; health output should stay triage-sized.
-    if ERROR_LOG.is_file():
-        entries = _read_device_error_entries(hours=args.hours)
-        if entries:
-            active_hosts = {p.split()[0] for p in problems}
-            recovered_hosts = currently_reachable - active_hosts
-            summaries = summarize_device_errors(entries, active_hosts, recovered_hosts)
-            print("\n=== device error summary (%dh; raw detail in %s) ===" % (args.hours, ERROR_LOG))
-            labels = {
-                "active": "active device errors",
-                "recovered": "recovered device errors (host healthy now)",
-                "historical": "historical device errors (host not in current scrape)",
-            }
-            for category in ("active", "recovered", "historical"):
-                rows = summaries[category]
-                if not rows:
-                    continue
-                print("%s:" % labels[category])
-                for detail, count, latest_ts in rows[:20]:
-                    suffix = " (x%d, latest %s)" % (count, latest_ts.strftime("%Y-%m-%d %H:%M:%S"))
-                    print("  • %s%s" % (detail, suffix))
+    entries = _read_device_error_entries(hours=args.hours)
+    if entries:
+        active_hosts = {p.split()[0] for p in problems}
+        recovered_hosts = currently_reachable - active_hosts
+        summaries = summarize_device_errors(entries, active_hosts, recovered_hosts)
+        print("\n=== device error summary (%dh; raw detail in %s) ===" % (args.hours, ERROR_LOG))
+        labels = {
+            "active": "active device errors",
+            "recovered": "recovered device errors (host healthy now)",
+            "historical": "historical device errors (host not in current scrape)",
+        }
+        for category in ("active", "recovered", "historical"):
+            rows = summaries[category]
+            if not rows:
+                continue
+            print("%s:" % labels[category])
+            for detail, count, latest_ts in rows[:20]:
+                suffix = " (x%d, latest %s)" % (count, latest_ts.strftime("%Y-%m-%d %H:%M:%S"))
+                print("  • %s%s" % (detail, suffix))
     return 1
 
 
 def _read_device_error_entries(hours: float) -> list[tuple[dt.datetime, str, str]]:
     """Read recent device errors as ``(timestamp, host, message)`` tuples."""
-    since = dt.datetime.now() - dt.timedelta(hours=hours)
+    try:
+        since = _cutoff(hours)
+    except ValueError:
+        return []
+    try:
+        if not ERROR_LOG.is_file():
+            return []
+    except (OSError, ValueError):
+        return []
     results: list[tuple[dt.datetime, str, str]] = []
     try:
-        with open(ERROR_LOG) as f:
+        with ERROR_LOG.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.rstrip()
                 m = LINE_RE.match(line)
@@ -313,15 +383,17 @@ def _read_device_error_entries(hours: float) -> list[tuple[dt.datetime, str, str
                         fields = rest.split(None, 1)
                         if len(fields) == 2:
                             host, rest = fields
+                    host = _sanitize_text(host)
                     if host.endswith(":"):
-                        host = host[:-1]
+                        host = host[:-1].strip()
+                    rest = _sanitize_text(rest)
                     nested = re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+", rest)
                     if nested:
                         rest = rest[nested.end() :]
-                    if rest:
+                    if host and rest:
                         results.append((ts_val, host, rest[:240]))
     except OSError:
-        pass
+        return []
     return results[-500:]
 
 
