@@ -32,7 +32,8 @@ ADB_TIMEOUT_SECONDS: Final[int] = 30
 
 _FORBIDDEN_UNICODE_CATS: Final[frozenset[str]] = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _TARGET_RE: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:-]*\Z", re.ASCII)
-_BRACKET_IPV6_RE: Final[re.Pattern[str]] = re.compile(r"\A\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})\Z", re.ASCII)
+_BARE_IPV6_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"\A[0-9A-Fa-f:.]+\Z", re.ASCII)
+_BRACKET_IPV6_RE: Final[re.Pattern[str]] = re.compile(r"\A\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})\Z", re.ASCII)
 _PACKAGE_RE: Final[re.Pattern[str]] = re.compile(
     r"\A[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z",
     re.ASCII,
@@ -58,6 +59,20 @@ def _has_forbidden_unicode(value: str) -> bool:
     return False
 
 
+def _validate_ipv6_literal(host: str, raw_target: str) -> None:
+    """Validate an ASCII IPv6 literal without zone IDs."""
+    if _BARE_IPV6_CHARS_RE.fullmatch(host) is None:
+        raise ValueError(f"invalid IPv6 device target: {sanitize_diagnostic(raw_target, max_len=MAX_DIAGNOSTIC_LEN)}")
+    try:
+        addr = ipaddress.IPv6Address(host)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid IPv6 device target: {sanitize_diagnostic(raw_target, max_len=MAX_DIAGNOSTIC_LEN)}"
+        ) from exc
+    if addr.scope_id is not None:
+        raise ValueError(f"invalid IPv6 device target: {sanitize_diagnostic(raw_target, max_len=MAX_DIAGNOSTIC_LEN)}")
+
+
 def _validate_target(target: object) -> str:
     """Validate an ADB target alias, USB serial, IPv4:port, or IPv6 endpoint."""
     if not isinstance(target, str):
@@ -78,21 +93,19 @@ def _validate_target(target: object) -> str:
     bracket_m = _BRACKET_IPV6_RE.fullmatch(target)
     if bracket_m is not None:
         host, port_str = bracket_m.group(1), bracket_m.group(2)
-        try:
-            ipaddress.IPv6Address(host)
-        except ValueError as exc:
-            raise ValueError(
-                f"invalid IPv6 device target: {sanitize_diagnostic(target, max_len=MAX_DIAGNOSTIC_LEN)}"
-            ) from exc
+        _validate_ipv6_literal(host, target)
         port = int(port_str)
         if not (1 <= port <= 65535):
             raise ValueError(
                 f"device target port out of range: {sanitize_diagnostic(target, max_len=MAX_DIAGNOSTIC_LEN)}"
             )
         return target
+    colon_count = target.count(":")
+    if colon_count >= 2:
+        _validate_ipv6_literal(target, target)
+        return target
     if ".." in target or _TARGET_RE.fullmatch(target) is None:
         raise ValueError(f"invalid device target: {sanitize_diagnostic(target, max_len=MAX_DIAGNOSTIC_LEN)}")
-    colon_count = target.count(":")
     if colon_count == 1:
         host, port_str = target.split(":", 1)
         if not host or host.endswith(".") or not port_str.isascii() or not port_str.isdigit():
@@ -104,13 +117,6 @@ def _validate_target(target: object) -> str:
             raise ValueError(
                 f"device target port out of range: {sanitize_diagnostic(target, max_len=MAX_DIAGNOSTIC_LEN)}"
             )
-    elif colon_count >= 2:
-        try:
-            ipaddress.IPv6Address(target)
-        except ValueError as exc:
-            raise ValueError(
-                f"invalid IPv6 device target: {sanitize_diagnostic(target, max_len=MAX_DIAGNOSTIC_LEN)}"
-            ) from exc
     return target
 
 
