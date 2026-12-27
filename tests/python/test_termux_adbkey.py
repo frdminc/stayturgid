@@ -323,6 +323,7 @@ def test_bootstrap_serial_restores_before_bootstrapping(monkeypatch):
     monkeypatch.setattr(boot.tr, "bootstrap_device", lambda *_a, **_k: order.append("bootstrap"))
     monkeypatch.setattr(boot, "discover_pubkey_paths", lambda *_a, **_k: [])
     monkeypatch.setattr(boot, "read_pubkey_lines", lambda *_a, **_k: ["ssh-ed25519 AAA k"])
+    monkeypatch.setattr(boot, "is_wedged", lambda *_a, **_k: False)
     boot.bootstrap_serial("100.1.2.3:5555", forward=False, verify_alias="", host="t2e")
     assert order == [("restore", "t2e", "100.1.2.3:5555"), "bootstrap"]
 
