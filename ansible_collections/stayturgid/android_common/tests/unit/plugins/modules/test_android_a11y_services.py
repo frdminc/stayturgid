@@ -152,6 +152,8 @@ def test_check_mode_reports_without_changing(mocker: Any) -> None:
         "[2001:db8::1]:5555",
         "adb-EXAMPLE-SERIAL-FIRE-Av5cQl_adb-tls-connect._tcp",
         "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
     ],
 )
 def test_accepts_valid_device_targets(mocker: Any, device: str) -> None:
@@ -200,6 +202,9 @@ def test_accepts_valid_device_targets(mocker: Any, device: str) -> None:
         "1.2.3:5555",
         "[not-ipv6]:5555",
         "[fe80::1%25eth0]:5555",
+        "Pixel 8  (2)._adb-tls-connect._tcp",
+        "Pixel 8 (0)._adb-tls-connect._tcp",
+        "Pixel 8 (1000)._adb-tls-connect._tcp",
         "a" * 256,
     ],
 )
@@ -466,3 +471,67 @@ def test_validate_argv_and_coerce_stream_guards() -> None:
     assert mod._coerce_stream("ok", "stderr") == "ok"
     with pytest.raises(TypeError):
         mod._coerce_stream(123, "stdout")
+
+
+def test_preserves_colon_separated_component_names_and_redacts_non_components(mocker: Any) -> None:
+    auth_pair = "com.example.app/.AuthToken:com.android.talkback/.TalkBackService"
+    out_auth = run_module(
+        mocker,
+        dict(device="dev", connect=False),
+        cmd_results=[("settings get", (0, auth_pair, ""))],
+    )
+    assert out_auth["failed"] is False
+    assert out_auth["services_count"] == 2
+    assert out_auth["services_list"] == [
+        "com.example.app/.AuthToken",
+        "com.android.talkback/.TalkBackService",
+    ]
+    assert out_auth["services"] == auth_pair
+
+    hf_first = _join("com.example.", "hf_", "abcdefghijklmnopqrst/.Svc")
+    hf_pair = f"{hf_first}:com.android.talkback/.TalkBackService"
+    out_hf = run_module(
+        mocker,
+        dict(device="dev", connect=False),
+        cmd_results=[("settings get", (0, hf_pair, ""))],
+    )
+    assert out_hf["failed"] is False
+    assert out_hf["services_count"] == 2
+    assert out_hf["services_list"] == [hf_first, "com.android.talkback/.TalkBackService"]
+    assert out_hf["services"] == hf_pair
+
+    # Non-component runs containing colons (KV and URL userinfo) remain grouped and redacted.
+    mixed = _join(
+        "com.example.app/.AuthToken:",
+        "pass",
+        "word: sample02:",
+        "ht",
+        "tps:",
+        "//alice:pass00@host.example/p:",
+        "com.android.talkback/.TalkBackService",
+    )
+    out_mixed = run_module(
+        mocker,
+        dict(device="dev", connect=False),
+        cmd_results=[("settings get", (0, mixed, ""))],
+    )
+    assert out_mixed["failed"] is False
+    assert out_mixed["services_count"] == 2
+    assert out_mixed["services_list"] == [
+        "com.example.app/.AuthToken",
+        "com.android.talkback/.TalkBackService",
+    ]
+    assert "sample02" not in out_mixed["services"]
+    assert "pass00" not in out_mixed["services"]
+    assert "alice" not in out_mixed["services"]
+    assert mod._REDACTED in out_mixed["services"]
+
+    # Non-zero rc continues routing stdout directly through _sanitize_diagnostic.
+    out_err = run_module(
+        mocker,
+        dict(device="dev", connect=False),
+        cmd_results=[("settings get", (1, auth_pair, ""))],
+    )
+    assert out_err["failed"] is True
+    assert "TalkBackService" not in out_err["msg"]
+    assert mod._REDACTED in out_err["msg"]

@@ -64,7 +64,9 @@ _ADB_TIMEOUT = adb_shell.DEFAULT_FAST_TIMEOUT
 _SETTINGS_GET_CMD = "settings get secure enabled_accessibility_services"
 
 _DEVICE_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
-_DEVICE_MDNS_SPACED_RE = re.compile(r"^adb-[A-Za-z0-9][A-Za-z0-9._-]* \([1-9][0-9]{0,2}\)\._adb-tls-connect\._tcp$")
+_DEVICE_MDNS_SPACED_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?: [A-Za-z0-9._-]+)*(?: \([1-9][0-9]{0,2}\))?\._adb-tls-(?:connect|pairing)\._tcp\.?$"
+)
 _DEVICE_HOST_PORT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*):([1-9][0-9]{0,4})$")
 _DEVICE_IPV6_PORT_RE = re.compile(r"^\[([0-9A-Fa-f:.]+)\]:([1-9][0-9]{0,4})$")
 _IPV4_LIKE_RE = re.compile(r"^[0-9.]+$")
@@ -72,6 +74,7 @@ _SERVICE_COMPONENT_RE = re.compile(
     r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+/(?:\.[A-Za-z0-9_$]+|[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_$]+)+)$"
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]+")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
 
 def _sanitize_diagnostic(
@@ -184,14 +187,77 @@ def _make_safe_runner(module: AnsibleModule) -> Callable[[Sequence[str]], tuple[
     return _run
 
 
+def _is_valid_service_component(svc: str) -> bool:
+    return bool(svc and len(svc) <= _MAX_SERVICE_LEN and ".." not in svc and _SERVICE_COMPONENT_RE.fullmatch(svc))
+
+
+def _strip_ansi_csi_and_ctrl(text: str) -> str:
+    if "\x1b" in text or "\x9b" in text:
+        text = _ANSI_CSI_RE.sub("", text)
+    return _CTRL_RE.sub("", text)
+
+
+def _truncate_preserving_redacted(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    suffix = "..." if max_len > 3 else ""
+    cut = max_len - len(suffix)
+    rlen = len(_REDACTED)
+    idx = text.find(_REDACTED, max(0, cut - rlen + 1), min(len(text), cut + rlen - 1))
+    if idx != -1 and idx < cut < idx + rlen:
+        cut = idx
+    return text[:cut] + suffix
+
+
+def _flush_non_comp(non_comp: list[str], parts: list[str]) -> None:
+    if not non_comp:
+        return
+    joined = ":".join(non_comp)
+    non_comp.clear()
+    if joined in ("", "null"):
+        parts.append(joined)
+    else:
+        parts.append(_sanitize_diagnostic(joined, max_len=_MAX_OUTPUT_LEN))
+
+
+def _sanitize_a11y_stdout(out: str) -> str:
+    """Preserve valid :-separated Android component names while redacting non-component runs."""
+    if not out:
+        return ""
+    if "\r" in out:
+        out = out.replace("\r\n", "\n").replace("\r", "\n")
+    lines: list[str] = []
+    remaining = _MAX_OUTPUT_LEN
+    for raw_line in out.split("\n"):
+        if remaining <= 0:
+            break
+        if lines:
+            remaining -= 1
+            if remaining <= 0:
+                break
+        parts: list[str] = []
+        non_comp: list[str] = []
+        for seg in raw_line.split(":"):
+            cleaned = _strip_ansi_csi_and_ctrl(seg).strip()
+            if _is_valid_service_component(cleaned):
+                _flush_non_comp(non_comp, parts)
+                parts.append(cleaned)
+            else:
+                non_comp.append(seg)
+        _flush_non_comp(non_comp, parts)
+        line = ":".join(parts)
+        if len(line) > remaining:
+            lines.append(_truncate_preserving_redacted(line, remaining))
+            break
+        lines.append(line)
+        remaining -= len(line)
+    return "\n".join(lines)
+
+
 def _filter_valid_services(raw_services: list[str]) -> list[str]:
-    valid: list[str] = []
-    for svc in raw_services:
-        if len(svc) > _MAX_SERVICE_LEN or ".." in svc:
-            continue
-        if _SERVICE_COMPONENT_RE.fullmatch(svc):
-            valid.append(svc)
-    return valid
+    return [svc for svc in raw_services if _is_valid_service_component(svc)]
 
 
 def _read_services(
@@ -210,7 +276,7 @@ def _read_services(
         _SETTINGS_GET_CMD,
         timeout=_ADB_TIMEOUT,
     )
-    sanitized_out = _sanitize_diagnostic(out, max_len=_MAX_OUTPUT_LEN)
+    sanitized_out = _sanitize_a11y_stdout(out) if rc == 0 else _sanitize_diagnostic(out, max_len=_MAX_OUTPUT_LEN)
     sanitized_err = _sanitize_diagnostic(err, max_len=_MAX_DIAG_LEN)
     return rc, sanitized_out, sanitized_err
 
