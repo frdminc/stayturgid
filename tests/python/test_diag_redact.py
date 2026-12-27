@@ -77,6 +77,44 @@ def test_raw_input_cap_and_unbounded() -> None:
     assert sanitize_diagnostic(bytearray(huge_prefix.encode()), max_len=32).startswith(f"token={REDACTED} ")
     assert sanitize_diagnostic(memoryview(huge_prefix.encode()), max_len=32).startswith(f"token={REDACTED} ")
 
+    # Tokens crossing _MAX_RAW_CHARS must not leak partial prefixes.
+    gh_tok = _join("ghp_", "0123456789", "abcdefghij1234")
+    cross_fit = "a" * (65_536 - 11) + " " + gh_tok
+    out_fit = sanitize_diagnostic(cross_fit, max_len=70_000)
+    assert "ghp_" not in out_fit
+    assert REDACTED in out_fit
+    assert len(out_fit) == 65_536
+
+    cross_cut = "a" * (65_536 - 5) + " " + gh_tok
+    out_cut = sanitize_diagnostic(cross_cut, max_len=70_000)
+    assert "ghp_" not in out_cut
+    assert "[REDAC" not in out_cut
+    assert len(out_cut) <= 65_536
+
+    for coerced in (cross_cut.encode(), bytearray(cross_cut.encode()), memoryview(cross_cut.encode())):
+        out_bin = sanitize_diagnostic(coerced, max_len=70_000)
+        assert "ghp_" not in out_bin
+        assert "[REDAC" not in out_bin
+
+    zw_pad = "\u200b" * (65_536 + 4_096 - 12) + gh_tok
+    assert sanitize_diagnostic(zw_pad, max_len=70_000) == REDACTED
+
+    sp_fit = " " * (65_536 - 10) + gh_tok
+    assert sanitize_diagnostic(sp_fit, max_len=512) == REDACTED
+
+    sp_far = " " * (65_536 + 4_096 - 12) + gh_tok
+    assert "ghp_" not in sanitize_diagnostic(sp_far, max_len=512)
+
+    long_jwt = _join("eyJ", "a" * 3_000, ".eyJ", "b" * 3_000, ".sig")
+    out_jwt = sanitize_diagnostic("a" * (65_536 - 16) + " " + long_jwt, max_len=70_000)
+    assert "eyJ" not in out_jwt
+    assert REDACTED in out_jwt
+
+    # Unrelated long input ending after a placeholder stays untouched by tail rule.
+    assert "sk-redacted-placeholder123456" in sanitize_diagnostic(
+        "a" * (65_536 - 40) + " sk-redacted-placeholder123456", max_len=70_000
+    )
+
 
 def test_ansi_and_unicode_scrubbing() -> None:
     raw = (
@@ -411,6 +449,55 @@ def test_url_userinfo_preserves_emails_and_plain_urls() -> None:
     paren_email = "(https://a.invalid),alice@example.invalid"
     assert sanitize_diagnostic(paren_email) == paren_email
 
+    # Userinfo punctuation (comma, semicolon, closing paren) before @.
+    assert sanitize_diagnostic(_join("https://", "alice:pa,ss", "@example.invalid/repo")) == (
+        f"https://{REDACTED}@example.invalid/repo"
+    )
+    assert sanitize_diagnostic(_join("https://", "alice:pa;ss", "@example.invalid/repo")) == (
+        f"https://{REDACTED}@example.invalid/repo"
+    )
+    assert sanitize_diagnostic(_join("https://", "alice:pa)ss", "@example.invalid/repo")) == (
+        f"https://{REDACTED}@example.invalid/repo"
+    )
+    assert sanitize_diagnostic(_join("https://", "alice:p@ss,w0rd)", "@example.invalid/repo")) == (
+        f"https://{REDACTED}@example.invalid/repo"
+    )
+    assert sanitize_diagnostic(_join("https://", "alice:pa,ss", "@a.invalid,https://", "bob:pw2", "@b.invalid")) == (
+        f"https://{REDACTED}@a.invalid,https://{REDACTED}@b.invalid"
+    )
+    assert sanitize_diagnostic(_join("https://a.invalid:8080,https://", "alice:pw", "@b.invalid")) == (
+        f"https://a.invalid:8080,https://{REDACTED}@b.invalid"
+    )
+    assert sanitize_diagnostic(_join("(https://a.invalid),https://", "alice:pw", "@b.invalid")) == (
+        f"(https://a.invalid),https://{REDACTED}@b.invalid"
+    )
+    assert sanitize_diagnostic(_join("(https://", "alice:pa,ss", "@example.invalid)")) == (
+        f"(https://{REDACTED}@example.invalid)"
+    )
+
+    # JSON-escaped URL slashes (single- and double-escaped).
+    assert sanitize_diagnostic(_join(r"https:\/\/", "alice:s3cr3t", r"@example.invalid\/repo")) == (
+        rf"https:\/\/{REDACTED}@example.invalid\/repo"
+    )
+    assert (
+        sanitize_diagnostic(
+            _join(r'{"url": "https:\/\/', "alice:s3cr3t", r'@example.invalid\/path?email=bob@example.invalid"}')
+        )
+        == rf'{{"url": "https:\/\/{REDACTED}@example.invalid\/path?email=bob@example.invalid"}}'
+    )
+    assert sanitize_diagnostic(_join(r"https:\\/\\/", "alice:s3cr3t", r"@example.invalid\\/repo")) == (
+        rf"https:\\/\\/{REDACTED}@example.invalid\\/repo"
+    )
+    assert (
+        sanitize_diagnostic(_join(r"https:\/\/a.invalid,https:\/\/", "alice:pa,ss", r"@b.invalid\/repo"))
+        == rf"https:\/\/a.invalid,https:\/\/{REDACTED}@b.invalid\/repo"
+    )
+    assert sanitize_diagnostic(_join(r"https:\/\/", "alice:pa;ss", r"@example.invalid\/repo")) == (
+        rf"https:\/\/{REDACTED}@example.invalid\/repo"
+    )
+    esc_plain = r"https:\/\/example.invalid\/path?email=alice@example.invalid"
+    assert sanitize_diagnostic(esc_plain) == esc_plain
+
 
 def test_headers_bearer_basic_and_cli_flags() -> None:
     tok = _join("mySec", "retTok", "99")
@@ -535,6 +622,92 @@ def test_headers_bearer_basic_and_cli_flags() -> None:
     assert sanitize_diagnostic("cmd --token-file /etc/tok --password-stdin") == (
         "cmd --token-file /etc/tok --password-stdin"
     )
+
+    # Finding 2: rejected header, CLI flag, and KV candidates preserve skipped prefix text.
+    assert sanitize_diagnostic("connection failed; Not-Authorization: irrelevant") == (
+        "connection failed; Not-Authorization: irrelevant"
+    )
+    assert sanitize_diagnostic(f"connection failed; Not-Authorization: Bearer {tok}") == (
+        f"connection failed; Not-Authorization: Bearer {REDACTED}"
+    )
+    assert sanitize_diagnostic('err Not-Cookie": irrelevant') == 'err Not-Cookie": irrelevant'
+    assert sanitize_diagnostic("err --token', not_a_quote") == "err --token', not_a_quote"
+    assert sanitize_diagnostic('err --token", plain') == 'err --token", plain'
+    assert sanitize_diagnostic(f"err --token', plain --secret {tok}") == f"err --token', plain --secret {REDACTED}"
+    assert sanitize_diagnostic("err not_a_key': irrelevant") == "err not_a_key': irrelevant"
+    assert sanitize_diagnostic('err bad_token": irrelevant') == 'err bad_token": irrelevant'
+    assert sanitize_diagnostic(f'err bad_token": irrelevant token="{tok}"') == (
+        f'err bad_token": irrelevant token="{REDACTED}"'
+    )
+
+    # Finding 3: quoted secrets spanning newlines (including \r, U+2028, U+2029).
+    p1, p2 = _join("part", "One"), _join("part", "Two")
+    for sep in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+        assert sanitize_diagnostic(f'password="{p1}{sep}{p2}"', single_line=False) == f'password="{REDACTED}"'
+        assert sanitize_diagnostic(f'password="{p1}{sep}{p2}"', single_line=True) == f'password="{REDACTED}"'
+    assert sanitize_diagnostic(f"secret='{p1}\n{p2}'", single_line=False) == f"secret='{REDACTED}'"
+    assert sanitize_diagnostic(f'cmd --token "{p1}\u2028{p2}" --ok') == f'cmd --token "{REDACTED}" --ok'
+    assert sanitize_diagnostic(f'Authorization: "Bearer {p1}\n{p2}"') == f'Authorization: "Bearer {REDACTED}"'
+    assert sanitize_diagnostic(f'"Authorization: Bearer {p1}\n{p2}"') == f'"Authorization: Bearer {REDACTED}"'
+    assert sanitize_diagnostic(_join('{"msg": "{\\"token\\": \\"', p1, "\n", p2, '\\"}"}')) == (
+        f'{{"msg": "{{\\"token\\": \\"{REDACTED}\\"}}"}}'
+    )
+    assert sanitize_diagnostic(_join('{"msg": "{\\"token\\": \\"', p1, "\n", p2, '"}')) == (
+        f'{{"msg": "{{\\"token\\": \\"{REDACTED}\\""}}'
+    )
+    assert sanitize_diagnostic(f'password="{p1}\\\n{p2}"') == f'password="{REDACTED}"'
+    assert sanitize_diagnostic(f'password="{p1}\nnext line', single_line=False) == f'password="{REDACTED}"\nnext line'
+    assert sanitize_diagnostic(f'password="{p1}\n{p2}"\nnext', single_line=False) == f'password="{REDACTED}"\nnext'
+
+    # Finding 4: curl -H custom headers (case-sensitive, without false positives on -h/grep/df).
+    assert sanitize_diagnostic(f'curl -H "X-Custom: {tok}" https://example.invalid') == (
+        f'curl -H "{REDACTED}" https://example.invalid'
+    )
+    assert sanitize_diagnostic(f"curl -H 'X-Custom: {tok}' https://example.invalid") == (
+        f"curl -H '{REDACTED}' https://example.invalid"
+    )
+    assert sanitize_diagnostic(f'curl -H "Authorization: Bearer {tok}" https://example.invalid') == (
+        f'curl -H "Authorization: Bearer {REDACTED}" https://example.invalid'
+    )
+    assert sanitize_diagnostic(f'curl -H"X-Custom: {tok}" https://example.invalid') == (
+        f'curl -H"{REDACTED}" https://example.invalid'
+    )
+    assert sanitize_diagnostic(f"curl -HX-Custom:{tok}") == f"curl -H{REDACTED}"
+    assert sanitize_diagnostic(f"curl -H X-Custom: {tok}") == f"curl -H {REDACTED}"
+    assert sanitize_diagnostic(f'curl -H="X-Custom: {tok}"') == f'curl -H="{REDACTED}"'
+    assert sanitize_diagnostic(f"['curl', '-H', 'X-Custom: {tok}']") == f"['curl', '-H', '{REDACTED}']"
+    assert sanitize_diagnostic(f'[\\"curl\\", \\"-H\\", \\"X-Custom: {tok}\\"]') == (
+        f'[\\"curl\\", \\"-H\\", \\"{REDACTED}\\"]'
+    )
+    assert sanitize_diagnostic(f'curl -h "X-Custom: {tok}"') == f'curl -h "X-Custom: {tok}"'
+    assert sanitize_diagnostic("grep -H pattern file") == "grep -H pattern file"
+    assert sanitize_diagnostic("df -H /tmp") == "df -H /tmp"
+    assert sanitize_diagnostic("grep -H foo https://example.invalid") == "grep -H foo https://example.invalid"
+    assert sanitize_diagnostic("grep -H http://example.invalid") == "grep -H http://example.invalid"
+
+    # Finding 7: leading Unicode spaces (e.g. NBSP, EM SPACE, IDEOGRAPHIC SPACE) before auth schemes.
+    assert sanitize_diagnostic(f"Authorization=\u00a0Bearer {short_sec}") == f"Authorization=\u00a0Bearer {REDACTED}"
+    assert sanitize_diagnostic(f"Authorization=\u00a0Bearer\u00a0{short_sec}") == (
+        f"Authorization=\u00a0Bearer {REDACTED}"
+    )
+    assert sanitize_diagnostic(f"Authorization=\u00a0Bearer \u2003{short_sec} ok=1") == (
+        f"Authorization=\u00a0Bearer {REDACTED} ok=1"
+    )
+    assert (
+        sanitize_diagnostic(f'Authorization=\u00a0"Bearer {short_sec}"') == f'Authorization=\u00a0"Bearer {REDACTED}"'
+    )
+    assert (
+        sanitize_diagnostic(_join("Authorization=\u00a0Digest ", 'username="alice", response="', short_sec, '"'))
+        == f"Authorization=\u00a0Digest {REDACTED}"
+    )
+    assert sanitize_diagnostic(f"Authorization: \u00a0Bearer {short_sec}") == f"Authorization: \u00a0Bearer {REDACTED}"
+    assert sanitize_diagnostic(f"token:\u00a0Bearer {short_sec}") == f"token:\u00a0Bearer {REDACTED}"
+    assert sanitize_diagnostic(f"token:\u00a0Bearer\u00a0{short_sec}") == f"token:\u00a0{REDACTED}"
+    assert sanitize_diagnostic(f'token:\u00a0"Bearer {short_sec}"') == f'token:\u00a0"{REDACTED}"'
+    assert sanitize_diagnostic(f"token=\u3000Basic {b64}") == f"token=\u3000Basic {REDACTED}"
+    assert sanitize_diagnostic(f"token:\u00a0Bearer {short_sec} ok=1") == f"token:\u00a0Bearer {REDACTED} ok=1"
+    assert sanitize_diagnostic("token:\u00a0") == "token:"
+    assert sanitize_diagnostic("token:\u00a0", single_line=False) == "token:\u00a0"
 
 
 @pytest.mark.parametrize(
@@ -723,12 +896,48 @@ def test_idempotency_across_cases() -> None:
         ),
         _join("Private-", "Lines: 2\n\n", "sec1\n\n", "sec2\n", "Private-", "MAC: m1"),
         _join("Private-", "Lines: 2\n", "sec1\n", "Private-", "Lines: 1\n", "sec2\n", "Private-", "MAC: m1"),
+        _join("https://", "alice:pa,ss", "@example.invalid/repo"),
+        _join("https://", "alice:pa;ss)", "@example.invalid/repo"),
+        _join(r"https:\/\/", "alice:pa,ss", r"@example.invalid\/repo"),
+        _join(r"https:\\/\\/", "alice:s3cr3t", r"@example.invalid\\/repo"),
+        "connection failed; Not-Authorization: irrelevant",
+        f"connection failed; Not-Authorization: Bearer {sec}",
+        f'err bad_token": irrelevant token="{sec}"',
+        f"err --token', plain --secret {sec}",
+        f'password="{sec}\nnextPart"',
+        f'password="{sec}\u2028nextPart"',
+        f'Authorization: "Bearer {sec}\nnextPart"',
+        _join('{"msg": "{\\"token\\": \\"', sec, "\nnextPart", '\\"}"}'),
+        f'curl -H "X-Custom: {tok}" https://example.invalid',
+        f"curl -H 'X-Custom: {tok}' https://example.invalid",
+        f"curl -HX-Custom:{tok}",
+        f'curl -H="X-Custom: {tok}"',
+        f"['curl', '-H', 'X-Custom: {tok}']",
+        "grep -H pattern file",
+        f"Authorization=\u00a0Bearer {sec}",
+        f"Authorization=\u00a0Bearer\u00a0{sec}",
+        f'Authorization=\u00a0Digest username="alice", response="{sec}"',
+        f"token:\u00a0Bearer {sec}",
+        f"token:\u00a0Bearer\u00a0{sec}",
+        f'token:\u00a0"Bearer {sec}"',
+        f"token=\u3000Basic {b64}",
     ]
     for sample in samples:
         p1 = sanitize_diagnostic(sample, max_len=200, single_line=True)
         p2 = sanitize_diagnostic(p1, max_len=200, single_line=True)
         p3 = sanitize_diagnostic(p2, max_len=200, single_line=True)
         assert p1 == p2 == p3, f"non-idempotent for {sample!r}: {p1!r} -> {p2!r} -> {p3!r}"
+
+    # Raw-cap boundary idempotency (Finding 6).
+    gh_tok = _join("ghp_", "0123456789", "abcdefghij1234")
+    for capped_sample in (
+        "a" * (65_536 - 11) + " " + gh_tok,
+        "a" * (65_536 - 5) + " " + gh_tok,
+        "\u200b" * (65_536 + 4_096 - 12) + gh_tok,
+    ):
+        c1 = sanitize_diagnostic(capped_sample, max_len=70_000, single_line=True)
+        c2 = sanitize_diagnostic(c1, max_len=70_000, single_line=True)
+        assert c1 == c2
 
 
 def _measure_process_time(fn_input: str, *, max_len: int | None, reps: int = 3) -> float:
@@ -773,6 +982,8 @@ def test_linear_time_adversarial_inputs() -> None:
         ("begin_prefix", lambda n: "-----BEGIN " * n, 200),
         ("url_scheme", lambda n: "a://" * n, 200),
         ("url_at_chain", lambda n: "https://" + "a@" * n + "example.invalid/", 200),
+        ("url_soft_stop_chain", lambda n: "https://a:b" + ",)" * n + "example.invalid/", 200),
+        ("multiline_unclosed_quote", lambda n: 'password="x\n' * n, 200),
         ("esc_dcs", lambda n: "\x1bP" * n, 200),
         ("esc_osc", lambda n: "\x1b]" * n, 200),
         ("c1_osc", lambda n: "\x9d" * n, 200),
