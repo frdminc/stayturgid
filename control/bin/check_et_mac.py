@@ -19,6 +19,26 @@ sys.path.insert(0, str(REPO / "control" / "lib"))
 import et_mac as em
 
 
+def _coerce_port(raw: object, fallback: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return fallback
+    if isinstance(raw, int):
+        port = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return fallback
+        try:
+            port = int(text, 10)
+        except ValueError:
+            return fallback
+    else:
+        return fallback
+    if 1 <= port <= 65535:
+        return port
+    return fallback
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -26,12 +46,22 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Optional inventory host: ssh there and run BatchMode ssh to mac",
     )
-    ap.add_argument("--et-port", type=int, default=em.DEFAULT_ET_PORT)
+    ap.add_argument("--et-port", default=str(em.DEFAULT_ET_PORT))
     args = ap.parse_args(argv)
+
+    raw_port = args.et_port.strip()
+    try:
+        default_port = int(raw_port, 10)
+    except ValueError:
+        print(f"ERROR: invalid --et-port: {args.et_port!r} is not an integer", file=sys.stderr)
+        return 2
+    if not (1 <= default_port <= 65535):
+        print(f"ERROR: invalid --et-port: {default_port} out of range 1..65535", file=sys.stderr)
+        return 2
 
     issues: list[str] = []
     facts = em.load_control_facts()
-    port = int(facts.get("et_port") or args.et_port)
+    port = _coerce_port(facts.get("et_port"), default_port)
 
     if not em.etserver_listening(port):
         issues.append("etserver_down")
@@ -55,15 +85,20 @@ def main(argv: list[str] | None = None) -> int:
 
     ak = em.default_authorized_keys()
     if ak.is_file():
-        text = ak.read_text(encoding="utf-8", errors="replace")
-        if em.AK_BEGIN not in text or em.AK_END not in text:
-            issues.append("ak_block_missing")
-            print("FAIL authorized_keys missing STAYTURGID-ET-MAC block")
+        try:
+            text = ak.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            issues.append("ak_unreadable")
+            print(f"FAIL ~/.ssh/authorized_keys unreadable: {e}")
         else:
-            print("OK authorized_keys has STAYTURGID-ET-MAC block")
-            # peer-help must still exist if it was there — soft note only
-            if "peerhelp" in text.lower() or "fire_peer_help" in text:
-                print("OK peer-help restricted key(s) still present outside block")
+            if em.AK_BEGIN not in text or em.AK_END not in text:
+                issues.append("ak_block_missing")
+                print("FAIL authorized_keys missing STAYTURGID-ET-MAC block")
+            else:
+                print("OK authorized_keys has STAYTURGID-ET-MAC block")
+                # peer-help must still exist if it was there — soft note only
+                if "peerhelp" in text.lower() or "fire_peer_help" in text:
+                    print("OK peer-help restricted key(s) still present outside block")
     else:
         issues.append("ak_missing")
         print("FAIL ~/.ssh/authorized_keys missing")
@@ -108,4 +143,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
