@@ -412,6 +412,9 @@ class _StrSubclass(str):
         "EXAMPLE-SERIAL-ONEUI",
         "emulator-5554",
         "adb-RFCX123-abc._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
         "192.168.1.10:5555",
         "phone.tailnet.ts.net:37123",
         "[::1]:5555",
@@ -449,6 +452,14 @@ def test_module_validate_device_accepts_valid_targets(device):
         "127.0.0.1:65536",
         "127.0.0.1:abc",
         "bad..host:5555",
+        "dev..bad",
+        " adb-SERIAL (2)._adb-tls-connect._tcp",
+        "adb-SERIAL (2)._adb-tls-connect._tcp ",
+        "Pixel 8  (2)._adb-tls-connect._tcp",
+        "Pixel 8 (0)._adb-tls-connect._tcp",
+        "Pixel 8 (2)._adb-tls-connect._tcp;id",
+        "adb-serial..bad (2)._adb-tls-connect._tcp",
+        "-adb-SERIAL (2)._adb-tls-connect._tcp",
         "a:b:c",
         "[not-ipv6]:5555",
         "[::1]:99999",
@@ -880,6 +891,42 @@ def test_module_main_sanitizes_failure_and_preserves_check_mode(mocker, tmp_path
     assert out_check["public_key_count"] == 1
     assert not any("pkg install" in c for c in check_cmds)
     assert not any("input text sshd" in c for c in check_cmds)
+
+
+def test_module_main_accepts_mdns_collision_suffix_device_with_host_none(mocker, tmp_path):
+    pub = tmp_path / "termux_key.pub"
+    pub_line = "ssh-ed25519 AAAAB3 test@host"
+    pub.write_text(pub_line + "\n", encoding="utf-8")
+    mdns_dev = "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp"
+
+    seen_cmds = []
+    out = _run_ansible_main(
+        mocker,
+        dict(
+            device=mdns_dev,
+            connect=True,
+            host=None,
+            public_key_files=[str(pub)],
+            install_openssh=False,
+            start_sshd=False,
+        ),
+        cmd_handler=lambda cmd, kw: (
+            seen_cmds.append(list(cmd)),
+            (0, "package:com.termux\n", "")
+            if "pm path" in " ".join(cmd)
+            else (0, "isKeyguardShowing=false\nmWakefulness=Awake\n", "")
+            if "dumpsys window" in " ".join(cmd)
+            else (0, pub_line + "\n", "")
+            if "authorized_keys" in " ".join(cmd)
+            else (0, "", ""),
+        )[1],
+    )
+    assert out["_failed"] is False
+    assert out["changed"] is False
+    assert out["run_as_available"] is True
+    assert out["public_key_count"] == 1
+    assert not any(cmd[:2] == ["adb", "connect"] for cmd in seen_cmds)
+    assert all(cmd[:3] == ["adb", "-s", mdns_dev] for cmd in seen_cmds)
 
 
 def test_run_bootstrap_playbook_timeout_kills_real_process_group_including_grandchild(tmp_path, monkeypatch, capsys):

@@ -149,6 +149,9 @@ _ALLOWED_PUBKEY_TYPES = frozenset(
 )
 
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+_DEVICE_MDNS_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?: [A-Za-z0-9._-]+)*(?: \([1-9][0-9]*\))?\._adb-tls-(?:connect|pairing)\._tcp\.?$"
+)
 _HOST_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,248}$")
 _PORT_RE = re.compile(r"^[0-9]{1,5}$")
 _BRACKETED_IPV6_PORT_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})$")
@@ -224,6 +227,10 @@ def _validate_device(device: Any) -> str:
     cleaned = _assert_clean_text(device, "device", max_len=_MAX_PARAM_LEN)
     if cleaned.startswith("-"):
         raise ValueError("device must not start with '-'")
+    if ".." in cleaned:
+        raise ValueError("device must not contain '..'")
+    if _DEVICE_MDNS_RE.fullmatch(cleaned) is not None:
+        return cleaned
     match_v6 = _BRACKETED_IPV6_PORT_RE.fullmatch(cleaned)
     if match_v6 is not None:
         try:
