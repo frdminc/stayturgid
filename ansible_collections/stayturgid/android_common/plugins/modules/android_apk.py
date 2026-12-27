@@ -292,6 +292,7 @@ MAX_JSON_INT_DIGITS = 64
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_APK_HASH_BYTES = 2 * 1024 * 1024 * 1024
 MAX_TIMEOUT_SECONDS = 86400
+MAX_VERSION_NAME_LEN = 256
 _HASH_CHUNK_BYTES = 1024 * 1024
 _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_POLL_SECONDS = 0.05
@@ -305,7 +306,6 @@ _SHA256_ANY_RE = re.compile(r"[0-9a-fA-F]{64}")
 _DEVICE_RE = re.compile(r"[A-Za-z0-9._:\[\]-]+")
 _PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.]*")
 _GH_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
-_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:~-]*")
 _USER_ID_RE = re.compile(r"(?:[0-9]{1,5}|current|all)")
 
 
@@ -633,7 +633,7 @@ def _validate_module_params(module):
 
     version_name = params.get("version_name")
     if version_name is not None:
-        if _has_forbidden_chars(version_name) or not _VERSION_RE.fullmatch(version_name):
+        if _has_forbidden_chars(version_name) or not version_name.strip() or len(version_name) > MAX_VERSION_NAME_LEN:
             module.fail_json(msg="invalid version_name")
             return False
 

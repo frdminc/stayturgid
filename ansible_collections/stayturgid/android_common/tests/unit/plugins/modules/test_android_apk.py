@@ -1957,38 +1957,66 @@ def test_gh_asset_rejects_traversal_and_non_https_url(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "override",
+    ("override", "expected_msg"),
     [
-        {"device": "-flag"},
-        {"device": "dev;id"},
-        {"device": "dev\n"},
-        {"package": "../evil"},
-        {"package": "com.example\u202e.app"},
-        {"gh_repo": "owner/../repo"},
-        {"gh_pattern": "../x.apk"},
-        {"gh_tag": "--help"},
-        {"version_name": "1.0;id"},
-        {"checksum": "not-a-hash"},
-        {"signer_sha256": "xyz"},
-        {"installer": "-bad"},
-        {"required_apk_entry": "../secret"},
-        {"install_user": "0;id"},
-        {"install_timeout": 0},
-        {"download_timeout": 999999},
+        ({"device": "-flag"}, "invalid device identifier"),
+        ({"device": "dev;id"}, "invalid device identifier"),
+        ({"device": "dev\n"}, "invalid device identifier"),
+        ({"package": "../evil"}, "invalid package identifier"),
+        ({"package": "com.example\u202e.app"}, "invalid package identifier"),
+        ({"gh_repo": "owner/../repo"}, "invalid gh_repo: expected owner/repo"),
+        ({"gh_pattern": "../x.apk"}, "invalid gh_pattern"),
+        ({"gh_tag": "--help"}, "invalid gh_tag"),
+        ({"version_name": ""}, "invalid version_name"),
+        ({"version_name": "   "}, "invalid version_name"),
+        ({"version_name": "1.0\n2"}, "invalid version_name"),
+        ({"version_name": "1.0\u202e"}, "invalid version_name"),
+        ({"version_name": "x" * (mod.MAX_VERSION_NAME_LEN + 1)}, "invalid version_name"),
+        ({"checksum": "not-a-hash"}, "invalid checksum: expected 64-character hex SHA-256"),
+        ({"signer_sha256": "xyz"}, "signer_sha256 must be a 64-character hex SHA-256"),
+        ({"installer": "-bad"}, "invalid installer package identifier"),
+        ({"required_apk_entry": "../secret", "signer_sha256": SIGNER}, "invalid required_apk_entry"),
+        ({"install_user": "0;id"}, "invalid install_user"),
+        ({"install_timeout": 0}, "install_timeout must be an integer between 1 and"),
+        ({"download_timeout": 999999}, "download_timeout must be an integer between 1 and"),
     ],
 )
-def test_main_rejects_invalid_params(mocker: Any, tmp_path: Path, override: dict[str, Any]) -> None:
+def test_main_rejects_invalid_params(mocker: Any, tmp_path: Path, override: dict[str, Any], expected_msg: str) -> None:
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"PK")
     args: dict[str, Any] = {
         "device": "dev",
         "package": "com.example.app",
-        "apk_path": str(apk),
         "connect": False,
     }
+    if "gh_repo" not in override and "url" not in override:
+        args["apk_path"] = str(apk)
     args.update(override)
     out = run_module(mocker, args)
     assert out["failed"] is True
+    assert expected_msg in out["msg"]
+
+
+@pytest.mark.parametrize("version_name", ["1.0 (42)", "1.0;id", "2.0-rc1 [nightly]", "x" * mod.MAX_VERSION_NAME_LEN])
+def test_validate_module_params_accepts_freeform_version_name(tmp_path: Path, version_name: str) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK")
+    stub = _StubModule(
+        tmp_path,
+        params={
+            "device": "dev",
+            "package": "com.example.app",
+            "apk_path": str(apk),
+            "version_name": version_name,
+            "extra_args": [],
+            "install_user": "0",
+            "work_profile_user": "10",
+            "install_timeout": 180,
+            "download_timeout": 1800,
+            "detached_timeout": 300,
+        },
+    )
+    assert mod._validate_module_params(stub) is True
 
 
 def test_run_command_wrapper_enforces_safe_flags_and_fail_closed(tmp_path: Path) -> None:
