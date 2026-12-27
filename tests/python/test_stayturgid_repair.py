@@ -1133,3 +1133,734 @@ def test_error_rate_notification_names_the_real_log(tmp_path, monkeypatch):
     text = " ".join(str(a) for a in tapi.calls[0])
     assert "check ~/.stayturgid/logs/repair.log" in text
     assert "check watchdog.log" not in text
+
+
+# ── Hardening tests: HOME, O_NOFOLLOW, atomic/lock I/O, JSON, subprocess, sanitizer ──
+
+
+def test_resolve_home_fallback_only_when_absent(monkeypatch):
+    fake_home = str(Path("/" + "example" + "/user"))
+    monkeypatch.setattr(repair.Path, "home", staticmethod(lambda: Path(fake_home)))
+    assert repair._resolve_home({}) == fake_home
+
+
+def test_resolve_home_fails_closed_when_path_home_raises(monkeypatch):
+    def _boom():
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(repair.Path, "home", staticmethod(_boom))
+    with pytest.raises(ValueError):
+        repair._resolve_home({})
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        "",
+        None,
+        "   ",
+        "relative/path",
+        "~",
+        "~/sub",
+        "~user",
+        "/a/~/b",
+        "/a/../b",
+        "/a\x00b",
+        "/a\nb",
+        "/a\x1bb",
+        "/a\u202eb",
+        "/a\ud800b",
+        "/a\u2028b",
+        "/a\u2029b",
+        " /valid",
+        "/valid ",
+    ],
+)
+def test_resolve_home_rejects_present_invalid_values(monkeypatch, bad_home):
+    monkeypatch.setattr(repair.Path, "home", staticmethod(lambda: Path("/example/fallback")))
+    with pytest.raises(ValueError):
+        repair._resolve_home({"HOME": bad_home})
+
+
+def test_module_import_fails_closed_on_invalid_home_env():
+    import sys
+
+    env = dict(os.environ, HOME="")
+    proc = subprocess.run(
+        [sys.executable, str(MODULE_PATH)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        close_fds=True,
+    )
+    assert proc.returncode != 0
+    assert "HOME" in proc.stderr
+
+
+def test_open_dir_nofollow_rejects_symlink_ancestor(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        repair._open_dir_nofollow(str(link / "sub"), create=True)
+
+
+def test_open_dir_nofollow_rejects_traversal():
+    with pytest.raises(ValueError):
+        repair._open_dir_nofollow("/example/a/../b")
+
+
+@pytest.mark.parametrize("root_name", ["var", "tmp", "etc"])
+def test_open_dir_nofollow_macos_root_symlink_checks_uid_and_target(monkeypatch, root_name):
+    import errno
+    import stat as _stat
+    from types import SimpleNamespace
+
+    real_open = os.open
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+    real_fstat = os.fstat
+    real_close = os.close
+    monkeypatch.setattr(repair.sys, "platform", "darwin")
+    closed = []
+    synthetic_fds = (1010, 1020, 1030, 1040)
+
+    def fake_open(path, flags, mode=0o777, dir_fd=None):
+        if path == "/" and dir_fd is None:
+            return 1010
+        if path == root_name and dir_fd == 1010:
+            raise OSError(errno.ELOOP, "symlink")
+        if path == "private" and dir_fd == 1010:
+            return 1020
+        if path == root_name and dir_fd == 1020:
+            return 1030
+        if path == "sub" and dir_fd == 1030:
+            return 1040
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def fake_lstat(path, dir_fd=None):
+        if dir_fd == 1010 and path == root_name:
+            return SimpleNamespace(st_mode=_stat.S_IFLNK | 0o777, st_uid=0)
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def fake_readlink(path, dir_fd=None):
+        if dir_fd == 1010 and path == root_name:
+            return "private/" + root_name
+        return real_readlink(path, dir_fd=dir_fd)
+
+    def fake_fstat(fd):
+        if fd in (1020, 1030, 1040):
+            return SimpleNamespace(st_mode=_stat.S_IFDIR | 0o755, st_uid=0)
+        return real_fstat(fd)
+
+    def fake_close(fd):
+        if fd in synthetic_fds:
+            closed.append(fd)
+            return
+        real_close(fd)
+
+    monkeypatch.setattr(repair.os, "open", fake_open)
+    monkeypatch.setattr(repair.os, "lstat", fake_lstat)
+    monkeypatch.setattr(repair.os, "readlink", fake_readlink)
+    monkeypatch.setattr(repair.os, "fstat", fake_fstat)
+    monkeypatch.setattr(repair.os, "close", fake_close)
+
+    fd = repair._open_dir_nofollow("/" + root_name + "/sub")
+    assert fd == 1040
+    assert 1010 in closed and 1020 in closed and 1030 in closed
+
+    # Reject non-root private dir
+    monkeypatch.setattr(
+        repair.os,
+        "fstat",
+        lambda f: (
+            SimpleNamespace(st_mode=_stat.S_IFDIR | 0o755, st_uid=501 if f == 1020 else 0)
+            if f in (1020, 1030, 1040)
+            else real_fstat(f)
+        ),
+    )
+    with pytest.raises(OSError):
+        repair._open_dir_nofollow("/" + root_name + "/sub")
+
+    # Reject non-root target dir
+    monkeypatch.setattr(
+        repair.os,
+        "fstat",
+        lambda f: (
+            SimpleNamespace(st_mode=_stat.S_IFDIR | 0o755, st_uid=501 if f == 1030 else 0)
+            if f in (1020, 1030, 1040)
+            else real_fstat(f)
+        ),
+    )
+    with pytest.raises(OSError):
+        repair._open_dir_nofollow("/" + root_name + "/sub")
+
+    # Reject unexpected symlink target
+    monkeypatch.setattr(
+        repair.os,
+        "readlink",
+        lambda path, dir_fd=None: (
+            "elsewhere" if dir_fd == 1010 and path == root_name else real_readlink(path, dir_fd=dir_fd)
+        ),
+    )
+    with pytest.raises(OSError):
+        repair._open_dir_nofollow("/" + root_name + "/sub")
+
+    # Reject non-root symlink
+    monkeypatch.setattr(
+        repair.os,
+        "lstat",
+        lambda path, dir_fd=None: (
+            SimpleNamespace(st_mode=_stat.S_IFLNK | 0o777, st_uid=501)
+            if dir_fd == 1010 and path == root_name
+            else real_lstat(path, dir_fd=dir_fd)
+        ),
+    )
+    monkeypatch.setattr(repair.os, "readlink", fake_readlink)
+    with pytest.raises(OSError):
+        repair._open_dir_nofollow("/" + root_name + "/sub")
+
+
+def test_atomic_write_permissions_and_symlink_replacement(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("keep-me", encoding="utf-8")
+    target = tmp_path / "cfg"
+    target.symlink_to(victim)
+
+    repair._safe_atomic_write_text(str(target), "fresh\n", mode=0o600)
+    assert not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == "fresh\n"
+    assert victim.read_text(encoding="utf-8") == "keep-me"
+    assert (target.stat().st_mode & 0o777) == 0o600
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_safe_read_bytes_rejects_symlink_fifo_and_oversized(tmp_path):
+    real = tmp_path / "real"
+    real.write_bytes(b"hello")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        repair._safe_read_bytes(str(link), max_bytes=16)
+
+    fifo = tmp_path / "pipe"
+    os.mkfifo(str(fifo))
+    with pytest.raises(OSError):
+        repair._safe_read_bytes(str(fifo), max_bytes=16)
+
+    big = tmp_path / "big"
+    big.write_bytes(b"x" * 32)
+    with pytest.raises(ValueError):
+        repair._safe_read_bytes(str(big), max_bytes=16)
+
+
+def test_acquire_lock_nofollow_mode_and_contention(tmp_path, monkeypatch):
+    lockfile = tmp_path / "run" / "repair.lock"
+    monkeypatch.setattr(repair, "LOCKFILE", str(lockfile))
+    monkeypatch.delenv("FLOCK_RC", raising=False)
+
+    first = repair.acquire_lock()
+    assert first is not None
+    try:
+        assert (lockfile.stat().st_mode & 0o777) == 0o600
+        assert (lockfile.parent.stat().st_mode & 0o777) == 0o700
+        assert repair.acquire_lock() is None
+    finally:
+        repair._release_lock(first)
+
+    # Symlink lockfile is refused without creating target.
+    victim = tmp_path / "victim"
+    sym_lock = tmp_path / "sym.lock"
+    sym_lock.symlink_to(victim)
+    monkeypatch.setattr(repair, "LOCKFILE", str(sym_lock))
+    assert repair.acquire_lock() is None
+    assert not victim.exists()
+
+    # Hardlinked lockfile is refused.
+    other = tmp_path / "other"
+    other.write_text("keep", encoding="utf-8")
+    hard_lock = tmp_path / "hard.lock"
+    os.link(str(other), str(hard_lock))
+    monkeypatch.setattr(repair, "LOCKFILE", str(hard_lock))
+    assert repair.acquire_lock() is None
+    assert other.read_text(encoding="utf-8") == "keep"
+
+
+def test_trim_log_rejects_symlink_and_handles_keep_zero(tmp_path):
+    victim = tmp_path / "victim.log"
+    victim.write_text("line\n" * 20, encoding="utf-8")
+    sym = tmp_path / "sym.log"
+    sym.symlink_to(victim)
+    repair.trim_log(str(sym), keep=2, over=5)
+    assert len(victim.read_text(encoding="utf-8").splitlines()) == 20
+
+    normal = tmp_path / "normal.log"
+    normal.write_text("line\n" * 10, encoding="utf-8")
+    repair.trim_log(str(normal), keep=0, over=5)
+    assert normal.read_text(encoding="utf-8") == ""
+    assert (normal.stat().st_mode & 0o777) == 0o600
+
+    # Hardlinked lockfile prevents trimming.
+    hard_log = tmp_path / "hard.log"
+    hard_log.write_text("line\n" * 10, encoding="utf-8")
+    lock_target = tmp_path / "lock-target"
+    lock_target.write_text("x", encoding="utf-8")
+    os.link(str(lock_target), str(hard_log) + ".lock")
+    repair.trim_log(str(hard_log), keep=2, over=5)
+    assert len(hard_log.read_text(encoding="utf-8").splitlines()) == 10
+
+
+def test_ensure_sshd_down_file_refuses_symlink(tmp_path, monkeypatch):
+    svc = tmp_path / "sshd"
+    svc.mkdir()
+    victim = tmp_path / "victim"
+    victim.write_text("keep", encoding="utf-8")
+    (svc / "down").symlink_to(victim)
+    monkeypatch.setattr(repair, "SSHD_SERVICE_DIR", str(svc))
+    assert repair.ensure_sshd_down_file() == "up"
+    assert victim.exists()
+
+
+def test_ensure_control_et_ssh_config_refuses_symlink_and_linear_strip(tmp_path, monkeypatch):
+    conf = _setup_repair_tree(tmp_path, monkeypatch, "Host keep\n    User alice\n")
+    victim = tmp_path / "victim"
+    victim.write_text("untouched", encoding="utf-8")
+    conf.unlink()
+    conf.symlink_to(victim)
+    assert repair.ensure_control_et_ssh_config() == "FAILED"
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+    many_headers = "# MacBook Air via Tailscale\nHost x\n" * 5000
+    t0 = time.perf_counter()
+    assert repair._strip_legacy_control_et_block(many_headers) == many_headers
+    assert time.perf_counter() - t0 < 0.1
+
+
+def test_ensure_shell_profile_path_skips_unsafe_prefix(tmp_path, monkeypatch):
+    profile = tmp_path / ".profile"
+    profile.write_text('export PATH="/' + 'Users/example/bin"\n', encoding="utf-8")
+    monkeypatch.setattr(repair, "HOME", str(tmp_path))
+    monkeypatch.setattr(repair, "PREFIX", "/data/data/com.termux/files/usr;id")
+    monkeypatch.setattr(repair, "log", lambda *_a, **_k: None)
+    assert repair.ensure_shell_profile_path() == "skip"
+    assert "Users/example" in profile.read_text(encoding="utf-8")
+
+
+def test_safe_load_json_enforces_limits_and_surrogates():
+    assert repair._safe_load_json(b'{"emoji": "\\uD83D\\uDE00", "n": 1}') == {"emoji": "\U0001f600", "n": 1}
+
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"a": 1}', max_bytes=4)
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b"[" * 40 + b"]" * 40, max_depth=32)
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b"[1, 2, 3, 4, 5]", max_nodes=3)
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"x": NaN}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"x": Infinity}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"x": 1e999999}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"s": "\\uD800"}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"s": "\\uDC00"}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"s": "\\uD800\\u0041"}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(('{"n": ' + "9" * 4301 + "}").encode("ascii"))
+    assert repair._is_strict_int(True) is False
+    assert repair._is_strict_int(False) is False
+    assert repair._is_strict_int(1) is True
+
+
+def test_json_consumers_handle_malformed_shapes(tmp_path, monkeypatch):
+    sd = tmp_path / "sd"
+    stg = tmp_path / "stg"
+    (sd / "state").mkdir(parents=True)
+    (stg / "run").mkdir(parents=True)
+    (sd / "state" / "device.json").write_text("[]", encoding="utf-8")
+    (stg / "run" / "state.json").write_text('{"repair": ["bad"]}', encoding="utf-8")
+    monkeypatch.setattr(repair, "SD", str(sd))
+    monkeypatch.setattr(repair, "STG", str(stg))
+    monkeypatch.setattr(repair, "STATE_JSON", str(stg / "run" / "state.json"))
+
+    assert repair.read_device_profile() == {}
+    assert repair._detect_hostname() == "unknown"
+    assert repair._previous_repair_field("port") is None
+
+    (sd / "state" / "device.json").write_text('{"id": "bad\\u001bname"}', encoding="utf-8")
+    assert repair._detect_hostname() == "unknown"
+
+
+def test_numeric_and_stamp_guards(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        repair,
+        "sh_adb",
+        lambda _cmd, timeout=20: (
+            0,
+            "shizuku_server_start=²\nshizuku_pkg_update=" + "9" * 4301 + "\nshizuku_server_stale=yes\n",
+        ),
+    )
+    assert repair.shizuku_staleness() == ("yes", None, None)
+    assert repair.shizuku_tendcf_revision("ShizukuTendCF 13.7.0.r" + "9" * 4301) is None
+    assert repair.shizuku_tendcf_revision(123) is None
+    assert repair._fmt_epoch(True) == "unknown"
+    assert repair._fmt_epoch(-5) == "unknown"
+    assert repair._fmt_epoch(10**20) == "unknown"
+
+    # Poisoned NaN/Inf stamp must not silence restart cooldown bypass or alerts.
+    stamp = tmp_path / "state" / "shizuku-stale-restart"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("nan", encoding="utf-8")
+    shell = _FakeShizukuShell(STALE_OUT)
+    _setup_stale(monkeypatch, tmp_path, shell)
+    assert repair.restart_stale_shizuku() == "restarted"
+
+
+def test_run_and_pkg_upgrade_subprocess_flags_and_arg_guards(monkeypatch, tmp_path):
+    captured = []
+
+    def fake_subproc_run(cmd, **kwargs):
+        captured.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(repair.subprocess, "run", fake_subproc_run)
+    assert repair.run(["echo", "hi"], timeout=5) == (0, "ok")
+    cmd, kwargs = captured[-1]
+    assert cmd == ["echo", "hi"]
+    assert kwargs["shell"] is False
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["close_fds"] is True
+    assert kwargs["timeout"] == 5
+
+    assert repair.run(["--option-inject"]) == (126, "")
+    assert repair.run(["echo", "bad\x00arg"]) == (126, "")
+    assert repair.run(["echo", "hi"], timeout=True) == (126, "")
+    assert repair.run(["echo", "hi"], timeout=0) == (126, "")
+    assert repair.run(["echo", "hi"], timeout=float("nan")) == (126, "")
+    assert repair.sh_adb("id -u\x00") == (126, "")
+
+    # pkg upgrade subprocess calls enforce stdin=DEVNULL, close_fds=True, shell=False, explicit timeouts.
+    captured.clear()
+    monkeypatch.setattr(repair, "PKG_UPGRADE_STAMP", str(tmp_path / "state" / "pkg.stamp"))
+    monkeypatch.setattr(repair, "log", lambda *_a, **_k: None)
+    monkeypatch.setattr(repair.time, "localtime", lambda _ts: time.struct_time((2026, 1, 1, 4, 0, 0, 0, 1, 0)))
+    assert repair.ensure_pkg_upgrade_daily() == "repaired"
+    assert len(captured) == 2
+    for _cmd, kw in captured:
+        assert kw["shell"] is False
+        assert kw["stdin"] is subprocess.DEVNULL
+        assert kw["close_fds"] is True
+        assert kw["timeout"] > 0
+
+
+def test_watchdog_kill_filters_invalid_pids_and_scrubs_output(monkeypatch):
+    calls = []
+    secret_url = "https://" + "u" + ":" + "p" + "@example.com/path?token=" + "tok123"
+
+    def fake_sh_adb(cmd):
+        calls.append(cmd)
+        if cmd.startswith("pgrep -f "):
+            return (0, "0\n1\n-9\n123;id\n²\n17845\n")
+        if cmd.startswith("cat "):
+            return (0, "stale")
+        if "base64 -d" in cmd:
+            return (1, "\x1b[31mfailed\x1b[0m " + secret_url)
+        return (0, "")
+
+    monkeypatch.setattr(repair, "sh_adb", fake_sh_adb)
+    result = repair.ensure_shizuku_watchdog()
+    assert [c for c in calls if c.startswith("kill -9 ")] == ["kill -9 17845"]
+    assert "spawn FAILED (write):" in result
+    assert "\x1b" not in result
+    assert "tok123" not in result
+    assert "u:p@" not in result
+
+
+def test_sanitizer_scrubs_ansi_urls_secrets_and_is_linear():
+    auth_url = "https://" + "u" + ":" + "p@x" + "@example.com/api/v1?token=" + "qsecret&a=1#frag"
+    plain_url = "https://example.test/status"
+    fake_tok = "ghp_" + "a" * 20
+    pem = "-----BEGIN " + "PRIVATE KEY-----\nsecretdata\n-----END " + "PRIVATE KEY-----"
+    raw = (
+        "\x1b]0;line1\nline2\x07"
+        + "\x1bP1$r\ndcsdata\x1b\\"
+        + "\x1b[31merr\x1b[0m "
+        + auth_url
+        + " "
+        + plain_url
+        + " Authorization: Bearer "
+        + fake_tok
+        + " password='my secret' "
+        + pem
+    )
+    cleaned = repair._sanitize_log_text(raw)
+    assert "\x1b" not in cleaned
+    assert "\n" not in cleaned
+    assert "line2" not in cleaned
+    assert "dcsdata" not in cleaned
+    assert "p@x" not in cleaned
+    assert "qsecret" not in cleaned
+    assert "frag" not in cleaned
+    assert "https://[REDACTED]@example.com/api/v1?[REDACTED]" in cleaned
+    assert plain_url in cleaned
+    assert fake_tok not in cleaned
+    assert "my secret" not in cleaned
+    assert "secretdata" not in cleaned
+    assert "[REDACTED_PRIVATE_KEY]" in cleaned
+
+    # Unanchored prefix before scheme must not be rewritten erroneously, and > 65_536 chars is capped.
+    assert len(repair._sanitize_log_text("a" * 70_000)) == 65_536
+
+    # Benchmark: 50k plain 'a's and 50k ESC+space pairs must run well under 0.1s.
+    t0 = time.perf_counter()
+    repair._sanitize_log_text("a" * 50_000)
+    plain_elapsed = time.perf_counter() - t0
+    assert plain_elapsed < 0.1
+
+    t1 = time.perf_counter()
+    repair._sanitize_log_text(("\x1b ") * 50_000)
+    esc_elapsed = time.perf_counter() - t1
+    assert esc_elapsed < 0.1
+
+
+def test_log_and_log_json_scrub_and_use_private_mode(tmp_path, monkeypatch):
+    log_path = tmp_path / "logs" / "repair.log"
+    jsonl_path = tmp_path / "logs" / "repair.jsonl"
+    monkeypatch.setattr(repair, "LOG", str(log_path))
+    monkeypatch.setattr(repair, "SDLOG", str(log_path))
+    monkeypatch.setattr(repair, "SDCARD_WATCHDOG_LOG", str(log_path))
+    monkeypatch.setattr(repair, "LOG_JSONL", str(jsonl_path))
+    monkeypatch.setattr(repair, "SDLOG_JSONL", str(jsonl_path))
+    monkeypatch.setattr(repair, "SDCARD_WATCHDOG_JSONL", str(jsonl_path))
+    monkeypatch.setattr(repair, "SD", str(tmp_path / "sd"))
+    monkeypatch.setattr(repair, "STG", str(tmp_path / "stg"))
+
+    bad_url = "https://" + "u" + ":" + "p" + "@a.test/x?k=" + "v"
+    repair.log("\x1b[33mhi\x1b[0m " + bad_url, level=True)
+    text = log_path.read_text(encoding="utf-8")
+    assert "[repair] INFO:" in text
+    assert "\x1b" not in text
+    assert "u:p@" not in text
+    assert "k=v" not in text
+    assert (log_path.stat().st_mode & 0o777) == 0o600
+    assert (jsonl_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_sanitizer_pem_linear_and_single_line_private_key():
+    many_begins = "-----BEGIN " * 5950
+    t0 = time.perf_counter()
+    assert repair._sanitize_log_text(many_begins) == many_begins[:65_536]
+    assert time.perf_counter() - t0 < 0.1
+
+    single_line = "-----BEGIN " + "PRIVATE KEY-----" + "s3cr3t" + "-----END " + "PRIVATE KEY----- keep"
+    cleaned = repair._sanitize_log_text(single_line)
+    assert "s3cr3t" not in cleaned
+    assert "[REDACTED_PRIVATE_KEY] keep" in cleaned
+
+    cert_then_key = (
+        "-----BEGIN CERTIFICATE----- pub -----BEGIN "
+        + "PRIVATE KEY-----"
+        + "privdata"
+        + "-----END "
+        + "PRIVATE KEY----- end"
+    )
+    cleaned_mixed = repair._sanitize_log_text(cert_then_key)
+    assert "pub" in cleaned_mixed
+    assert "privdata" not in cleaned_mixed
+    assert "[REDACTED_PRIVATE_KEY] end" in cleaned_mixed
+
+
+def test_sanitizer_url_credentials_queries_fragments_and_preservations():
+    scheme = "htt" + "ps://"
+    cases = [
+        (scheme + "u1" + ":" + "sec1" + "@a.example," + scheme + "u2" + ":" + "sec2" + "@b.test", ("sec1", "sec2")),
+        (scheme + "u1" + ":" + "sec1" + "@a.example;" + scheme + "u2" + ":" + "sec2" + "@b.test", ("sec1", "sec2")),
+        (scheme + "clean.example/p," + scheme + "u2" + ":" + "sec2" + "@b.test", ("sec2",)),
+        (scheme + "clean.example/p;" + scheme + "u2" + ":" + "sec2" + "@b.test", ("sec2",)),
+        (scheme + "u" + ":" + "p@s" + "/w@example.com/path", ("p@s", "s/w")),
+        (scheme + "u" + ":" + "p@s.com" + "/w@example.com/path", ("p@s", "s.com/w")),
+        (scheme + "alice.smith" + ":" + "sec1" + "/@evil.test/repo", ("alice.smith", "sec1")),
+        (scheme + "alice.smith" + ":" + "1234" + "/@example.com/repo", ("alice.smith", "1234")),
+        (scheme + "alice" + ":" + "080" + "/@example.com/repo", ("alice:080", "080/@")),
+        (scheme + "alice" + "/" + "sec1" + "@evil.test/repo", ("alice/sec1", "sec1")),
+        (scheme + "proxy.example/x/" + scheme + "u" + ":" + "sec1" + "/w@target.test/p", ("sec1", "u:")),
+        (
+            scheme + "outer" + ":" + "sec1" + "@p.example/go_" + scheme + "inner" + ":" + "sec2" + "@t.test/p",
+            ("sec1", "sec2", "outer:", "inner:"),
+        ),
+        (scheme + "example.com/a?access_token=" + "sec1", ("sec1",)),
+        (scheme + "example.com/a?token=" + "sec1", ("sec1",)),
+        (scheme + "example.com/a?access%5Ftoken=" + "sec1", ("sec1",)),
+        (scheme + "example.com/a?access%255Ftoken=" + "sec1", ("sec1",)),
+        (scheme + "example.com/a#id_token=" + "sec1", ("sec1",)),
+        (scheme + "example.com/a#access%255Ftoken=" + "sec1", ("sec1",)),
+        (
+            scheme + "example.com/a#id_token=" + "sec1" + "/" + scheme + "u" + ":" + "sec2" + "@evil.test",
+            ("sec1", "sec2"),
+        ),
+        (scheme + "u" + ":" + "sec1" + "@[::1]:8080/a?token=" + "sec2", ("sec1", "sec2")),
+        (
+            scheme
+            + "example.com/a?next="
+            + scheme
+            + "u"
+            + ":"
+            + "sec1"
+            + "@a.test,"
+            + scheme
+            + "u2"
+            + ":"
+            + "sec2"
+            + "@b.test",
+            ("sec1", "sec2"),
+        ),
+    ]
+    for raw, forbidden in cases:
+        cleaned = repair._sanitize_log_text(raw)
+        for secret in forbidden:
+            assert secret not in cleaned, f"{secret!r} leaked in {cleaned!r} from {raw!r}"
+
+    preserved = [
+        scheme + "[::1]:8080/@alice/repo",
+        scheme + "intranet:8080/@alice/repo",
+        scheme + "example.com:8080/@alice/repo",
+        "@alice/repo",
+        scheme + "example.com/a#section-2",
+    ]
+    for text in preserved:
+        assert repair._sanitize_log_text(text) == text
+
+    nested_after_clean_frag = scheme + "example.com/a#section-2/" + scheme + "u" + ":" + "sec1" + "@evil.test"
+    cleaned_frag = repair._sanitize_log_text(nested_after_clean_frag)
+    assert "#section-2/" in cleaned_frag
+    assert "sec1" not in cleaned_frag
+
+    # Linear runtime on adversarial URL shapes.
+    for payload in (
+        scheme + "/" * 30_000 + "@" + "a" * 10_000,
+        scheme + "a/" * 5_000,
+        scheme + "u:p/" + "@" * 10_000 + "example.com",
+    ):
+        t0 = time.perf_counter()
+        repair._sanitize_log_text(payload)
+        assert time.perf_counter() - t0 < 0.1
+
+
+def test_sanitizer_authorization_header_and_ansi_esc_slash():
+    for raw, forbidden in (
+        ("Authorization: " + "single_secret", ("single_secret",)),
+        ("Proxy-Authorization: " + "single_proxy_secret", ("single_proxy_secret",)),
+        ("Authorization: Bearer " + "bsecret", ("bsecret",)),
+        ("Authorization: Basic " + "dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("Authorization: Token " + "tsecret", ("tsecret",)),
+        ("Authorization: CustomScheme " + "csecret", ("CustomScheme", "csecret")),
+        ("Authorization: CustomScheme " + "YWJjZA==", ("CustomScheme", "YWJjZA==")),
+        ("Authorization: " + "single_secret password=" + "pw2", ("single_secret", "pw2")),
+    ):
+        cleaned = repair._sanitize_log_text(raw)
+        for secret in forbidden:
+            assert secret not in cleaned, f"{secret!r} leaked in {cleaned!r}"
+
+    assert repair._strip_ansi_linear("\x1b/def") == "/def"
+    assert repair._strip_ansi_linear("\x1b !b") == ""
+    assert repair._strip_ansi_linear("\x1b7") == ""
+    assert repair._strip_ansi_linear("\x1b[31 \x1b]0;title\x07ok") == "ok"
+
+
+def test_timeout_overflow_duplicate_json_keys_pid_anchor_and_strict_types(monkeypatch):
+    class _IntSub(int):
+        pass
+
+    class _StrSub(str):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    class _DictSub(dict):
+        pass
+
+    assert repair.run(["echo"], timeout=10**400) == (126, "")
+    with pytest.raises(ValueError):
+        repair._validate_timeout(10**400)
+    with pytest.raises(ValueError):
+        repair._validate_timeout(_IntSub(5))
+    with pytest.raises(ValueError):
+        repair._validate_timeout(_FloatSub(1.5))
+
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"a": 1, "a": 2}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"outer": {"k": 1, "k": 2}}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json(b'{"a": 1, "\\u0061": 2}')
+    with pytest.raises(ValueError):
+        repair._safe_load_json((b"[]," * 100_005)[:-1])
+
+    assert repair._PID_RE.match("123\n") is None
+    assert repair._PID_RE.match("123") is not None
+
+    assert repair._is_strict_int(_IntSub(1)) is False
+    assert repair._is_rc_ok(False) is False
+    assert repair._is_rc_ok(0.0) is False
+    assert repair._is_rc_ok(_IntSub(0)) is False
+    assert repair._is_rc_ok(0) is True
+    assert repair._is_nonempty_clean_str(_StrSub("ok")) is False
+    assert repair._parse_strict_uint(_StrSub("123")) is None
+    assert repair._parse_finite_float(_StrSub("1.5")) is None
+    assert repair.shizuku_auth_unanswered(_StrSub(repair.SHIZUKU_AUTH_UNANSWERED)) is False
+    with pytest.raises(ValueError):
+        repair._validate_run_args([_StrSub("echo")])
+    with pytest.raises(ValueError):
+        repair._validate_json_tree(_DictSub(a=1))
+
+    monkeypatch.setattr(repair.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, False, "ok", ""))
+    assert repair.run(["echo", "hi"]) == (126, "ok")
+    assert repair.sshd_listening() is False
+
+
+def test_atomic_write_and_open_dir_nofollow_fchmod_and_fsync(tmp_path, monkeypatch):
+    events = []
+    real_fchmod = os.fchmod
+    real_fsync = os.fsync
+    real_replace = os.replace
+    real_mkdir = os.mkdir
+
+    def track_mkdir(path, mode=0o777, dir_fd=None):
+        events.append(("mkdir", path, mode))
+        return real_mkdir(path, mode, dir_fd=dir_fd)
+
+    def track_fchmod(fd, mode):
+        events.append(("fchmod", fd, mode))
+        return real_fchmod(fd, mode)
+
+    def track_fsync(fd):
+        events.append(("fsync", fd))
+        return real_fsync(fd)
+
+    def track_replace(src, dst, src_dir_fd=None, dst_dir_fd=None):
+        events.append(("replace", src, dst, dst_dir_fd))
+        return real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(repair.os, "mkdir", track_mkdir)
+    monkeypatch.setattr(repair.os, "fchmod", track_fchmod)
+    monkeypatch.setattr(repair.os, "fsync", track_fsync)
+    monkeypatch.setattr(repair.os, "replace", track_replace)
+
+    target = tmp_path / "newdir" / "cfg"
+    repair._safe_atomic_write_text(str(target), "ok\n", mode=0o600, dir_mode=0o700)
+    assert target.read_text(encoding="utf-8") == "ok\n"
+    assert (target.parent.stat().st_mode & 0o777) == 0o700
+    assert (target.stat().st_mode & 0o777) == 0o600
+
+    mkdir_idx = next(i for i, e in enumerate(events) if e[0] == "mkdir" and e[1] == "newdir")
+    assert any(e[0] == "fchmod" and e[2] == 0o700 for e in events[mkdir_idx + 1 :])
+    assert any(e[0] == "fsync" for e in events[mkdir_idx + 1 :])
+
+    replace_idx, dir_fd = next((i, e[3]) for i, e in enumerate(events) if e[0] == "replace")
+    assert ("fsync", dir_fd) in events[replace_idx + 1 :]

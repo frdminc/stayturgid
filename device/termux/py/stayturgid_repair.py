@@ -14,13 +14,22 @@ recovery). Prints one STATUS line.
 
 import base64
 import datetime
+import errno
 import fcntl
+import ipaddress
 import json
+import math
 import os
 import re
+import secrets
+import shlex
+import stat
 import subprocess
 import sys
 import time
+import unicodedata
+from pathlib import Path
+from urllib.parse import unquote
 
 # Syslog-style severity levels
 EMERG, ALERT, CRIT, ERR, WARNING, NOTICE, INFO, DEBUG = range(8)
@@ -35,9 +44,1121 @@ _SEV_LABEL = {
     DEBUG: "DEBUG",
 }
 
-PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
-HOME = os.environ.get("HOME", "/data/data/com.termux/files/home")
-TMPDIR = os.environ.get("TMPDIR", PREFIX + "/tmp")  # nosec B108  # Termux app-private $PREFIX/tmp, not /tmp
+_MAX_LOG_READ_BYTES = 8 * 1024 * 1024
+_MAX_JSON_BYTES = 1024 * 1024
+_MAX_JSON_NODES = 10_000
+_MAX_JSON_DEPTH = 32
+_MAX_CONFIG_BYTES = 1024 * 1024
+_MAX_SMALL_FILE_BYTES = 4096
+_MAX_SANITIZE_CHARS = 65_536
+_MAX_HOSTNAME_CHARS = 128
+_JSON_MAX_STR_DIGITS = 4300
+_PRIVATE_FILE_MODE = 0o600
+_PRIVATE_DIR_MODE = 0o700
+_PUBLIC_FILE_MODE = 0o644
+_LOCKFILE_MODE = 0o600
+_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_MACOS_ROOT_SYMLINKS = frozenset({"var", "tmp", "etc"})
+_PID_RE = re.compile(r"\A[1-9][0-9]*\Z")
+_SHELL_UNSAFE_PATH_CHARS = frozenset('"`$\\;\n\r\t')
+_REDACT_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"((?:proxy-)?authorization\s{0,16}:\s{0,16})"
+    r"(?:"
+    r"((?:bearer|basic|token|digest|apikey|oauth|mac|bot|ssws|negotiate|ntlm|hmac|hawk|sharedkey|aws4-hmac-sha256)\s{1,16})"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"|"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"(?:\s{1,16}[^\s,;\"':=]+={0,2}(?=[\s,;\"']|\Z))?"
+    r")"
+)
+_REDACT_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(bearer\s{1,16})[A-Za-z0-9._~+/=-]+")
+_REDACT_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"(?:gh[pousr]_[A-Za-z0-9]{10,})"
+    r"|(?:github_pat_[A-Za-z0-9_]{10,})"
+    r"|(?:tskey-[A-Za-z0-9_-]{8,})"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?:xox[baprs]-[A-Za-z0-9-]{8,})"
+    r"|(?:AIza[0-9A-Za-z_-]{20,})"
+    r"|(?:sk-[A-Za-z0-9_-]{16,})"
+    r")"
+)
+_REDACT_KV_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?token|client[_-]?secret|cookie|set-cookie)"
+    r"(\s{0,16}[:=]\s{0,16})"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+_URL_SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+_URL_STOP_CHARS = frozenset(" \t\r\n'\"<>()[]{}`,;")
+_HOST_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+_SENSITIVE_FRAGMENT_RE = re.compile(
+    r"(?i)(?:access|id|refresh|auth|api|client|session|private|csrf|xsrf|bearer|oauth|passwd|password|pwd|secret|token|key|sig|signature|code|jwt|cookie|credential)"
+)
+_LEGACY_ET_HEADER = "# MacBook Air via Tailscale"
+_LEGACY_ET_FOOTER_RE = re.compile(r"^    IdentitiesOnly yes[ \t]*\r?\n?$")
+_PEM_BEGIN_MARKER = "-----BEGIN "
+_PEM_PRIVATE_KEY_TAG = "PRIVATE KEY-----"
+_PEM_END_PREFIX = "-----END "
+_PEM_END_SUFFIX = "-----"
+_OPEN_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_OPEN_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _is_strict_int(value):
+    return type(value) is int
+
+
+def _is_rc_ok(rc):
+    return type(rc) is int and rc == 0
+
+
+def _has_forbidden_chars(text, allow_newlines_tabs=False):
+    for ch in text:
+        if allow_newlines_tabs and ch in ("\n", "\t"):
+            continue
+        if ch == "\x00" or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES:
+            return True
+    return False
+
+
+def _is_nonempty_clean_str(value, max_chars=None):
+    if type(value) is not str or not value or not value.strip():
+        return False
+    if max_chars is not None and len(value) > max_chars:
+        return False
+    return not _has_forbidden_chars(value)
+
+
+def _validate_path_string(value, label="path", reject_tilde=False):
+    if type(value) is not str:
+        raise ValueError("%s must be a string" % label)
+    if not value or value != value.strip():
+        raise ValueError("%s must be non-empty without surrounding whitespace" % label)
+    if _has_forbidden_chars(value):
+        raise ValueError("%s contains forbidden control or Unicode characters" % label)
+    parts = value.split("/")
+    if reject_tilde and (value.startswith("~") or any(part.startswith("~") for part in parts)):
+        raise ValueError("%s must not contain unexpanded tilde segments" % label)
+    if not os.path.isabs(value):
+        raise ValueError("%s must be an absolute path" % label)
+    if ".." in parts:
+        raise ValueError("%s must not contain '..' traversal segments" % label)
+    return value
+
+
+def _validate_home_value(value):
+    return _validate_path_string(value, label="HOME", reject_tilde=True)
+
+
+def _resolve_home(env=None):
+    source = os.environ if env is None else env
+    if "HOME" in source:
+        return _validate_home_value(source["HOME"])
+    try:
+        fallback = str(Path.home())
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("cannot resolve HOME from Path.home()") from exc
+    return _validate_home_value(fallback)
+
+
+def _resolve_optional_path_env(name, default, env=None):
+    source = os.environ if env is None else env
+    if name not in source:
+        return _validate_path_string(default, label=name, reject_tilde=True)
+    return _validate_path_string(source[name], label=name, reject_tilde=True)
+
+
+def _strip_ansi_linear(text):
+    if "\x1b" not in text and not any(0x80 <= ord(ch) <= 0x9F for ch in text):
+        return text
+    out = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        code = ord(ch)
+        if ch == "\x1b":
+            if i + 1 >= n:
+                i += 1
+                continue
+            nxt = text[i + 1]
+            nxt_code = ord(nxt)
+            if nxt == "]":
+                end = n
+                for term in ("\x07", "\x1b\\", "\x9c"):
+                    pos = text.find(term, i + 2)
+                    if pos != -1:
+                        cand = pos + len(term)
+                        if cand < end:
+                            end = cand
+                i = end
+                continue
+            if nxt in ("P", "X", "^", "_"):
+                end = n
+                for term in ("\x1b\\", "\x9c"):
+                    pos = text.find(term, i + 2)
+                    if pos != -1:
+                        cand = pos + len(term)
+                        if cand < end:
+                            end = cand
+                i = end
+                continue
+            if nxt == "[":
+                j = i + 2
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+                continue
+            if 0x20 <= nxt_code <= 0x2E:
+                j = i + 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+                continue
+            if 0x30 <= nxt_code <= 0x7E:
+                i += 2
+                continue
+            i += 1
+            continue
+        if code == 0x9D:
+            end = n
+            for term in ("\x07", "\x1b\\", "\x9c"):
+                pos = text.find(term, i + 1)
+                if pos != -1:
+                    cand = pos + len(term)
+                    if cand < end:
+                        end = cand
+            i = end
+            continue
+        if code in (0x90, 0x98, 0x9E, 0x9F):
+            end = n
+            for term in ("\x1b\\", "\x9c"):
+                pos = text.find(term, i + 1)
+                if pos != -1:
+                    cand = pos + len(term)
+                    if cand < end:
+                        end = cand
+            i = end
+            continue
+        if code == 0x9B:
+            j = i + 1
+            while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                j += 1
+            while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                j += 1
+            if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                j += 1
+            i = j
+            continue
+        if 0x80 <= code <= 0x9F:
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scrub_pem_blocks(text):
+    if _PEM_BEGIN_MARKER not in text:
+        return text
+    out = []
+    pos = 0
+    n = len(text)
+    begin_len = len(_PEM_BEGIN_MARKER)
+    end_prefix_len = len(_PEM_END_PREFIX)
+    end_suffix_len = len(_PEM_END_SUFFIX)
+    while pos < n:
+        start = text.find(_PEM_BEGIN_MARKER, pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        scan_start = start + begin_len
+        scan_limit = min(n, start + 128)
+        line_end = text.find("\n", scan_start, scan_limit)
+        close_pos = text.find(_PEM_END_SUFFIX, scan_start, scan_limit)
+        if close_pos != -1 and (line_end == -1 or close_pos < line_end):
+            header_end = close_pos + end_suffix_len
+        elif line_end != -1:
+            header_end = line_end
+        else:
+            header_end = scan_limit
+        header = text[start:header_end]
+        if _PEM_PRIVATE_KEY_TAG not in header:
+            out.append(text[pos:scan_start])
+            pos = scan_start
+            continue
+        out.append(text[pos:start])
+        out.append("[REDACTED_PRIVATE_KEY]")
+        end_start = text.find(_PEM_END_PREFIX, header_end)
+        if end_start == -1:
+            pos = n
+            break
+        end_close = text.find(_PEM_END_SUFFIX, end_start + end_prefix_len)
+        if end_close == -1:
+            pos = n
+            break
+        pos = end_close + end_suffix_len
+    return "".join(out)
+
+
+def _neutralize_controls(text):
+    out = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif ch == "\x00" or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_valid_port(port_str):
+    if not port_str or len(port_str) > 5 or not (port_str.isascii() and port_str.isdigit()):
+        return False
+    if port_str.startswith("0"):
+        return False
+    return 1 <= int(port_str) <= 65535
+
+
+def _is_valid_ipv6_inner(inner):
+    if not inner or len(inner) > 64 or ":" not in inner or any(ch.isspace() for ch in inner):
+        return False
+    try:
+        ipaddress.IPv6Address(inner)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_ipv4(host):
+    if not host or len(host) > 15:
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_valid_hostname_like(host):
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    if not all(ch in _HOST_CHARS for ch in host):
+        return False
+    return all(lbl and not lbl.startswith("-") and not lbl.endswith("-") for lbl in host.split("."))
+
+
+def _split_host_and_port(hostport):
+    if hostport.startswith("["):
+        close_idx = hostport.find("]")
+        if close_idx <= 1 or not _is_valid_ipv6_inner(hostport[1:close_idx]):
+            return None, None, False
+        host = hostport[: close_idx + 1]
+        after = hostport[close_idx + 1 :]
+        if not after:
+            return host, None, True
+        if after.startswith(":"):
+            port = after[1:]
+            return host, port, _is_valid_port(port)
+        return None, None, False
+    if ":" in hostport:
+        if hostport.count(":") != 1:
+            return None, None, False
+        host, port = hostport.split(":", 1)
+        if not _is_valid_hostname_like(host):
+            return None, None, False
+        return host, port, _is_valid_port(port)
+    if not _is_valid_hostname_like(hostport):
+        return None, None, False
+    return hostport, None, True
+
+
+def _is_host_shaped_target(segment):
+    if not segment or len(segment) > 253:
+        return False
+    if segment.lower() == "localhost":
+        return True
+    if segment.startswith("["):
+        _host, _port, ok = _split_host_and_port(segment)
+        return ok
+    if ":" in segment:
+        _host, port, ok = _split_host_and_port(segment)
+        return ok and port is not None
+    if "." in segment:
+        if _is_valid_ipv4(segment):
+            return True
+        if not _is_valid_hostname_like(segment):
+            return False
+        final_label = segment.rsplit(".", 1)[1]
+        return bool(final_label) and final_label[0].isascii() and final_label[0].isalpha()
+    return False
+
+
+def _unquote_bounded(text, max_passes=3):
+    cur = text
+    for _ in range(max_passes):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _should_redact_fragment(fragment):
+    if not fragment:
+        return False
+    decoded = _unquote_bounded(fragment)
+    if "=" in decoded:
+        return True
+    return ":" in decoded and _SENSITIVE_FRAGMENT_RE.search(decoded) is not None
+
+
+def _find_scheme_start(text, colon_idx, floor):
+    scan_floor = max(floor, colon_idx - 32)
+    scheme_start = colon_idx
+    while scheme_start > scan_floor and text[scheme_start - 1] in _URL_SCHEME_CHARS:
+        scheme_start -= 1
+    scheme = text[scheme_start:colon_idx]
+    preceded = scheme_start > 0 and text[scheme_start - 1] in _URL_SCHEME_CHARS
+    if not scheme or not scheme[0].isascii() or not scheme[0].isalpha() or preceded:
+        return -1
+    return scheme_start
+
+
+def _skip_bracketed_ipv6(text, pos, limit):
+    if pos < limit and text[pos] == "[":
+        close_idx = text.find("]", pos + 1, min(limit, pos + 66))
+        if close_idx != -1 and _is_valid_ipv6_inner(text[pos + 1 : close_idx]):
+            return close_idx + 1
+    return pos
+
+
+def _scrub_url_authority(path_part):
+    if "@" not in path_part:
+        return path_part
+    first_slash = path_part.find("/")
+    if first_slash == -1:
+        return "[REDACTED]@" + path_part.rsplit("@", 1)[1]
+    before_slash = path_part[:first_slash]
+    if not before_slash:
+        return path_part
+    has_at_before = "@" in before_slash
+    effective_at = before_slash.rfind("@") if has_at_before else -1
+    after_first_at = before_slash[effective_at + 1 :] if has_at_before else before_slash
+    host_before, port_before, valid_hostport = _split_host_and_port(after_first_at)
+    is_ipv6_before = after_first_at.startswith("[")
+    is_single_label = (
+        valid_hostport
+        and not is_ipv6_before
+        and port_before is None
+        and "." not in host_before
+        and host_before.lower() != "localhost"
+    )
+    is_bare_dotted_host = valid_hostport and not is_ipv6_before and port_before is None and "." in host_before
+
+    search_pos = first_slash
+    seg_end = -1
+    n = len(path_part)
+    while search_pos < n:
+        at_pos = path_part.find("@", search_pos)
+        if at_pos == -1:
+            break
+        seg_start = at_pos + 1
+        if seg_end <= at_pos:
+            next_slash = path_part.find("/", seg_start)
+            seg_end = n if next_slash == -1 else next_slash
+        host_shaped = seg_end - seg_start <= 253 and _is_host_shaped_target(path_part[seg_start:seg_end])
+        ends_with_slash = path_part[at_pos - 1] == "/"
+        if has_at_before:
+            if host_shaped:
+                effective_at = at_pos
+            elif not ends_with_slash and (not valid_hostport or is_single_label):
+                effective_at = at_pos
+        else:
+            if not valid_hostport:
+                if effective_at == -1 or host_shaped:
+                    effective_at = at_pos
+                    if host_shaped:
+                        break
+            elif port_before is not None and not is_ipv6_before:
+                if host_shaped:
+                    effective_at = at_pos
+                    break
+            elif is_single_label:
+                if host_shaped:
+                    effective_at = at_pos
+                    break
+            elif is_bare_dotted_host:
+                if host_shaped and not ends_with_slash:
+                    effective_at = at_pos
+                    break
+        search_pos = seg_start
+    if effective_at != -1:
+        return "[REDACTED]@" + path_part[effective_at + 1 :]
+    return path_part
+
+
+def _scrub_urls(text):
+    if "://" not in text:
+        return text
+    out = []
+    pos = 0
+    n = len(text)
+    next_sep = text.find("://", 0)
+    while pos < n and next_sep != -1:
+        idx = next_sep
+        scheme_start = _find_scheme_start(text, idx, pos)
+        if scheme_start == -1:
+            out.append(text[pos : idx + 3])
+            pos = idx + 3
+            next_sep = text.find("://", pos)
+            continue
+        scheme = text[scheme_start:idx]
+        url_start = idx + 3
+        scan_from = url_start
+        nested_sep = text.find("://", url_start)
+        url_end = n
+        split_at_nested = False
+        while True:
+            bound = nested_sep if nested_sep != -1 else n
+            i = scan_from
+            if i == url_start:
+                i = _skip_bracketed_ipv6(text, i, bound)
+            while i < bound:
+                ch = text[i]
+                if ch == "@" and i + 1 < bound and text[i + 1] == "[":
+                    j = _skip_bracketed_ipv6(text, i + 1, bound)
+                    if j > i + 1:
+                        i = j
+                        continue
+                if ch in _URL_STOP_CHARS:
+                    break
+                i += 1
+            if i < bound or nested_sep == -1:
+                url_end = i
+                break
+            nested_scheme_start = _find_scheme_start(text, nested_sep, url_start)
+            if nested_scheme_start != -1:
+                q_before = text.find("?", url_start, nested_scheme_start)
+                if q_before != -1:
+                    j = nested_sep + 3
+                    while j < n and text[j] not in _URL_STOP_CHARS:
+                        j += 1
+                    url_end = j
+                    nested_sep = text.find("://", url_end)
+                    break
+                h_before = text.find("#", url_start, nested_scheme_start)
+                if h_before != -1 and _should_redact_fragment(text[h_before + 1 : nested_scheme_start]):
+                    j = nested_sep + 3
+                    while j < n and text[j] not in _URL_STOP_CHARS:
+                        j += 1
+                    url_end = j
+                    nested_sep = text.find("://", url_end)
+                    break
+                url_end = nested_scheme_start
+                split_at_nested = True
+                break
+            scan_from = nested_sep + 3
+            nested_sep = text.find("://", scan_from)
+        rest = text[url_start:url_end]
+        q_idx = rest.find("?")
+        h_idx = rest.find("#")
+        if q_idx != -1 and (h_idx == -1 or q_idx < h_idx):
+            path_part = rest[:q_idx]
+            suffix = "?[REDACTED]"
+        elif h_idx != -1:
+            path_part = rest[:h_idx]
+            frag = rest[h_idx + 1 :]
+            suffix = "#[REDACTED]" if _should_redact_fragment(frag) else "#" + frag
+        else:
+            path_part = rest
+            suffix = ""
+        out.append(text[pos:scheme_start])
+        out.append(scheme)
+        out.append("://")
+        out.append(_scrub_url_authority(path_part))
+        out.append(suffix)
+        pos = url_end
+        if nested_sep == -1:
+            next_sep = -1
+        elif split_at_nested or nested_sep >= url_end:
+            next_sep = nested_sep
+        else:
+            next_sep = text.find("://", url_end)
+    if pos < n:
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _replace_auth_header(match):
+    return match.group(1) + (match.group(2) or "") + "[REDACTED]"
+
+
+def _sanitize_log_text(value, max_chars=_MAX_SANITIZE_CHARS):
+    """Linear-time O(N) sanitizer for logs, status lines, and raised details."""
+    if value is None:
+        return ""
+    cap = (
+        _MAX_SANITIZE_CHARS if not _is_strict_int(max_chars) or max_chars <= 0 else min(max_chars, _MAX_SANITIZE_CHARS)
+    )
+    text = value if type(value) is str else str(value)
+    if len(text) > cap:
+        text = text[:cap]
+    text = _strip_ansi_linear(text)
+    text = _scrub_pem_blocks(text)
+    text = _neutralize_controls(text)
+    text = _scrub_urls(text)
+    text = _REDACT_HEADER_RE.sub(_replace_auth_header, text)
+    text = _REDACT_BEARER_RE.sub(r"\1[REDACTED]", text)
+    text = _REDACT_TOKEN_PREFIX_RE.sub("[REDACTED]", text)
+    text = _REDACT_KV_RE.sub(r"\1\2[REDACTED]", text)
+    return text
+
+
+def _open_macos_root_symlink(cur_fd, part):
+    lst = os.lstat(part, dir_fd=cur_fd)
+    if not stat.S_ISLNK(lst.st_mode) or lst.st_uid != 0:
+        raise OSError(errno.ELOOP, "refusing non-root or non-symlink root entry")
+    target = os.readlink(part, dir_fd=cur_fd)
+    expected = "private/" + part
+    if target not in (expected, "/" + expected):
+        raise OSError(errno.ELOOP, "refusing unexpected macOS root symlink target")
+    private_fd = os.open("private", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _OPEN_CLOEXEC, dir_fd=cur_fd)
+    target_fd = None
+    try:
+        priv_st = os.fstat(private_fd)
+        if not stat.S_ISDIR(priv_st.st_mode) or priv_st.st_uid != 0:
+            raise OSError(errno.ELOOP, "macOS /private directory failed ownership verification")
+        target_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _OPEN_CLOEXEC, dir_fd=private_fd)
+        tgt_st = os.fstat(target_fd)
+        if not stat.S_ISDIR(tgt_st.st_mode) or tgt_st.st_uid != 0:
+            raise OSError(errno.ELOOP, "macOS /private target directory failed ownership verification")
+        return target_fd
+    except BaseException:
+        if target_fd is not None:
+            try:
+                os.close(target_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        try:
+            os.close(private_fd)
+        except OSError:
+            pass
+
+
+def _open_dir_nofollow(dir_path, create=False, mode=_PRIVATE_DIR_MODE):
+    _validate_path_string(dir_path, label="directory")
+    parts = [p for p in dir_path.split("/") if p and p != "."]
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | _OPEN_CLOEXEC)
+    try:
+        for idx, part in enumerate(parts):
+            created = False
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _OPEN_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if (
+                    exc.errno in (errno.ELOOP, errno.ENOTDIR)
+                    and sys.platform == "darwin"
+                    and idx == 0
+                    and part in _MACOS_ROOT_SYMLINKS
+                ):
+                    next_fd = _open_macos_root_symlink(cur_fd, part)
+                elif exc.errno == errno.ENOENT and create:
+                    try:
+                        os.mkdir(part, mode, dir_fd=cur_fd)
+                        created = True
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _OPEN_CLOEXEC, dir_fd=cur_fd)
+                else:
+                    raise
+            try:
+                st = os.fstat(next_fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError(errno.ENOTDIR, "path component is not a directory")
+                if created:
+                    os.fchmod(next_fd, mode)
+                    try:
+                        os.fsync(cur_fd)
+                    except OSError as fsync_exc:
+                        if fsync_exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+                            raise
+            except BaseException:
+                try:
+                    os.close(next_fd)
+                except OSError:
+                    pass
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _split_validated_path(path):
+    _validate_path_string(path, label="file path")
+    parent, name = os.path.split(path)
+    if not name or name in (".", "..") or "/" in name:
+        raise ValueError("invalid file name")
+    return parent, name
+
+
+def _open_file_nofollow(
+    path, flags, mode=_PRIVATE_FILE_MODE, create_dirs=False, dir_mode=_PRIVATE_DIR_MODE, single_link=False
+):
+    parent, name = _split_validated_path(path)
+    dir_fd = _open_dir_nofollow(parent, create=create_dirs, mode=dir_mode)
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW | _OPEN_CLOEXEC | _OPEN_NONBLOCK, mode, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "path is not a regular file")
+        if single_link and st.st_nlink != 1:
+            raise OSError(errno.EMLINK, "refusing hardlinked file")
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_file_exists_nofollow(path):
+    try:
+        parent, name = _split_validated_path(path)
+        dir_fd = _open_dir_nofollow(parent, create=False)
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+            return stat.S_ISREG(st.st_mode)
+        finally:
+            os.close(dir_fd)
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_unlink_nofollow(path):
+    parent, name = _split_validated_path(path)
+    dir_fd = _open_dir_nofollow(parent, create=False)
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "refusing to unlink non-regular file")
+        os.unlink(name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _safe_read_bytes(path, max_bytes, from_tail=False):
+    fd = _open_file_nofollow(path, os.O_RDONLY, create_dirs=False)
+    try:
+        st = os.fstat(fd)
+        if not from_tail and st.st_size > max_bytes:
+            raise ValueError("file exceeds maximum allowed size")
+        seeked = False
+        if from_tail and st.st_size > max_bytes:
+            os.lseek(fd, -max_bytes, os.SEEK_END)
+            seeked = True
+        chunks = []
+        total = 0
+        limit = max_bytes if from_tail else max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65_536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+        if not from_tail and len(data) > max_bytes:
+            raise ValueError("file exceeds maximum allowed size")
+        if seeked:
+            nl = data.find(b"\n")
+            data = data[nl + 1 :] if nl != -1 else b""
+        return data
+    finally:
+        os.close(fd)
+
+
+def _safe_read_text(path, max_bytes, from_tail=False, errors="strict"):
+    return _safe_read_bytes(path, max_bytes, from_tail=from_tail).decode("utf-8", errors=errors)
+
+
+def _write_all_fd(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write")
+        view = view[written:]
+
+
+def _safe_atomic_write_text(path, content, mode=_PRIVATE_FILE_MODE, dir_mode=_PRIVATE_DIR_MODE):
+    data = content.encode("utf-8")
+    parent, name = _split_validated_path(path)
+    dir_fd = _open_dir_nofollow(parent, create=True, mode=dir_mode)
+    tmp_name = None
+    fd = None
+    replaced = False
+    try:
+        for _ in range(8):
+            candidate = ".%s.%d.%s.tmp" % (name[:48], os.getpid(), secrets.token_hex(8))
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _OPEN_CLOEXEC,
+                    _PRIVATE_FILE_MODE,
+                    dir_fd=dir_fd,
+                )
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_name is None:
+            raise OSError(errno.EEXIST, "could not create temporary file")
+        _write_all_fd(fd, data)
+        os.fchmod(fd, mode)
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+                raise
+        os.close(fd)
+        fd = None
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+                raise
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None and not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _safe_append_text(path, content, mode=_PRIVATE_FILE_MODE, dir_mode=_PRIVATE_DIR_MODE):
+    data = content.encode("utf-8")
+    fd = _open_file_nofollow(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+        mode=mode,
+        create_dirs=True,
+        dir_mode=dir_mode,
+        single_link=True,
+    )
+    try:
+        _write_all_fd(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _reject_json_constant(_value):
+    raise ValueError("non-standard JSON constant rejected")
+
+
+def _parse_json_int(token):
+    digits = token[1:] if token.startswith("-") else token
+    if len(digits) > _JSON_MAX_STR_DIGITS:
+        raise ValueError("JSON integer exceeds 4300-digit limit")
+    try:
+        return int(token)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("invalid JSON integer") from exc
+
+
+def _precheck_json_text(text, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEPTH):
+    n = len(text)
+    i = 0
+    depth = 0
+    nodes = 0
+    expect_value = True
+    while i < n:
+        ch = text[i]
+        code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF:
+            raise ValueError("raw surrogate code point in JSON")
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == '"':
+            if expect_value:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("JSON node limit exceeded")
+                expect_value = False
+            i += 1
+            while i < n:
+                sc = text[i]
+                scode = ord(sc)
+                if 0xD800 <= scode <= 0xDFFF:
+                    raise ValueError("raw surrogate in JSON string")
+                if sc == "\\":
+                    if i + 1 >= n:
+                        raise ValueError("unterminated escape in JSON string")
+                    esc = text[i + 1]
+                    if esc == "u":
+                        if i + 6 > n:
+                            raise ValueError("truncated unicode escape in JSON string")
+                        hex_part = text[i + 2 : i + 6]
+                        try:
+                            cp = int(hex_part, 16)
+                        except ValueError as exc:
+                            raise ValueError("invalid unicode escape in JSON string") from exc
+                        if 0xDC00 <= cp <= 0xDFFF:
+                            raise ValueError("unpaired low surrogate in JSON string")
+                        if 0xD800 <= cp <= 0xDBFF:
+                            if i + 12 > n or text[i + 6 : i + 8] != "\\u":
+                                raise ValueError("unpaired high surrogate in JSON string")
+                            try:
+                                low = int(text[i + 8 : i + 12], 16)
+                            except ValueError as exc:
+                                raise ValueError("invalid low surrogate escape in JSON string") from exc
+                            if not (0xDC00 <= low <= 0xDFFF):
+                                raise ValueError("unpaired high surrogate in JSON string")
+                            i += 12
+                            continue
+                        i += 6
+                        continue
+                    i += 2
+                    continue
+                if sc == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "{[":
+            depth += 1
+            nodes += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting depth limit exceeded")
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            expect_value = True
+            i += 1
+            continue
+        if ch in "}]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced JSON closer")
+            expect_value = False
+            i += 1
+            continue
+        if ch in ",:":
+            expect_value = True
+            i += 1
+            continue
+        if ch == "-" or ("0" <= ch <= "9"):
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            expect_value = False
+            if ch == "-":
+                i += 1
+            int_digits = 0
+            while i < n and "0" <= text[i] <= "9":
+                int_digits += 1
+                if int_digits > _JSON_MAX_STR_DIGITS:
+                    raise ValueError("JSON integer exceeds 4300-digit limit")
+                i += 1
+            if i < n and text[i] == ".":
+                i += 1
+                while i < n and "0" <= text[i] <= "9":
+                    i += 1
+            if i < n and text[i] in "eE":
+                i += 1
+                if i < n and text[i] in "+-":
+                    i += 1
+                while i < n and "0" <= text[i] <= "9":
+                    i += 1
+            continue
+        if ch.isalpha():
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            expect_value = False
+            while i < n and text[i].isalpha():
+                i += 1
+            continue
+        i += 1
+
+
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON object key rejected")
+        obj[key] = value
+    return obj
+
+
+def _validate_json_tree(obj, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEPTH):
+    stack = [(obj, 0)]
+    seen = 0
+    while stack:
+        node, depth = stack.pop()
+        seen += 1
+        if seen > max_nodes:
+            raise ValueError("JSON node limit exceeded")
+        if depth > max_depth:
+            raise ValueError("JSON nesting depth limit exceeded")
+        if type(node) is dict:
+            for k, v in node.items():
+                if type(k) is not str:
+                    raise ValueError("JSON object key must be str")
+                if any(0xD800 <= ord(ch) <= 0xDFFF for ch in k):
+                    raise ValueError("surrogate in JSON key")
+                stack.append((v, depth + 1))
+        elif type(node) is list:
+            for item in node:
+                stack.append((item, depth + 1))
+        elif type(node) is float:
+            if not math.isfinite(node):
+                raise ValueError("non-finite float in JSON")
+        elif type(node) is str:
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in node):
+                raise ValueError("surrogate in JSON string")
+        elif node is not None and type(node) is not bool and type(node) is not int:
+            raise ValueError("unexpected JSON value type")
+
+
+def _safe_load_json(raw_bytes, max_bytes=_MAX_JSON_BYTES, max_nodes=_MAX_JSON_NODES, max_depth=_MAX_JSON_DEPTH):
+    if type(raw_bytes) is not bytes and type(raw_bytes) is not bytearray:
+        raise ValueError("JSON payload must be bytes")
+    if len(raw_bytes) > max_bytes:
+        raise ValueError("JSON payload exceeds byte cap")
+    text = raw_bytes.decode("utf-8")
+    _precheck_json_text(text, max_nodes=max_nodes, max_depth=max_depth)
+    data = json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_int=_parse_json_int,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+    _validate_json_tree(data, max_nodes=max_nodes, max_depth=max_depth)
+    return data
+
+
+def _safe_read_json_dict(path, max_bytes=_MAX_JSON_BYTES):
+    raw = _safe_read_bytes(path, max_bytes=max_bytes)
+    data = _safe_load_json(raw, max_bytes=max_bytes)
+    return data if type(data) is dict else {}
+
+
+def _parse_strict_uint(value):
+    if type(value) is not str or not value or len(value) > _JSON_MAX_STR_DIGITS:
+        return None
+    if not (value.isascii() and value.isdigit()):
+        return None
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_finite_float(value):
+    if type(value) is not str:
+        return None
+    stripped = value.strip()
+    if not stripped or len(stripped) > 64 or not stripped.isascii():
+        return None
+    try:
+        parsed = float(stripped)
+    except (ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _validate_run_args(args):
+    if (type(args) is not list and type(args) is not tuple) or not args:
+        raise ValueError("command args must be a non-empty list or tuple")
+    validated = []
+    for idx, arg in enumerate(args):
+        if type(arg) is not str:
+            raise ValueError("command arg must be a string")
+        if "\x00" in arg or any(0xD800 <= ord(ch) <= 0xDFFF for ch in arg):
+            raise ValueError("command arg contains NUL or surrogate")
+        if idx == 0 and (not arg or arg.startswith("-") or _has_forbidden_chars(arg)):
+            raise ValueError("invalid command executable")
+        validated.append(arg)
+    return validated
+
+
+def _validate_timeout(timeout):
+    if type(timeout) is not int and type(timeout) is not float:
+        raise ValueError("timeout must be a positive finite number")
+    try:
+        numeric = float(timeout)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ValueError("timeout must be a positive finite number") from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError("timeout must be a positive finite number")
+    return timeout
+
+
+def _strip_legacy_control_et_block(text):
+    """Remove the legacy unmarked Mac block in linear O(N) time."""
+    lines = text.splitlines(keepends=True)
+    n = len(lines)
+    if n == 0:
+        return text
+    has_footer = [False] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        has_footer[i] = bool(_LEGACY_ET_FOOTER_RE.match(lines[i])) or has_footer[i + 1]
+    out = []
+    i = 0
+    while i < n:
+        if lines[i].startswith(_LEGACY_ET_HEADER) and has_footer[i + 1]:
+            j = i + 1
+            while j < n and not _LEGACY_ET_FOOTER_RE.match(lines[j]):
+                j += 1
+            i = j + 1 if j < n else n
+            continue
+        out.append(lines[i])
+        i += 1
+    return "".join(out)
+
+
+def _strip_matching_quotes(value):
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ('"', "'"):
+        return stripped[1:-1]
+    return stripped
+
+
+PREFIX = _resolve_optional_path_env("PREFIX", "/data/data/com.termux/files/usr")
+HOME = _resolve_home(os.environ)
+# Termux app-private $PREFIX/tmp, not shared system temp storage.
+TMPDIR = _resolve_optional_path_env("TMPDIR", PREFIX + "/tmp")
 os.environ["PATH"] = PREFIX + "/bin:" + PREFIX + "/sbin:" + os.environ.get("PATH", "")
 os.environ["LC_ALL"] = "C"
 
@@ -45,23 +1166,31 @@ os.environ["LC_ALL"] = "C"
 # writer mkdir -p's its dir, so a user-deleted dir just gets recreated).
 STG = os.path.join(HOME, ".stayturgid")  # Termux-private root
 _ENV_FILE = os.path.join(STG, "env")
-if os.path.isfile(_ENV_FILE):
+if _safe_file_exists_nofollow(_ENV_FILE):
     try:
-        with open(_ENV_FILE) as _f:
-            for _line in _f:
-                _line = _line.strip()
-                if _line.startswith("export STAYTURGID_SD="):
-                    os.environ["STAYTURGID_SD"] = _line.split("=", 1)[1].strip().strip('"')
-    except OSError:
+        for _line in _safe_read_text(_ENV_FILE, max_bytes=_MAX_CONFIG_BYTES).splitlines():
+            _line = _line.strip()
+            if _line.startswith("export STAYTURGID_SD="):
+                _candidate_sd = _strip_matching_quotes(_line.split("=", 1)[1])
+                try:
+                    os.environ["STAYTURGID_SD"] = _validate_path_string(
+                        _candidate_sd, label="STAYTURGID_SD", reject_tilde=True
+                    )
+                except ValueError:
+                    pass
+    except (OSError, ValueError):
         pass
-SD = os.environ.get("STAYTURGID_SD", "/sdcard/stayturgid")  # shared-storage root
+SD = _resolve_optional_path_env("STAYTURGID_SD", "/sdcard/stayturgid")  # shared-storage root
 
 
-def ensure_parent(path):
-    """mkdir -p the parent dir so a deleted stayturgid dir self-heals."""
+def ensure_parent(path, mode=_PRIVATE_DIR_MODE):
+    """Create parent dir safely without following symlinks so stayturgid dirs self-heal."""
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    except OSError:
+        parent = os.path.dirname(path)
+        if parent:
+            dir_fd = _open_dir_nofollow(parent, create=True, mode=mode)
+            os.close(dir_fd)
+    except (OSError, ValueError):
         pass
     return path
 
@@ -100,9 +1229,10 @@ def _detect_hostname():
         os.path.join(STG, "state", "device.json"),
     ):
         try:
-            with open(path) as f:
-                d = json.load(f)
-                return str(d.get("id", "unknown"))
+            d = _safe_read_json_dict(path)
+            raw_id = d.get("id")
+            if _is_nonempty_clean_str(raw_id, max_chars=_MAX_HOSTNAME_CHARS):
+                return _sanitize_log_text(raw_id, max_chars=_MAX_HOSTNAME_CHARS)
         except (OSError, ValueError):
             continue
     return "unknown"
@@ -110,7 +1240,8 @@ def _detect_hostname():
 
 def log_json(msg, level=INFO):
     """Write a single JSON line (OTel schema) to repair.jsonl and watchdog.jsonl."""
-    level_label = _SEV_LABEL.get(level, "INFO").lower()
+    safe_level = level if _is_strict_int(level) else INFO
+    level_label = _SEV_LABEL.get(safe_level, "INFO").lower()
     entry = json.dumps(
         {
             "timestamp": ts_iso(),
@@ -119,7 +1250,7 @@ def log_json(msg, level=INFO):
             "tag": "repair",
             "pid": os.getpid(),
             "tid": 0,
-            "message": str(msg),
+            "message": _sanitize_log_text(msg),
         }
     )
     jsonl_paths = [LOG_JSONL, SDLOG_JSONL]
@@ -127,26 +1258,26 @@ def log_json(msg, level=INFO):
         jsonl_paths.append(SDCARD_WATCHDOG_JSONL)
     for path in jsonl_paths:
         try:
-            with open(ensure_parent(path), "a") as f:
-                f.write(entry + "\n")
-        except OSError:
+            _safe_append_text(path, entry + "\n", mode=_PRIVATE_FILE_MODE)
+        except (OSError, ValueError):
             pass
 
 
 def log(msg, level=INFO):
-    line = "%s [repair] %s: %s" % (ts(), _SEV_LABEL.get(level, "INFO"), msg)
+    safe_level = level if _is_strict_int(level) else INFO
+    clean_msg = _sanitize_log_text(msg)
+    line = "%s [repair] %s: %s" % (ts(), _SEV_LABEL.get(safe_level, "INFO"), clean_msg)
     paths = [LOG, SDLOG]
     if os.path.normpath(SDLOG) != os.path.normpath(SDCARD_WATCHDOG_LOG):
         paths.append(SDCARD_WATCHDOG_LOG)
     for path in paths:
         try:
-            with open(ensure_parent(path), "a") as f:
-                f.write(line + "\n")
-        except OSError:
+            _safe_append_text(path, line + "\n", mode=_PRIVATE_FILE_MODE)
+        except (OSError, ValueError):
             pass
     # Dual-write structured JSONL alongside the legacy text log.
     try:
-        log_json(msg, level)
+        log_json(clean_msg, safe_level)
     except Exception:
         pass  # best effort — JSONL write failure must not break self-heal
 
@@ -155,64 +1286,99 @@ def _write_status(status):
     """Write STATUS line to run/repair.status for Ansible/module consumers.
     Also updates run/state.json atomically with parsed status fields.
     """
+    clean_status = _sanitize_log_text(status)
     status_path = os.path.join(STG, "run", "repair.status")
     try:
-        ensure_parent(status_path)
-        with open(status_path, "w") as f:
-            f.write(status + "\n")
-    except OSError:
+        _safe_atomic_write_text(status_path, clean_status + "\n", mode=_PRIVATE_FILE_MODE)
+    except (OSError, ValueError):
         pass
     # Parse status string and write atomically to state.json.
     try:
         fields = {}
-        for token in status.split():
+        for token in clean_status.split():
             if "=" in token:
                 k, v = token.split("=", 1)
-                fields[k] = v
+                if _is_nonempty_clean_str(k, max_chars=64):
+                    fields[k] = v
         # Read existing state, merge repair namespace.
         current = {}
         try:
-            with open(STATE_JSON) as sf:
-                current = json.load(sf) or {}
+            current = _safe_read_json_dict(STATE_JSON)
         except (OSError, ValueError):
-            pass
+            current = {}
         fields["timestamp"] = ts_iso()
         current["repair"] = fields
-        tmp_path = STATE_JSON + ".tmp"
-        ensure_parent(tmp_path)
-        with open(tmp_path, "w") as f:
-            json.dump(current, f)
-            f.write("\n")
-        os.replace(tmp_path, STATE_JSON)
+        _safe_atomic_write_text(STATE_JSON, json.dumps(current) + "\n", mode=_PRIVATE_FILE_MODE)
     except Exception:
         pass  # best effort — state.json write failure must not block self-heal
 
 
 def trim_log(path, keep=500, over=1000):
-    try:
-        with open(path) as f:
-            lines = f.readlines()
-    except OSError:
+    if not _is_strict_int(keep) or keep < 0 or not _is_strict_int(over) or over < 0:
         return
-    if len(lines) > over:
-        lock_path = path + ".lock"
+    try:
+        lines = _safe_read_text(path, max_bytes=_MAX_LOG_READ_BYTES, from_tail=True, errors="replace").splitlines(
+            keepends=True
+        )
+    except (OSError, ValueError):
+        return
+    if len(lines) <= over:
+        return
+    lock_path = path + ".lock"
+    raw_fd = None
+    try:
+        raw_fd = _open_file_nofollow(
+            lock_path,
+            os.O_RDWR | os.O_CREAT,
+            mode=_LOCKFILE_MODE,
+            create_dirs=True,
+            dir_mode=_PRIVATE_DIR_MODE,
+            single_link=True,
+        )
+        fcntl.flock(raw_fd, fcntl.LOCK_EX)
         try:
-            with open(lock_path, "a") as lock_fd:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                try:
-                    with open(path, "w") as f:
-                        f.writelines(lines[-keep:])
-                finally:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+            os.fchmod(raw_fd, _LOCKFILE_MODE)
+            latest = _safe_read_text(path, max_bytes=_MAX_LOG_READ_BYTES, from_tail=True, errors="replace").splitlines(
+                keepends=True
+            )
+            if len(latest) > over:
+                kept = latest[-keep:] if keep > 0 else []
+                _safe_atomic_write_text(path, "".join(kept), mode=_PRIVATE_FILE_MODE)
+        finally:
+            try:
+                fcntl.flock(raw_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    except (OSError, ValueError):
+        pass
+    finally:
+        if raw_fd is not None:
+            try:
+                os.close(raw_fd)
+            except OSError:
+                pass
 
 
 def run(args, timeout=15):
     """Run a command via the sandbox/real PATH; return (rc, stdout)."""
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout
+        cmd = _validate_run_args(args)
+        safe_timeout = _validate_timeout(timeout)
+    except ValueError:
+        return 126, ""
+    try:
+        p = subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=safe_timeout,
+            close_fds=True,
+        )
+        rc = p.returncode if type(p.returncode) is int else 126
+        return rc, p.stdout or ""
     except OSError:
         return 127, ""
     except subprocess.TimeoutExpired:
@@ -222,16 +1388,18 @@ def run(args, timeout=15):
 def sh_adb(cmd, timeout=15):
     """adb -s localhost:5555 shell <cmd> — cmd is one string, matching $SH "...".
     Returns (rc, stdout without CR)."""
+    if type(cmd) is not str or "\x00" in cmd or any(0xD800 <= ord(ch) <= 0xDFFF for ch in cmd):
+        return 126, ""
     rc, out = run(["adb", "-s", "localhost:5555", "shell", cmd], timeout=timeout)
     return rc, out.replace("\r", "")
 
 
 def sshd_listening():
     rc, out = run(["ss", "-tln"])
-    if rc == 0 and ":8022 " in out:
+    if _is_rc_ok(rc) and ":8022 " in out:
         return True
     rc, out = run(["netstat", "-tln"])
-    return rc == 0 and ":8022 " in out
+    return _is_rc_ok(rc) and ":8022 " in out
 
 
 def _sshd_liveness_pattern():
@@ -247,12 +1415,14 @@ def _sshd_liveness_pattern():
 def sshd_up():
     sv = os.path.join(PREFIX, "bin", "sv")
     svc = os.path.join(PREFIX, "var", "service", "sshd")
-    if os.access(sv, os.X_OK):
+    if _safe_file_exists_nofollow(sv) and os.access(sv, os.X_OK) and not svc.startswith("-"):
         rc, out = run([sv, "status", svc])
-        if rc == 0 and any(line.startswith("run:") for line in (out or "").splitlines()):
+        if _is_rc_ok(rc) and any(line.startswith("run:") for line in (out or "").splitlines()):
             return True
-    if run(["pgrep", "-f", _sshd_liveness_pattern()])[0] == 0:
-        return True
+    pattern = _sshd_liveness_pattern()
+    if type(pattern) is str and pattern and not pattern.startswith("-"):
+        if _is_rc_ok(run(["pgrep", "-f", pattern])[0]):
+            return True
     return sshd_listening()
 
 
@@ -265,18 +1435,28 @@ def sv_up_sshd():
     """
     sv = os.path.join(PREFIX, "bin", "sv")
     svdir = os.path.join(PREFIX, "var", "service")
-    if not (os.access(sv, os.X_OK) and os.path.isdir(os.path.join(svdir, "sshd"))):
+    if not (_safe_file_exists_nofollow(sv) and os.access(sv, os.X_OK) and os.path.isdir(os.path.join(svdir, "sshd"))):
+        return False
+    try:
+        safe_svdir = _validate_path_string(svdir, label="svdir", reject_tilde=True)
+        logdir = _validate_path_string(os.path.join(PREFIX, "var", "log"), label="logdir", reject_tilde=True)
+    except ValueError:
         return False
     # -f with the service dir, not -x: a runsvdir started by absolute path
     # shows a truncated path as its process name, so -x misses it and a second
     # supervisor gets started.
-    if run(["pgrep", "-f", "[r]unsvdir " + svdir])[0] != 0:
+    if not _is_rc_ok(run(["pgrep", "-f", "[r]unsvdir " + safe_svdir])[0]):
         # LOGDIR: the services' svlogd needs it (see boot/00-start-services.sh).
-        logdir = os.path.join(PREFIX, "var", "log")
-        run(["sh", "-c", "LOGDIR=%s setsid runsvdir %s >/dev/null 2>&1 &" % (logdir, svdir)])
+        run(
+            [
+                "sh",
+                "-c",
+                "LOGDIR=%s setsid runsvdir %s >/dev/null 2>&1 &" % (shlex.quote(logdir), shlex.quote(safe_svdir)),
+            ]
+        )
         time.sleep(2)
     env_svdir = os.environ.get("SVDIR")
-    os.environ["SVDIR"] = svdir
+    os.environ["SVDIR"] = safe_svdir
     try:
         rc, _out = run([sv, "up", "sshd"])
     finally:
@@ -284,7 +1464,7 @@ def sv_up_sshd():
             os.environ.pop("SVDIR", None)
         else:
             os.environ["SVDIR"] = env_svdir
-    return rc == 0
+    return _is_rc_ok(rc)
 
 
 _adb_auth_state = {"last": None}
@@ -439,7 +1619,7 @@ def ensure_shizuku_watchdog():
     watchdog_pgrep_pattern = _WATCHDOG_SCRIPT_PATH.replace("/s", "/[s]", 1)
     rc, pids = sh_adb("pgrep -f " + watchdog_pgrep_pattern)
     replaced = False
-    if rc == 0:
+    if _is_rc_ok(rc):
         # A loop left over from an older deploy keeps running its old body
         # forever. When the server's process name changed (ShizukuTendCF's
         # shizuku_plus_server) the old loop could no longer see the server
@@ -449,23 +1629,25 @@ def ensure_shizuku_watchdog():
         if current.strip() == _WATCHDOG_SCRIPT_BODY.strip():
             return "already running"
         # SIGKILL: the s24 loop ignored a plain kill while parked in sleep.
-        sh_adb("kill -9 " + " ".join(pids.split()))
+        valid_pids = [tok for tok in pids.split() if _PID_RE.match(tok) and int(tok) > 1][:64]
+        if valid_pids:
+            sh_adb("kill -9 " + " ".join(valid_pids))
         replaced = True
     encoded = base64.b64encode(_WATCHDOG_SCRIPT_BODY.encode("utf-8")).decode("ascii")
     rc, out = sh_adb(
         "echo {b64} | base64 -d > {path} && chmod 755 {path}".format(b64=encoded, path=_WATCHDOG_SCRIPT_PATH)
     )
-    if rc != 0:
-        return "spawn FAILED (write): " + out.strip()
+    if not _is_rc_ok(rc):
+        return "spawn FAILED (write): " + _sanitize_log_text(out.strip())
     rc, out = sh_adb(
         "nohup setsid sh {path} </dev/null >>{log} 2>&1 &".format(path=_WATCHDOG_SCRIPT_PATH, log=_WATCHDOG_LOG)
     )
-    if rc != 0:
-        return "spawn FAILED (exec): " + out.strip()
+    if not _is_rc_ok(rc):
+        return "spawn FAILED (exec): " + _sanitize_log_text(out.strip())
     time.sleep(2)
     rc, out = sh_adb("pgrep -f " + watchdog_pgrep_pattern)
-    if rc != 0:
-        return "spawn FAILED (did not stay up): " + out.strip()
+    if not _is_rc_ok(rc):
+        return "spawn FAILED (did not stay up): " + _sanitize_log_text(out.strip())
     return "replaced stale loop" if replaced else "spawned"
 
 
@@ -510,13 +1692,13 @@ def shizuku_staleness():
     """Run the staleness probe: (yes|no|unknown, server_start, package_updated)."""
     rc, out = sh_adb(SHIZUKU_STALENESS_PROBE, timeout=20)
     fields = {}
-    for line in out.splitlines() if rc == 0 else []:
+    for line in out.splitlines() if _is_rc_ok(rc) else []:
         key, sep, value = line.strip().partition("=")
         if sep:
             fields[key] = value.strip()
     stale = fields.get("shizuku_server_stale")
     epochs = [fields.get(k, "") for k in ("shizuku_server_start", "shizuku_pkg_update")]
-    started, updated = [int(v) if v.isdigit() else None for v in epochs]
+    started, updated = [_parse_strict_uint(v) for v in epochs]
     return (stale if stale in ("yes", "no") else "unknown"), started, updated
 
 
@@ -524,7 +1706,7 @@ def _shizuku_running():
     _rc, out = sh_adb("am broadcast -a %s.HEADLESS_STATUS -p %s 2>/dev/null" % (SHIZUKU_PKG, SHIZUKU_PKG))
     if "result=1" in out:
         return True
-    return sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0] == 0
+    return _is_rc_ok(sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0])
 
 
 def _shizuku_state(status_out=None):
@@ -534,19 +1716,19 @@ def _shizuku_state(status_out=None):
         )
     if "result=1" in status_out:
         return "up"
-    if sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0] == 0:
+    if _is_rc_ok(sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")[0]):
         return "up"
     return "starting" if "result=0" in status_out else "down"
 
 
 def shizuku_auth_unanswered(status_out):
     """True when a HEADLESS_STATUS reply carries the unanswered-dialog marker."""
-    return SHIZUKU_AUTH_UNANSWERED in (status_out or "")
+    return type(status_out) is str and SHIZUKU_AUTH_UNANSWERED in status_out
 
 
 def shizuku_start_withheld(start_out):
     """True when a HEADLESS_START reply says the start was withheld (result 4)."""
-    out = start_out or ""
+    out = start_out if type(start_out) is str else ""
     return SHIZUKU_AUTH_UNANSWERED in out or re.search(r"\bresult=4\b", out) is not None
 
 
@@ -558,18 +1740,18 @@ def _send_headless_start():
 
 def note_shizuku_auth(auth):
     """Log a change of the unanswered-dialog state once, not every pass."""
+    if auth not in ("ok", "unanswered"):
+        return
     path = os.path.join(STG, "state", "shizuku-auth")
     try:
-        with open(path) as f:
-            previous = f.read().strip() or "ok"
-    except OSError:
+        previous = _safe_read_text(path, max_bytes=_MAX_SMALL_FILE_BYTES).strip() or "ok"
+    except (OSError, ValueError):
         previous = "ok"
     if auth == previous:
         return
     try:
-        with open(ensure_parent(path), "w") as f:
-            f.write(auth + "\n")
-    except OSError:
+        _safe_atomic_write_text(path, auth + "\n", mode=_PRIVATE_FILE_MODE)
+    except (OSError, ValueError):
         pass
     if auth == "unanswered":
         log(SHIZUKU_START_WITHHELD_MSG, WARNING)
@@ -614,7 +1796,10 @@ def start_shizuku_natively():
     if ok:
         log(SHIZUKU_NATIVE_START_MSG, NOTICE)
     else:
-        log("shizuku native start failed (ADB authorisation dialog unanswered): " + detail, WARNING)
+        log(
+            "shizuku native start failed (ADB authorisation dialog unanswered): " + _sanitize_log_text(detail),
+            WARNING,
+        )
     return ok
 
 
@@ -655,7 +1840,12 @@ def _wait_shizuku(running, timeout):
 
 
 def _fmt_epoch(epoch):
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch)) if epoch else "unknown"
+    if not _is_strict_int(epoch) or epoch <= 0:
+        return "unknown"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch))
+    except (ValueError, OSError, OverflowError):
+        return "unknown"
 
 
 def restart_stale_shizuku(auth_unanswered=False):
@@ -677,9 +1867,11 @@ def restart_stale_shizuku(auth_unanswered=False):
         return "current" if stale == "no" else "unknown"
     detail = "server started %s, package updated %s" % (_fmt_epoch(started), _fmt_epoch(updated))
     now = time.time()
+    last = 0.0
     try:
-        with open(SHIZUKU_STALE_RESTART_STAMP) as f:
-            last = float(f.read().strip() or 0)
+        parsed = _parse_finite_float(_safe_read_text(SHIZUKU_STALE_RESTART_STAMP, max_bytes=_MAX_SMALL_FILE_BYTES))
+        if parsed is not None and parsed >= 0:
+            last = parsed
     except (OSError, ValueError):
         last = 0.0
     if 0 <= now - last < SHIZUKU_STALE_RESTART_COOLDOWN_SEC:
@@ -687,9 +1879,8 @@ def restart_stale_shizuku(auth_unanswered=False):
         return "cooldown"
     # Stamped before acting, so a restart that hangs or fails still waits out the cooldown.
     try:
-        with open(ensure_parent(SHIZUKU_STALE_RESTART_STAMP), "w") as f:
-            f.write(str(int(now)))
-    except OSError:
+        _safe_atomic_write_text(SHIZUKU_STALE_RESTART_STAMP, str(int(now)), mode=_PRIVATE_FILE_MODE)
+    except (OSError, ValueError):
         pass
     sh_adb("am broadcast -a %s.HEADLESS_STOP -n %s" % (SHIZUKU_PKG, _SHIZUKU_RECEIVER))
     if not _wait_shizuku(False, SHIZUKU_STOP_TIMEOUT):
@@ -718,8 +1909,7 @@ def read_device_profile():
         os.path.join(STG, "state", "device.json"),
     ):
         try:
-            with open(path) as f:
-                return json.load(f)
+            return _safe_read_json_dict(path)
         except (OSError, ValueError):
             continue
     return {}
@@ -732,7 +1922,8 @@ def privileged_shell_expected():
         return False
     if prof.get("privilegedShellExpected") is True:
         return True
-    if SD.startswith(HOME) or "/com.termux/" in SD:
+    home_root = HOME.rstrip("/")
+    if SD == HOME or (home_root and SD.startswith(home_root + "/")) or "/com.termux/" in SD:
         return False
     return True
 
@@ -740,13 +1931,17 @@ def privileged_shell_expected():
 def _device_command(args, have_sh=False, timeout=15):
     """Run a fixed Android shell command, preferring localhost adbd."""
     if have_sh:
-        return sh_adb(" ".join(args), timeout=timeout)
+        try:
+            cmd = _validate_run_args(args)
+        except ValueError:
+            return 126, ""
+        return sh_adb(" ".join(shlex.quote(arg) for arg in cmd), timeout=timeout)
     return run(args, timeout=timeout)
 
 
 def _tailscale_installed(have_sh=False):
     rc, out = _device_command(["pm", "path", TAILSCALE_PACKAGE], have_sh)
-    return rc == 0 and "package:" in out
+    return _is_rc_ok(rc) and "package:" in out
 
 
 def _tailscale_runtime_up(have_sh=False):
@@ -782,8 +1977,8 @@ def _tailscale_runtime_up(have_sh=False):
     # tun0; excludes tunl0 (IP-IP tunnel kernel module, never a VPN) since a
     # letter follows "tun" there instead of a digit.
     rc, out = sh_adb("grep -oE '(tailscale0|tun[0-9]+)' /proc/net/dev 2>/dev/null | sort -u")
-    tunnel = rc == 0 and bool(out.strip())
-    return tunnel and run(["ping", "-c", "2", "-W", "3", TAILSCALE_CONTROL_HOST], timeout=8)[0] == 0
+    tunnel = _is_rc_ok(rc) and bool(out.strip())
+    return tunnel and _is_rc_ok(run(["ping", "-c", "2", "-W", "3", TAILSCALE_CONTROL_HOST], timeout=8)[0])
 
 
 def _tailscale_policy_up(have_sh=False):
@@ -830,9 +2025,9 @@ def _wait_for_tailscale(attempts=3, have_sh=False):
 def _previous_repair_field(key):
     """Read a field from the previous cycle's repair status in state.json."""
     try:
-        with open(STATE_JSON) as f:
-            data = json.load(f) or {}
-        return data.get("repair", {}).get(key)
+        data = _safe_read_json_dict(STATE_JSON)
+        repair_data = data.get("repair")
+        return repair_data.get(key) if type(repair_data) is dict else None
     except (OSError, ValueError):
         return None
 
@@ -911,13 +2106,17 @@ def ensure_tailscale(have_sh=False):
 # versionName is "ShizukuTendCF <upstream>.r<commit count>"; HEADLESS_STATUS
 # carries it as "vShizukuTendCF 13.7.0.r2842". Upstream Shizuku also has an
 # ".rNNNN" in its versionName, so the ShizukuTendCF prefix is required.
-_SHIZUKU_TENDCF_VERSION_RE = re.compile(r"ShizukuTendCF\s+\d+(?:\.\d+)*\.r(\d+)\b")
+_SHIZUKU_TENDCF_VERSION_RE = re.compile(r"ShizukuTendCF\s+[0-9]+(?:\.[0-9]+)*\.r([0-9]+)\b")
 
 
 def shizuku_tendcf_revision(text):
     """The rNNNN of a ShizukuTendCF versionName in *text*, or None."""
-    match = _SHIZUKU_TENDCF_VERSION_RE.search(text or "")
-    return int(match.group(1)) if match else None
+    if type(text) is not str:
+        return None
+    if len(text) > _MAX_SANITIZE_CHARS:
+        text = text[:_MAX_SANITIZE_CHARS]
+    match = _SHIZUKU_TENDCF_VERSION_RE.search(text)
+    return _parse_strict_uint(match.group(1)) if match else None
 
 
 def ensure_wireless_debugging():
@@ -955,7 +2154,7 @@ def ensure_wireless_debugging():
     # adbwifi."), and a uid-2000 write brings it back on t2e (Android 16,
     # verified 2026-09-29). Where the write is blocked (some Pixel builds) it
     # is a harmless no-op and the live shell still counts as up.
-    if _rc == 0:
+    if _is_rc_ok(_rc):
         sh_adb("settings put global adb_wifi_enabled 1")
         if sh_adb("settings get global adb_wifi_enabled")[1].strip() in ("1", "true"):
             log("wireless debugging was off -> re-enabled adb_wifi_enabled")
@@ -994,26 +2193,25 @@ def duplicate_branch():
             shizuku = "up"
         else:
             shizuku_rc, _ = sh_adb("pgrep -f '[s]hizuku_(plus_)?server'")
-            shizuku = "up" if shizuku_rc == 0 else "down"
+            shizuku = "up" if _is_rc_ok(shizuku_rc) else "down"
         wifi = "up" if sh_adb("settings get global adb_wifi_enabled")[1].strip() in ("1", "true") else "down"
     else:
         # Port 5555 down — fall back to Termux-native pgrep for Shizuku.
         port, sh = "CLOSED_NO_SHELL", False
         rc, _ = run(["pgrep", "-f", "[s]hizuku_(plus_)?server"])
-        shizuku = "up" if rc == 0 else "down"
+        shizuku = "up" if _is_rc_ok(rc) else "down"
         wifi = "unknown"
     # Contention path never mutates SSH config; report presence only.
     share = os.path.join(STG, "share", "ssh-config-control-et")
-    if not os.path.isfile(share):
+    if not _safe_file_exists_nofollow(share):
         et_cfg = "skip"
     else:
         conf = os.path.join(HOME, ".ssh", "config")
         existing = ""
         try:
-            if os.path.isfile(conf):
-                with open(conf) as f:
-                    existing = f.read()
-        except OSError:
+            if _safe_file_exists_nofollow(conf):
+                existing = _safe_read_text(conf, max_bytes=_MAX_CONFIG_BYTES)
+        except (OSError, ValueError):
             existing = ""
         et_cfg = "up" if "STAYTURGID-CONTROL-ET" in existing and "IdentityFile" in existing else "down"
     tailscale, tailscale_policy = _tailscale_status(have_sh=sh)
@@ -1040,16 +2238,57 @@ def acquire_lock():
     contention path (macOS test host has no flock(1)); real runs use fcntl."""
     if os.environ.get("FLOCK_RC") == "1":
         return None
-    fd = None
+    raw_fd = None
+    lock_obj = None
     try:
-        os.makedirs(os.path.dirname(LOCKFILE), exist_ok=True)
-        fd = open(LOCKFILE, "w")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd
-    except (OSError, IOError):
-        if fd is not None:
-            fd.close()
+        raw_fd = _open_file_nofollow(
+            LOCKFILE,
+            os.O_RDWR | os.O_CREAT,
+            mode=_LOCKFILE_MODE,
+            create_dirs=True,
+            dir_mode=_PRIVATE_DIR_MODE,
+            single_link=True,
+        )
+        fcntl.flock(raw_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.fchmod(raw_fd, _LOCKFILE_MODE)
+        lock_obj = os.fdopen(raw_fd, "r+", encoding="utf-8")
+        raw_fd = None
+        return lock_obj
+    except (OSError, ValueError):
+        if lock_obj is not None:
+            try:
+                fcntl.flock(lock_obj, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_obj.close()
+            except OSError:
+                pass
+        elif raw_fd is not None:
+            try:
+                fcntl.flock(raw_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(raw_fd)
+            except OSError:
+                pass
         return None
+
+
+def _release_lock(lock):
+    if lock is None:
+        return
+    if hasattr(lock, "fileno"):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        except (OSError, ValueError):
+            pass
+    if hasattr(lock, "close"):
+        try:
+            lock.close()
+        except (OSError, ValueError):
+            pass
 
 
 MAC_PATH_KEYWORDS = ("/Users/", "/opt/homebrew/", "/Library/Apple/", "/System/Cryptexes/")
@@ -1069,13 +2308,13 @@ def ensure_sshd_down_file():
     ``repaired`` when removed, ``up`` when clean.
     """
     down = os.path.join(SSHD_SERVICE_DIR, "down")
-    if not os.path.isfile(down):
+    if not _safe_file_exists_nofollow(down):
         return "up"
     try:
-        os.unlink(down)
+        _safe_unlink_nofollow(down)
         log("removed stale sshd down file -> runsv can start sshd")
         return "repaired"
-    except OSError:
+    except (OSError, ValueError):
         return "FAILED"
 
 
@@ -1086,15 +2325,21 @@ def ensure_shell_profile_path():
     every Termux binary.  Returns 'repaired' when a line was fixed,
     'up' when clean, 'skip' when nothing to check.
     """
+    try:
+        safe_prefix = _validate_path_string(PREFIX, label="PREFIX", reject_tilde=True)
+    except ValueError:
+        return "skip"
+    if any(ch in _SHELL_UNSAFE_PATH_CHARS for ch in safe_prefix):
+        log("shell profile repair skipped: unsafe characters in PREFIX", WARNING)
+        return "skip"
     fixed = 0
     for rel in PROFILES:
         path = os.path.join(HOME, rel)
         try:
-            if not os.path.isfile(path):
+            if not _safe_file_exists_nofollow(path):
                 continue
-            with open(path) as f:
-                lines = f.readlines()
-        except (OSError, UnicodeDecodeError):
+            lines = _safe_read_text(path, max_bytes=_MAX_CONFIG_BYTES).splitlines(keepends=True)
+        except (OSError, UnicodeDecodeError, ValueError):
             continue
         new = []
         changed = False
@@ -1103,22 +2348,20 @@ def ensure_shell_profile_path():
             if (stripped.startswith("export PATH=") or stripped.startswith("PATH=")) and any(
                 kw in stripped for kw in MAC_PATH_KEYWORDS
             ):
-                new.append('export PATH="$HOME/bin:%s/bin:%s/sbin:$PATH"\n' % (PREFIX, PREFIX))
+                new.append('export PATH="$HOME/bin:%s/bin:%s/sbin:$PATH"\n' % (safe_prefix, safe_prefix))
                 changed = True
             else:
                 new.append(line)
         if changed:
             try:
-                with open(path, "w") as f:
-                    f.writelines(new)
-                os.chmod(path, 0o644)
+                _safe_atomic_write_text(path, "".join(new), mode=_PUBLIC_FILE_MODE)
                 fixed += 1
                 log("shell profile %s PATH was broken (Mac paths) -> repaired" % path)
-            except OSError:
+            except (OSError, ValueError):
                 pass
     if fixed:
         return "repaired"
-    if any(os.path.isfile(os.path.join(HOME, r)) for r in PROFILES):
+    if any(_safe_file_exists_nofollow(os.path.join(HOME, r)) for r in PROFILES):
         return "up"
     return "skip"
 
@@ -1134,26 +2377,23 @@ def ensure_termux_mirror():
     sources = os.path.join(PREFIX, "etc", "apt", "sources.list")
     expected = "deb %s stable main\n" % CANONICAL_MIRROR
     try:
-        if os.path.isfile(sources):
-            with open(sources) as f:
-                current = f.read()
-            if current == expected:
-                return "up"
-        else:
+        try:
+            current = _safe_read_text(sources, max_bytes=_MAX_CONFIG_BYTES)
+        except FileNotFoundError:
             current = ""
-    except OSError:
+        if current == expected:
+            return "up"
+    except (OSError, ValueError):
         return "FAILED"
     try:
-        os.makedirs(os.path.dirname(sources), exist_ok=True)
-        with open(sources, "w") as f:
-            f.write(expected)
+        _safe_atomic_write_text(sources, expected, mode=_PUBLIC_FILE_MODE)
         run(["apt-get", "update", "-y"], timeout=30)
         log(
             "Termux mirror re-pinned from %s -> %s"
             % (current.strip().split()[1] if len(current.split()) > 1 else "absent", CANONICAL_MIRROR)
         )
         return "repaired"
-    except OSError:
+    except (OSError, ValueError):
         return "FAILED"
 
 
@@ -1165,61 +2405,52 @@ def ensure_control_et_ssh_config():
     """
     share = os.path.join(STG, "share", "ssh-config-control-et")
     conf = os.path.join(HOME, ".ssh", "config")
-    if not os.path.isfile(share):
+    if not _safe_file_exists_nofollow(share):
         return "skip"
     try:
-        with open(share) as f:
-            fragment = f.read().strip()
-    except OSError:
+        fragment = _safe_read_text(share, max_bytes=_MAX_CONFIG_BYTES).strip()
+    except (OSError, ValueError):
         return "skip"
-    if not fragment or "Host " not in fragment:
+    if not fragment or "Host " not in fragment or _has_forbidden_chars(fragment, allow_newlines_tabs=True):
         return "skip"
     # Ansible blockinfile marker "# {mark} STAYTURGID-CONTROL-ET"
     alt_begin = "# BEGIN STAYTURGID-CONTROL-ET"
     alt_end = "# END STAYTURGID-CONTROL-ET"
     try:
-        existing = ""
-        if os.path.isfile(conf):
-            with open(conf) as f:
-                existing = f.read()
-    except OSError:
-        existing = ""
+        try:
+            existing = _safe_read_text(conf, max_bytes=_MAX_CONFIG_BYTES)
+        except FileNotFoundError:
+            existing = ""
+    except (OSError, ValueError) as e:
+        log("control-ET ssh config read FAILED: %s" % _sanitize_log_text(e))
+        return "FAILED"
     # Older deployments wrote an unmarked Mac block before the managed block.
     # OpenSSH keeps the first value for each option, so that stale block wins
     # and silently routes ET to the old hostname/key. Remove only that known
     # legacy block; preserve all unrelated SSH configuration.
-    legacy = re.compile(r"(?ms)^# MacBook Air via Tailscale.*?^    IdentitiesOnly yes[ \t]*\n?")
-    cleaned = legacy.sub("", existing)
+    cleaned = _strip_legacy_control_et_block(existing)
     has_managed = "STAYTURGID-CONTROL-ET" in cleaned and "IdentityFile" in cleaned
     if has_managed:
         if cleaned == existing:
             return "up"
         try:
-            with open(conf, "w") as f:
-                f.write(cleaned)
-            os.chmod(conf, 0o600)
+            _safe_atomic_write_text(conf, cleaned, mode=_PRIVATE_FILE_MODE)
             log("stale legacy control-ET ssh config removed")
             return "repaired"
-        except OSError as e:
-            log("control-ET legacy ssh config cleanup FAILED: %s" % e)
+        except (OSError, ValueError) as e:
+            log("control-ET legacy ssh config cleanup FAILED: %s" % _sanitize_log_text(e))
             return "FAILED"
     block = "%s\n%s\n%s\n" % (alt_begin, fragment, alt_end)
     try:
-        os.makedirs(os.path.dirname(conf), exist_ok=True)
         existing = cleaned
         if existing and not existing.endswith("\n"):
             existing += "\n"
         # Drop a stale partial Host mac without our markers
-        with open(conf, "w") as f:
-            f.write(existing)
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write(block)
-        os.chmod(conf, 0o600)
+        _safe_atomic_write_text(conf, existing + block, mode=_PRIVATE_FILE_MODE)
         log("control-ET ssh config restored from share")
         return "repaired"
-    except OSError as e:
-        log("control-ET ssh config restore FAILED: %s" % e)
+    except (OSError, ValueError) as e:
+        log("control-ET ssh config restore FAILED: %s" % _sanitize_log_text(e))
         return "FAILED"
 
 
@@ -1237,20 +2468,16 @@ OS_RELEASE_CONTENT = (
 def ensure_os_release():
     """Re-create Termux userland metadata at $PREFIX/etc/os-release if missing."""
     try:
-        with open(OS_RELEASE_PATH) as f:
-            if f.read().strip():
-                return "present"
-    except OSError:
+        if _safe_read_text(OS_RELEASE_PATH, max_bytes=_MAX_CONFIG_BYTES).strip():
+            return "present"
+    except (OSError, ValueError):
         pass
     try:
-        os.makedirs(os.path.dirname(OS_RELEASE_PATH), exist_ok=True)
-        with open(OS_RELEASE_PATH, "w") as f:
-            f.write(OS_RELEASE_CONTENT)
-        os.chmod(OS_RELEASE_PATH, 0o644)
+        _safe_atomic_write_text(OS_RELEASE_PATH, OS_RELEASE_CONTENT, mode=_PUBLIC_FILE_MODE)
         log("os-release was missing — re-created")
         return "repaired"
-    except OSError as e:
-        log("os-release re-create FAILED: %s" % e)
+    except (OSError, ValueError) as e:
+        log("os-release re-create FAILED: %s" % _sanitize_log_text(e))
         return "FAILED"
 
 
@@ -1268,31 +2495,31 @@ def ensure_pkg_upgrade_daily():
     """
     now_ts = time.time()
     now_hour = time.localtime(now_ts).tm_hour
+    stamp_text = None
     try:
-        with open(PKG_UPGRADE_STAMP) as f:
-            last_line = f.read().strip()
-            if last_line.startswith("ok "):
-                last_ts = float(last_line.split(" ", 1)[1])
+        stamp_text = _safe_read_text(PKG_UPGRADE_STAMP, max_bytes=_MAX_SMALL_FILE_BYTES)
+    except (OSError, ValueError):
+        stamp_text = None
+
+    last_ts = None
+    if stamp_text is not None:
+        first_line = stamp_text.strip().split("\n", 1)[0]
+        if first_line.startswith("ok "):
+            parsed = _parse_finite_float(first_line.split(" ", 1)[1])
+            if parsed is not None and parsed >= 0:
+                last_ts = parsed
                 age_hours = (now_ts - last_ts) / 3600.0
-                if age_hours < 24:
+                if 0 <= age_hours < 24:
                     return "up"
-    except (OSError, ValueError, IndexError):
-        pass
 
     # Only run during low-activity hours (3-5am), or if very stale (>48h).
     if now_hour not in PKG_UPGRADE_LOW_HOURS:
-        try:
-            with open(PKG_UPGRADE_STAMP) as f:
-                first_line = f.read().strip().split("\n")[0]
-            if first_line.startswith("ok "):
-                try:
-                    last_ts = float(first_line.split(" ", 1)[1])
-                    if (now_ts - last_ts) / 3600.0 < 48:
-                        return "waiting"
-                except (ValueError, IndexError):
-                    pass
-        except OSError:
+        if stamp_text is None:
             return "waiting"
+        if last_ts is not None:
+            age_hours = (now_ts - last_ts) / 3600.0
+            if 0 <= age_hours < 48:
+                return "waiting"
 
     log("daily pkg upgrade: running update + full-upgrade")
     env = os.environ.copy()
@@ -1301,9 +2528,12 @@ def ensure_pkg_upgrade_daily():
         # pkg update (non-fatal — indexes may already be fresh)
         subprocess.run(
             ["pkg", "update", "-y"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
             timeout=120,
+            close_fds=True,
             env=env,
         )
         p = subprocess.run(
@@ -1316,25 +2546,28 @@ def ensure_pkg_upgrade_daily():
                 "Dpkg::Options::=--force-confold",
                 "full-upgrade",
             ],
+            shell=False,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
             timeout=600,
+            close_fds=True,
             env=env,
         )
-        rc = p.returncode
+        rc = p.returncode if type(p.returncode) is int else 126
     except subprocess.TimeoutExpired:
         log("daily pkg upgrade TIMEOUT")
         return "FAILED"
     except Exception as e:
-        log("daily pkg upgrade ERROR: %s" % e)
+        log("daily pkg upgrade ERROR: %s" % _sanitize_log_text(e))
         return "FAILED"
 
-    if rc == 0:
+    if _is_rc_ok(rc):
         try:
-            with open(PKG_UPGRADE_STAMP, "w") as f:
-                f.write("ok %s\n" % now_ts)
-        except OSError:
+            _safe_atomic_write_text(PKG_UPGRADE_STAMP, "ok %s\n" % now_ts, mode=_PRIVATE_FILE_MODE)
+        except (OSError, ValueError):
             pass
         log("daily pkg upgrade succeeded")
         return "repaired"
@@ -1367,9 +2600,11 @@ ERROR_RATE_NOTIFY_STAMP = os.path.join(STG, "state", "watchdog-error-rate-notify
 
 def _parse_watchdog_line_epoch(line):
     """Return epoch seconds for a 'YYYY-MM-DD HH:MM:SS [repair] ...' line, or None."""
+    if type(line) is not str or len(line) < 19:
+        return None
     try:
         return datetime.datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S").timestamp()
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -1378,13 +2613,12 @@ def count_recent_watchdog_errors(path=None, now=None, window_sec=ERROR_RATE_WIND
 
     path/now are injectable for tests; production calls use SDLOG/real time.
     """
-    path = path or SDLOG
+    target = os.fspath(path) if path is not None else SDLOG
     now = now if now is not None else time.time()
     count = 0
     try:
-        with open(path) as f:
-            lines = f.readlines()
-    except OSError:
+        lines = _safe_read_text(target, max_bytes=_MAX_LOG_READ_BYTES, from_tail=True, errors="replace").splitlines()
+    except (OSError, ValueError):
         return 0
     for line in lines:
         if "[repair] ERR:" not in line:
@@ -1419,7 +2653,7 @@ def maybe_notify_error_rate(tapi_module=None):
     """
     count = count_recent_watchdog_errors()
     if count < ERROR_RATE_THRESHOLD:
-        if os.path.exists(ERROR_RATE_NOTIFY_STAMP):
+        if _safe_file_exists_nofollow(ERROR_RATE_NOTIFY_STAMP):
             tapi = tapi_module
             if tapi is None:
                 try:
@@ -1433,23 +2667,24 @@ def maybe_notify_error_rate(tapi_module=None):
                 # The id is a positional argument. `--id` is termux-notification's
                 # flag; termux-notification-remove rejects it and removes nothing.
                 removed = tapi.notify(["termux-notification-remove", "stayturgid-error-rate"])
-                if removed is None or removed.returncode != 0:
+                if removed is None or not _is_rc_ok(removed.returncode):
                     return "ok"
                 try:
-                    os.remove(ERROR_RATE_NOTIFY_STAMP)
-                except OSError:
+                    _safe_unlink_nofollow(ERROR_RATE_NOTIFY_STAMP)
+                except (OSError, ValueError):
                     pass
                 log("watchdog error-rate fallback: recovered — cleared the repeated-errors notification")
                 return "cleared"
         return "ok"
     last = 0.0
     try:
-        with open(ERROR_RATE_NOTIFY_STAMP) as f:
-            last = float(f.read().strip() or 0)
+        parsed = _parse_finite_float(_safe_read_text(ERROR_RATE_NOTIFY_STAMP, max_bytes=_MAX_SMALL_FILE_BYTES))
+        if parsed is not None and parsed >= 0:
+            last = parsed
     except (OSError, ValueError):
         last = 0.0
     now = time.time()
-    if now - last < ERROR_RATE_NOTIFY_COOLDOWN_SEC:
+    if 0 <= now - last < ERROR_RATE_NOTIFY_COOLDOWN_SEC:
         return "cooldown"
 
     tapi = tapi_module
@@ -1470,7 +2705,7 @@ def maybe_notify_error_rate(tapi_module=None):
                 "--title",
                 "stayturgid: repeated errors",
                 "--content",
-                "%d repair ERR lines in the last hour - check %s" % (count, _home_relative(LOG)),
+                "%d repair ERR lines in the last hour - check %s" % (count, _sanitize_log_text(_home_relative(LOG))),
             ]
         )
     log(
@@ -1479,231 +2714,240 @@ def maybe_notify_error_rate(tapi_module=None):
         WARNING,
     )
     try:
-        with open(ensure_parent(ERROR_RATE_NOTIFY_STAMP), "w") as f:
-            f.write(str(int(now)))
-    except OSError:
+        _safe_atomic_write_text(ERROR_RATE_NOTIFY_STAMP, str(int(now)), mode=_PRIVATE_FILE_MODE)
+    except (OSError, ValueError):
         pass
     return "notified"
 
 
 def main():
+    _validate_home_value(HOME)
+    _validate_path_string(TMPDIR, label="TMPDIR", reject_tilde=True)
+    _validate_path_string(PREFIX, label="PREFIX", reject_tilde=True)
     try:
-        os.makedirs(TMPDIR, exist_ok=True)
-    except OSError:
+        tmp_fd = _open_dir_nofollow(TMPDIR, create=True, mode=_PRIVATE_DIR_MODE)
+        os.close(tmp_fd)
+    except (OSError, ValueError):
         pass
 
     lock = acquire_lock()
     if lock is None:
         return duplicate_branch()
 
-    trim_log(LOG)
-    trim_log(SDLOG)
-    if os.path.normpath(SDLOG) != os.path.normpath(SDCARD_WATCHDOG_LOG):
-        trim_log(SDCARD_WATCHDOG_LOG)
-    rc = 0
+    try:
+        trim_log(LOG)
+        trim_log(SDLOG)
+        if os.path.normpath(SDLOG) != os.path.normpath(SDCARD_WATCHDOG_LOG):
+            trim_log(SDCARD_WATCHDOG_LOG)
+        rc = 0
 
-    # --- 1. sshd ---
-    ensure_sshd_down_file()
-    if sshd_up():
-        sshd = "up"
-    else:
-        if not sshd_listening():
-            if not sv_up_sshd():
-                run(["sshd"])
-        time.sleep(2)
+        # --- 1. sshd ---
+        ensure_sshd_down_file()
         if sshd_up():
-            sshd = "restarted"
-            log("sshd was down -> restarted")
+            sshd = "up"
         else:
-            sshd = "FAILED"
-            rc = 1
-            log("sshd restart FAILED")
-
-    # --- 2. privileged shell via Shizuku's adbd on localhost:5555 ---
-    expect_shell = privileged_shell_expected()
-    # Proactively enable wireless debugging *before* the privileged-shell
-    # probe so a disabled toggle is caught and repaired even when 5555 was
-    # temporarily down.  On Fire OS this will return NO_SHELL (Mac must
-    # re-enable), but on Samsung/Pixel it self-heals immediately.
-    if expect_shell:
-        wifi = ensure_wireless_debugging()
-    else:
-        wifi = "skip"
-    if not expect_shell:
-        have_sh = False
-        port = "skip"
-        shizuku = "skip"
-        wifi = "skip"
-    elif privileged_shell():
-        have_sh = True
-        port = "open"
-        _rc, cur = sh_adb("getprop service.adb.tcp.port")
-        if cur.strip() != "5555":
-            sh_adb("setprop service.adb.tcp.port 5555")  # keep 5555 sticky
-        # wifi already set by proactive ensure_wireless_debugging() above
-    else:
-        have_sh = False
-        port = "CLOSED_NO_SHELL"
-        wifi = "unknown"
-        rc = 1
-        if adb_auth_waiting():
-            log(
-                _shell_lib().ADB_AUTH_WAITING_MSG + " (localhost:5555 not reconnected; accept the prompt on the phone)",
-                WARNING,
-            )
-        else:
-            log("5555 CLOSED / no privileged shell — escalate to native-agent catastrophic repair or reboot", ERR)
-
-    shizuku_start_sent = False
-    shizuku_auth = "skip" if not expect_shell else "unknown"
-    # --- 3. shizuku (via privileged shell; watchdog handles restart) ---
-    if expect_shell and have_sh:
-        _, shizuku_out = sh_adb(
-            "am broadcast -a moe.shizuku.privileged.api.HEADLESS_STATUS "
-            "-n moe.shizuku.privileged.api/af.shizuku.manager.receiver.HeadlessStartStopReceiver 2>/dev/null"
-        )
-        _native_start["tried"] = False
-        shizuku, shizuku_start_sent, shizuku_auth = repair_shizuku(shizuku_out)
-        note_shizuku_auth(shizuku_auth)
-        if shizuku == "down":
-            rc = 1
-            log("shizuku_server not running (adb shell still reachable)", WARNING)
-    elif expect_shell:
-        # Port 5555 is down — can't use adb shell, so we're on Termux's own
-        # unprivileged UID. Only pgrep-based liveness detection is possible;
-        # this used to also try `am broadcast HEADLESS_START`, but that
-        # receiver requires INTERACT_ACROSS_USERS_FULL (a signature/
-        # privileged permission Termux can never hold — confirmed via a live
-        # Permission Denial in logcat, meaning this call has been silently
-        # failing since the feature was added). Removed rather than fixed:
-        # confirmed via two independent reviews that no securely-pinned
-        # version of that broadcast recovers anything the native agent's own
-        # privileged Shizuku-UserService path, or an adb-shell-based Mac
-        # trigger (when a transport is reachable), don't already cover. See
-        # docs/operations/sessions/session-2026-07-25-k1-verification.md.
-        shizuku_rc, _ = run(["pgrep", "-f", "[s]hizuku_(plus_)?server"])
-        if shizuku_rc == 0:
-            shizuku = "up"
-            # Shizuku is up, so its installed rish client can restore TCP
-            # adbd headlessly. Never launch FleetProfileActivity here: that
-            # foregrounds Shizuku over the operator's current app (#199).
-            rish = os.path.join(STG, "bin", "rish")
-            if adb_auth_waiting():
-                # 5555 is open and adbd is showing the dialog. Restarting it
-                # drops that connection, and adb's automatic re-dial raises
-                # another dialog on top.
-                pass
-            elif os.access(rish, os.X_OK):
-                log("shizuku_server running but port 5555 closed — restoring via rish", WARNING)
-                run([rish, "-c", "setprop service.adb.tcp.port 5555; setprop ctl.restart adbd"])
-                time.sleep(1)
+            if not sshd_listening():
+                if not sv_up_sshd():
+                    run(["sshd"])
+            time.sleep(2)
+            if sshd_up():
+                sshd = "restarted"
+                log("sshd was down -> restarted")
             else:
-                log("shizuku_server running but port 5555 closed and rish is unavailable — cannot restore", WARNING)
-            # Re-check if the profile re-apply alone was enough.
-            if not adb_auth_waiting() and privileged_shell():
-                have_sh = True
-                port = "open"
-                log("port 5555 restored via fleet profile re-apply from Termux", NOTICE)
-        else:
-            shizuku = "down"
-            log(
-                "shizuku_server NOT running and no privileged shell available — "
-                "cannot restart from Termux (needs adb shell or the on-device "
-                "watchdog, which needs shizuku_server to have been up at least "
-                "once already); escalate to native-agent/USB/physical recovery",
-                ERR,
-            )
+                sshd = "FAILED"
+                rc = 1
+                log("sshd restart FAILED")
 
-    if expect_shell and have_sh:
-        # Run after the closed-port recovery above, so every pass that obtains
-        # uid shell verifies the detached loop rather than only the passes that
-        # entered with a working transport.
-        watchdog_status = ensure_shizuku_watchdog()
-        if watchdog_status.startswith("spawn FAILED"):
-            log("shizuku watchdog: " + watchdog_status, ERR)
+        # --- 2. privileged shell via Shizuku's adbd on localhost:5555 ---
+        expect_shell = privileged_shell_expected()
+        # Proactively enable wireless debugging *before* the privileged-shell
+        # probe so a disabled toggle is caught and repaired even when 5555 was
+        # temporarily down.  On Fire OS this will return NO_SHELL (Mac must
+        # re-enable), but on Samsung/Pixel it self-heals immediately.
+        if expect_shell:
+            wifi = ensure_wireless_debugging()
+        else:
+            wifi = "skip"
+        if not expect_shell:
+            have_sh = False
+            port = "skip"
+            shizuku = "skip"
+            wifi = "skip"
+        elif privileged_shell():
+            have_sh = True
+            port = "open"
+            _rc, cur = sh_adb("getprop service.adb.tcp.port")
+            if cur.strip() != "5555":
+                sh_adb("setprop service.adb.tcp.port 5555")  # keep 5555 sticky
+            # wifi already set by proactive ensure_wireless_debugging() above
+        else:
+            have_sh = False
+            port = "CLOSED_NO_SHELL"
+            wifi = "unknown"
             rc = 1
-        elif watchdog_status != "already running":
-            log("shizuku watchdog: " + watchdog_status, INFO if watchdog_status == "spawned" else WARNING)
+            if adb_auth_waiting():
+                log(
+                    _shell_lib().ADB_AUTH_WAITING_MSG
+                    + " (localhost:5555 not reconnected; accept the prompt on the phone)",
+                    WARNING,
+                )
+            else:
+                log("5555 CLOSED / no privileged shell — escalate to native-agent catastrophic repair or reboot", ERR)
 
-    # --- 4. Shell profile PATH (remove leaked Mac PATH that breaks pkg/apt) ---
-    ensure_shell_profile_path()
+        shizuku_start_sent = False
+        shizuku_auth = "skip" if not expect_shell else "unknown"
+        # --- 3. shizuku (via privileged shell; watchdog handles restart) ---
+        if expect_shell and have_sh:
+            _, shizuku_out = sh_adb(
+                "am broadcast -a moe.shizuku.privileged.api.HEADLESS_STATUS "
+                "-n moe.shizuku.privileged.api/af.shizuku.manager.receiver.HeadlessStartStopReceiver 2>/dev/null"
+            )
+            _native_start["tried"] = False
+            shizuku, shizuku_start_sent, shizuku_auth = repair_shizuku(shizuku_out)
+            note_shizuku_auth(shizuku_auth)
+            if shizuku == "down":
+                rc = 1
+                log("shizuku_server not running (adb shell still reachable)", WARNING)
+        elif expect_shell:
+            # Port 5555 is down — can't use adb shell, so we're on Termux's own
+            # unprivileged UID. Only pgrep-based liveness detection is possible;
+            # this used to also try `am broadcast HEADLESS_START`, but that
+            # receiver requires INTERACT_ACROSS_USERS_FULL (a signature/
+            # privileged permission Termux can never hold — confirmed via a live
+            # Permission Denial in logcat, meaning this call has been silently
+            # failing since the feature was added). Removed rather than fixed:
+            # confirmed via two independent reviews that no securely-pinned
+            # version of that broadcast recovers anything the native agent's own
+            # privileged Shizuku-UserService path, or an adb-shell-based Mac
+            # trigger (when a transport is reachable), don't already cover. See
+            # docs/operations/sessions/session-2026-07-25-k1-verification.md.
+            shizuku_rc, _ = run(["pgrep", "-f", "[s]hizuku_(plus_)?server"])
+            if _is_rc_ok(shizuku_rc):
+                shizuku = "up"
+                # Shizuku is up, so its installed rish client can restore TCP
+                # adbd headlessly. Never launch FleetProfileActivity here: that
+                # foregrounds Shizuku over the operator's current app (#199).
+                rish = os.path.join(STG, "bin", "rish")
+                if adb_auth_waiting():
+                    # 5555 is open and adbd is showing the dialog. Restarting it
+                    # drops that connection, and adb's automatic re-dial raises
+                    # another dialog on top.
+                    pass
+                elif _safe_file_exists_nofollow(rish) and os.access(rish, os.X_OK) and not rish.startswith("-"):
+                    log("shizuku_server running but port 5555 closed — restoring via rish", WARNING)
+                    run([rish, "-c", "setprop service.adb.tcp.port 5555; setprop ctl.restart adbd"])
+                    time.sleep(1)
+                else:
+                    log("shizuku_server running but port 5555 closed and rish is unavailable — cannot restore", WARNING)
+                # Re-check if the profile re-apply alone was enough.
+                if not adb_auth_waiting() and privileged_shell():
+                    have_sh = True
+                    port = "open"
+                    log("port 5555 restored via fleet profile re-apply from Termux", NOTICE)
+            else:
+                shizuku = "down"
+                log(
+                    "shizuku_server NOT running and no privileged shell available — "
+                    "cannot restart from Termux (needs adb shell or the on-device "
+                    "watchdog, which needs shizuku_server to have been up at least "
+                    "once already); escalate to native-agent/USB/physical recovery",
+                    ERR,
+                )
 
-    # --- 6. Termux mirror pin (re-pin after random mirror selection by pkg) ---
-    ensure_termux_mirror()
+        if expect_shell and have_sh:
+            # Run after the closed-port recovery above, so every pass that obtains
+            # uid shell verifies the detached loop rather than only the passes that
+            # entered with a working transport.
+            watchdog_status = ensure_shizuku_watchdog()
+            if watchdog_status.startswith("spawn FAILED"):
+                log("shizuku watchdog: " + watchdog_status, ERR)
+                rc = 1
+            elif watchdog_status != "already running":
+                log("shizuku watchdog: " + watchdog_status, INFO if watchdog_status == "spawned" else WARNING)
 
-    # --- 7. phone→Mac Eternal Terminal SSH config (share-backed self-heal) ---
-    et_cfg = ensure_control_et_ssh_config()
+        # --- 4. Shell profile PATH (remove leaked Mac PATH that breaks pkg/apt) ---
+        ensure_shell_profile_path()
 
-    # --- 7b. os-release (Termux userland metadata) ---
-    os_release = ensure_os_release()
+        # --- 6. Termux mirror pin (re-pin after random mirror selection by pkg) ---
+        ensure_termux_mirror()
 
-    # --- 7c. Daily pkg upgrade (once/24h, 3-5am; retries if phone was off) ---
-    pkg_upgrade = ensure_pkg_upgrade_daily()
+        # --- 7. phone→Mac Eternal Terminal SSH config (share-backed self-heal) ---
+        et_cfg = ensure_control_et_ssh_config()
 
-    # --- 7. Re-apply the Shizuku profile in case app data was cleared.
-    # Shizuku uses its headless receiver when needed so unattended repair
-    # never opens an app over the operator's foreground task.
-    shizuku_profile = "skip"
-    auto_profile = "skip"
-    device_profile = "present"
-    if expect_shell and have_sh:
-        _, sf_out = sh_adb("[ -f /data/local/tmp/shizuku-fleet.json ] && echo ok || echo missing")
-        if "missing" in sf_out:
-            _, sf_out2 = sh_adb("[ -f /sdcard/Download/shizuku-fleet.json ] && echo ok || echo missing")
-            if "ok" in sf_out2:
-                sf_out = sf_out2
+        # --- 7b. os-release (Termux userland metadata) ---
+        os_release = ensure_os_release()
 
-        if "ok" in sf_out:
-            shizuku_profile = "present"
-            if shizuku_start_sent:
-                sh_adb("settings put global adb_wifi_enabled 1")
-                time.sleep(0.5)
-                shizuku_profile = "applied"
-                sh_adb("dumpsys deviceidle whitelist +moe.shizuku.privileged.api")
-        else:
-            shizuku_profile = "MISSING"
-            log("shizuku-fleet.json is MISSING from /data/local/tmp/ and /sdcard/Download/ — re-deploy required")
-        # device.json: using generic fallback loses tap coordinates.
-        prof = read_device_profile()
-        if not prof.get("id") and not prof.get("_comment"):
-            device_profile = "MISSING"
-    # --- 9. Env file presence (STAYTURGID_SD, NO_LOCAL_ADB, etc.) ---
-    env_file = "present" if os.path.isfile(_ENV_FILE) else "MISSING"
+        # --- 7c. Daily pkg upgrade (once/24h, 3-5am; retries if phone was off) ---
+        pkg_upgrade = ensure_pkg_upgrade_daily()
 
-    # --- 10. Tailscale runtime and non-lockdown always-on policy ---
-    tailscale_repair = ensure_tailscale(have_sh=have_sh)
-    tailscale, tailscale_policy = _tailscale_status(have_sh=have_sh)
-    if tailscale_repair == "FAILED" or tailscale == "down" or tailscale_policy == "down":
-        rc = 1
+        # --- 7. Re-apply the Shizuku profile in case app data was cleared.
+        # Shizuku uses its headless receiver when needed so unattended repair
+        # never opens an app over the operator's foreground task.
+        shizuku_profile = "skip"
+        auto_profile = "skip"
+        device_profile = "present"
+        if expect_shell and have_sh:
+            _, sf_out = sh_adb("[ -f /data/local/tmp/shizuku-fleet.json ] && echo ok || echo missing")
+            if "missing" in sf_out:
+                _, sf_out2 = sh_adb("[ -f /sdcard/Download/shizuku-fleet.json ] && echo ok || echo missing")
+                if "ok" in sf_out2:
+                    sf_out = sf_out2
 
-    # --- 11. Fallback anomaly detection: notify a human directly if this
-    # cycle (or a recent one) is part of a sustained error spike, independent
-    # of whether the Mac control node / OpenObserve is reachable at all.
-    maybe_notify_error_rate()
+            if "ok" in sf_out:
+                shizuku_profile = "present"
+                if shizuku_start_sent:
+                    sh_adb("settings put global adb_wifi_enabled 1")
+                    time.sleep(0.5)
+                    shizuku_profile = "applied"
+                    sh_adb("dumpsys deviceidle whitelist +moe.shizuku.privileged.api")
+            else:
+                shizuku_profile = "MISSING"
+                log("shizuku-fleet.json is MISSING from /data/local/tmp/ and /sdcard/Download/ — re-deploy required")
+            # device.json: using generic fallback loses tap coordinates.
+            prof = read_device_profile()
+            has_id = _is_nonempty_clean_str(prof.get("id"))
+            has_comment = type(prof.get("_comment")) is str and bool(prof["_comment"].strip())
+            if not has_id and not has_comment:
+                device_profile = "MISSING"
+        # --- 9. Env file presence (STAYTURGID_SD, NO_LOCAL_ADB, etc.) ---
+        env_file = "present" if _safe_file_exists_nofollow(_ENV_FILE) else "MISSING"
 
-    status = (
-        "STATUS port=%s shizuku=%s sshd=%s shell=%s wifi=%s tailscale=%s tailscale_policy=%s et_cfg=%s os_release=%s pkg_upgrade=%s auto_profile=%s shizuku_profile=%s device_profile=%s env=%s shizuku_auth=%s"
-        % (
-            port,
-            shizuku,
-            sshd,
-            "yes" if have_sh else "no",
-            wifi,
-            tailscale,
-            tailscale_policy,
-            et_cfg,
-            os_release,
-            pkg_upgrade,
-            auto_profile,
-            shizuku_profile,
-            device_profile,
-            env_file,
-            shizuku_auth,
+        # --- 10. Tailscale runtime and non-lockdown always-on policy ---
+        tailscale_repair = ensure_tailscale(have_sh=have_sh)
+        tailscale, tailscale_policy = _tailscale_status(have_sh=have_sh)
+        if tailscale_repair == "FAILED" or tailscale == "down" or tailscale_policy == "down":
+            rc = 1
+
+        # --- 11. Fallback anomaly detection: notify a human directly if this
+        # cycle (or a recent one) is part of a sustained error spike, independent
+        # of whether the Mac control node / OpenObserve is reachable at all.
+        maybe_notify_error_rate()
+
+        status = (
+            "STATUS port=%s shizuku=%s sshd=%s shell=%s wifi=%s tailscale=%s tailscale_policy=%s et_cfg=%s os_release=%s pkg_upgrade=%s auto_profile=%s shizuku_profile=%s device_profile=%s env=%s shizuku_auth=%s"
+            % (
+                port,
+                shizuku,
+                sshd,
+                "yes" if have_sh else "no",
+                wifi,
+                tailscale,
+                tailscale_policy,
+                et_cfg,
+                os_release,
+                pkg_upgrade,
+                auto_profile,
+                shizuku_profile,
+                device_profile,
+                env_file,
+                shizuku_auth,
+            )
         )
-    )
-    log(status + " rc=%d" % rc)
-    _write_status(status)
-    return rc
+        log(status + " rc=%d" % rc)
+        _write_status(status)
+        return rc
+    finally:
+        _release_lock(lock)
 
 
 if __name__ == "__main__":
