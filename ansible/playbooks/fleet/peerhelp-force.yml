@@ -11,6 +11,23 @@
       changed_when: false
       when: not (stayturgid_no_local_adb | default(false) | bool)
 
+    - name: Validate Fire requester hostnames before ForceCommand interpolation
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^[A-Za-z0-9._-]{1,128}\Z')
+        fail_msg: >-
+          Refusing to interpolate unsafe requester hostname {{ item | to_json }}
+          into authorized_keys ForceCommand
+        quiet: true
+      loop: "{{ groups[stayturgid_ssh_mesh_group | default('stayturgid')] }}"
+      when:
+        - stayturgid_ssh_peerhelp_force_command | default(true) | bool
+        - not (stayturgid_no_local_adb | default(false) | bool)
+        - hostvars[item].stayturgid_peerhelp_ssh_pubkey is defined
+        - hostvars[item].stayturgid_peerhelp_ssh_pubkey | default('') | length > 0
+        - hostvars[item].stayturgid_no_local_adb | default(false) | bool
+
     - name: Install ForceCommand peer-help keys from Fire askers
       vars:
         _peerhelp_bin: >-
@@ -22,7 +39,7 @@
         manage_dir: false
         key: "{{ hostvars[item].stayturgid_peerhelp_ssh_pubkey }}"
         key_options: >-
-          command="{{ _peerhelp_bin }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding
+          command="{{ _peerhelp_bin }} --requester {{ item }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding
         state: present
         exclusive: false
       loop: "{{ groups[stayturgid_ssh_mesh_group | default('stayturgid')] }}"
