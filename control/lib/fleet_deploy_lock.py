@@ -21,13 +21,27 @@ Store: ``~/.config/stayturgid/locks/fleet-deploy.lock`` (override with
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
+import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+_MAX_HOLDER_BYTES = 65536
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_text(value: Any) -> str:
+    if value is None:
+        return "?"
+    text = _ANSI_RE.sub("", str(value))
+    text = _CTRL_RE.sub(" ", text).strip()
+    return text or "?"
 
 
 class FleetLockHeld(RuntimeError):
@@ -41,23 +55,26 @@ class FleetLockHeld(RuntimeError):
 def lock_path() -> Path:
     override = os.environ.get("STAYTURGID_FLEET_LOCK_PATH", "").strip()
     if override:
-        return Path(override).expanduser()
+        try:
+            return Path(override).expanduser()
+        except RuntimeError:
+            return Path(override)
     return Path.home() / ".config" / "stayturgid" / "locks" / "fleet-deploy.lock"
 
 
 def _read_holder(fd) -> dict[str, Any]:
     try:
         fd.seek(0)
-        data = json.loads(fd.read() or "{}")
+        data = json.loads(fd.read(_MAX_HOLDER_BYTES) or "{}")
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
 def format_holder(holder: dict[str, Any]) -> str:
-    label = holder.get("label", "?")
-    pid = holder.get("pid", "?")
-    started = holder.get("started_at", "?")
+    label = _sanitize_text(holder.get("label"))
+    pid = _sanitize_text(holder.get("pid"))
+    started = _sanitize_text(holder.get("started_at"))
     return "%s (pid %s, started %s)" % (label, pid, started)
 
 
@@ -69,12 +86,27 @@ def fleet_lock(label: str) -> Iterator[None]:
     hits the conflict, e.g. ``"deploy_fleet.py s24"``.
     """
     path = lock_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = open(path, "a+")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    raw_fd = os.open(path, flags, 0o600)
+    fd_owned = True
+    try:
+        os.fchmod(raw_fd, 0o600)
+        fd = os.fdopen(raw_fd, "r+", encoding="utf-8", errors="replace")
+        fd_owned = False
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(raw_fd)
+            except OSError:
+                pass
+        raise
     try:
         try:
             fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as exc:
+            if not (isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)):
+                raise
             holder = _read_holder(fd)
             raise FleetLockHeld(
                 "another fleet-touching script is already running: %s" % format_holder(holder),
@@ -89,11 +121,16 @@ def fleet_lock(label: str) -> Iterator[None]:
                 "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
             fd,
+            ensure_ascii=True,
         )
         fd.flush()
+        os.fsync(fd.fileno())
         try:
             yield
         finally:
-            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
     finally:
         fd.close()
