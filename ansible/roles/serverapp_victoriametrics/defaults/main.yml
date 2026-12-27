@@ -17,6 +17,11 @@ serverapp_victoriametrics_health_url: "http://127.0.0.1:{{ serverapp_victoriamet
 # default http_port) — relabeled as the __address__ target for every
 # blackbox scrape job below, per the standard Prometheus blackbox pattern.
 serverapp_victoriametrics_blackbox_exporter_address: "127.0.0.1:9115"
+# Decouple remote blackbox probes from global.scrape_interval (15s) used by
+# the local victoriametrics self-scrape. VictoriaMetrics' default scrape_timeout
+# (10s) remains below this interval; note smtp_starttls' timeout (10s) equals
+# that default, with blackbox_exporter's 0.5s timeout_offset capping it at 9.5s.
+serverapp_victoriametrics_blackbox_scrape_interval: "60s"
 # Per-module target lists for blackbox_exporter scrape jobs, e.g.:
 #   serverapp_victoriametrics_blackbox_targets:
 #     http_2xx: ["127.0.0.1:80", "127.0.0.1:8080"]
