@@ -1,5 +1,6 @@
 """Unit tests for the adb_timeout module_util (systemic command timeout wrapper)."""
 
+import json
 import math
 import os
 import sys
@@ -121,7 +122,9 @@ def test_resolve_timeout_bin_rejects_invalid_paths_and_callables(monkeypatch):
         assert res is None or (os.path.isabs(res) and not res.startswith("-"))
 
 
-@pytest.mark.parametrize("bad_timeout", [True, False, 0, -1, -0.1, math.nan, math.inf, -math.inf, 10**9])
+@pytest.mark.parametrize(
+    "bad_timeout", [True, False, 0, -1, -0.1, math.nan, math.inf, -math.inf, 10**9, 10**400, -(10**400)]
+)
 def test_validate_timeout_rejects_invalid_values(monkeypatch, bad_timeout):
     monkeypatch.setattr(at, "resolve_timeout_bin", lambda get_bin_path_fn=None: "/usr/bin/timeout")
     with pytest.raises(ValueError):
@@ -133,6 +136,20 @@ def test_validate_timeout_rejects_non_numeric(monkeypatch, bad_timeout):
     monkeypatch.setattr(at, "resolve_timeout_bin", lambda get_bin_path_fn=None: "/usr/bin/timeout")
     with pytest.raises(TypeError):
         at.run_command_with_timeout(lambda _cmd: (0, "", ""), ["adb", "devices"], timeout=bad_timeout)
+
+
+@pytest.mark.parametrize("bad_limit", [True, False, 0, -1, -100])
+def test_validate_max_stdout_bytes_rejects_invalid_values(monkeypatch, bad_limit):
+    monkeypatch.setattr(at, "resolve_timeout_bin", lambda get_bin_path_fn=None: "/usr/bin/timeout")
+    with pytest.raises(ValueError):
+        at.run_command_with_timeout(lambda _cmd: (0, "", ""), ["adb", "devices"], max_stdout_bytes=bad_limit)
+
+
+@pytest.mark.parametrize("bad_limit", [1.5, "100", [100]])
+def test_validate_max_stdout_bytes_rejects_non_int(monkeypatch, bad_limit):
+    monkeypatch.setattr(at, "resolve_timeout_bin", lambda get_bin_path_fn=None: "/usr/bin/timeout")
+    with pytest.raises(TypeError):
+        at.run_command_with_timeout(lambda _cmd: (0, "", ""), ["adb", "devices"], max_stdout_bytes=bad_limit)
 
 
 def test_validate_timeout_rounds_up_positive_floats(monkeypatch):
@@ -229,6 +246,46 @@ def test_run_command_with_timeout_sanitizes_secret_in_timeout_msg(monkeypatch):
     assert rc == 124
     assert fake_val not in err
     assert "[REDACTED]@example.invalid/pkg" in err
+
+
+def test_run_command_with_timeout_stdout_unbounded_and_opt_in_cap(monkeypatch):
+    monkeypatch.setattr(at, "resolve_timeout_bin", lambda get_bin_path_fn=None: "/usr/bin/timeout")
+    releases = [{"tag_name": "v%d" % i, "body": "x" * 13000} for i in range(100)]
+    payload = json.dumps(releases)
+    assert len(payload.encode("utf-8")) > at.MAX_OUTPUT_BYTES
+
+    fake_sec = _join("s3", "cR", "3t", "99")
+    big_err = _join("to", "ken=", fake_sec, " ", "e" * (at.MAX_ERROR_BYTES + 2000))
+
+    rc, out, err = at.run_command_with_timeout(
+        lambda _cmd: (0, payload, big_err), ["gh", "api", "repos/o/r/releases?per_page=100"], timeout=60
+    )
+    assert rc == 0
+    assert out == payload
+    assert json.loads(out) == releases
+    assert fake_sec not in err
+    assert "[REDACTED]" in err
+    assert len(err.encode("utf-8")) <= at.MAX_ERROR_BYTES
+    assert err.endswith(at._TRUNCATION_SUFFIX)
+
+    rc_cap, out_cap, _err_cap = at.run_command_with_timeout(
+        lambda _cmd: (0, payload, ""),
+        ["gh", "api", "repos/o/r/releases?per_page=100"],
+        timeout=60,
+        max_stdout_bytes=at.MAX_OUTPUT_BYTES,
+    )
+    assert rc_cap == 0
+    assert len(out_cap.encode("utf-8")) <= at.MAX_OUTPUT_BYTES
+    assert out_cap.endswith(at._TRUNCATION_SUFFIX)
+
+    multi = "a" + ("\U0001f4f1" * 100)
+    rc_utf8, out_utf8, _err_utf8 = at.run_command_with_timeout(
+        lambda _cmd: (0, multi, ""), ["adb", "shell", "echo"], timeout=5, max_stdout_bytes=64
+    )
+    assert rc_utf8 == 0
+    assert len(out_utf8.encode("utf-8")) <= 64
+    assert out_utf8.endswith(at._TRUNCATION_SUFFIX)
+    assert "\ufffd" not in out_utf8
 
 
 def test_truncate_utf8_non_splitting():
@@ -531,6 +588,26 @@ def test_sanitize_userinfo_headers_auth_cli_and_kv():
         "{token=${SECRET}} token=${API_TOKEN};next token=[REDACTED]]",
         '["token=${SECRET}"]',
     ):
+        assert _assert_idempotent(keep) == keep
+
+
+def test_sanitize_suffixed_pair_secret_keys():
+    sec = _join("s3", "cR", "3t", "99")
+    for sample, expected in (
+        (_join("api_", "key_v2=", sec), "api_key_v2=[REDACTED]"),
+        (_join("private_", "key_data=", sec), "private_key_data=[REDACTED]"),
+        (_join("session_", "id_v2=", sec), "session_id_v2=[REDACTED]"),
+        (_join('{"apiKey', 'V2": "', sec, '"}'), '{"apiKeyV2": "[REDACTED]"}'),
+        (_join("MY_AUTH_", "KEY_ROTATED=", sec), "MY_AUTH_KEY_ROTATED=[REDACTED]"),
+        (_join("client_", "secret_hash: ", sec), "client_secret_hash: [REDACTED]"),
+        (_join("access_", "key_backup=", sec), "access_key_backup=[REDACTED]"),
+        (_join("encryption_", "key_new=", sec), "encryption_key_new=[REDACTED]"),
+        (_join("signing_", "key_2026=", sec), "signing_key_2026=[REDACTED]"),
+    ):
+        out = _assert_idempotent(sample)
+        assert sec not in out, (sample, out)
+        assert out == expected, (sample, out, expected)
+    for keep in ("ovh_app_id=42", "max_tokens=512", "app_version=2"):
         assert _assert_idempotent(keep) == keep
 
 

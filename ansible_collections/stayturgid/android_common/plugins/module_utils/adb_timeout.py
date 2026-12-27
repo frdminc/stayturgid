@@ -161,7 +161,7 @@ def _is_secret_key(key):
     return (
         joined in _SECRET_KEY_FULL
         or any(p in _SECRET_KEY_TOKENS for p in parts)
-        or (len(parts) >= 2 and (parts[-2], parts[-1]) in _SECRET_KEY_PAIRS)
+        or any(pair in _SECRET_KEY_PAIRS for pair in zip(parts, parts[1:]))
     )
 
 
@@ -178,11 +178,23 @@ def _validate_timeout(timeout):
         raise ValueError("timeout must be a positive finite number, not bool")
     if not isinstance(timeout, (int, float)):
         raise TypeError("timeout must be an int or float, got %s" % type(timeout).__name__)
-    if not math.isfinite(timeout) or timeout <= 0:
+    if (isinstance(timeout, float) and not math.isfinite(timeout)) or timeout <= 0:
         raise ValueError("timeout must be a positive finite number, got %r" % (timeout,))
     if timeout > MAX_TIMEOUT_SECONDS:
         raise ValueError("timeout exceeds maximum of %ds: %r" % (MAX_TIMEOUT_SECONDS, timeout))
     return int(math.ceil(timeout))
+
+
+def _validate_max_stdout_bytes(max_stdout_bytes):
+    if max_stdout_bytes is None:
+        return None
+    if isinstance(max_stdout_bytes, bool):
+        raise ValueError("max_stdout_bytes must be a positive int or None, not bool")
+    if not isinstance(max_stdout_bytes, int):
+        raise TypeError("max_stdout_bytes must be an int or None, got %s" % type(max_stdout_bytes).__name__)
+    if max_stdout_bytes <= 0:
+        raise ValueError("max_stdout_bytes must be a positive int, got %r" % (max_stdout_bytes,))
+    return max_stdout_bytes
 
 
 def _validate_cmd(cmd):
@@ -624,13 +636,24 @@ def resolve_timeout_bin(get_bin_path_fn=None):
 
 
 def run_command_with_timeout(
-    run_command_fn, cmd, timeout=DEFAULT_FAST_TIMEOUT, get_bin_path_fn=None, what="ADB command"
+    run_command_fn,
+    cmd,
+    timeout=DEFAULT_FAST_TIMEOUT,
+    get_bin_path_fn=None,
+    what="ADB command",
+    max_stdout_bytes: int | None = None,
 ):
     """Execute cmd via run_command_fn, prefixing with `timeout <seconds>` if available.
 
     Handles returncode 124 (coreutils timeout command timeout) by returning
     rc=124 and appending an explicit error message to stderr. ``what`` is the
     noun in that sentence so a download is not reported as an ADB failure.
+
+    ``max_stdout_bytes`` defaults to ``None``, preserving complete stdout for
+    structured-data callers (such as JSON parsing). Pass a positive ``int``
+    (for example ``MAX_OUTPUT_BYTES``) to truncate stdout cleanly on a UTF-8
+    boundary with a trailing marker. Stderr is always sanitized and bounded to
+    ``MAX_ERROR_BYTES``.
     """
     if not callable(run_command_fn):
         raise TypeError("run_command_fn must be callable")
@@ -638,6 +661,7 @@ def run_command_with_timeout(
     exec_cmd = list(validated_cmd)
     timeout_secs = _validate_timeout(timeout)
     clean_what = _validate_what(what)
+    stdout_limit = _validate_max_stdout_bytes(max_stdout_bytes)
     timeout_bin = resolve_timeout_bin(get_bin_path_fn=get_bin_path_fn)
 
     if timeout_bin and exec_cmd[0] != timeout_bin:
@@ -647,7 +671,10 @@ def run_command_with_timeout(
     if isinstance(rc, bool) or not isinstance(rc, int):
         raise ValueError("run_command_fn returned non-integer rc: %r" % (rc,))
 
-    safe_out = _truncate_utf8(out, MAX_OUTPUT_BYTES)
+    if stdout_limit is None:
+        safe_out = _SURROGATE_RE.sub("", _to_text(out))
+    else:
+        safe_out = _truncate_utf8(out, stdout_limit)
     safe_err = _sanitize_diagnostic(err)
 
     if rc == 124:
