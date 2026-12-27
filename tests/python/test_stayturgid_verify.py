@@ -526,6 +526,165 @@ def test_open_parent_dir_allows_root_os_symlink_at_idx_zero(monkeypatch: pytest.
         sv._open_parent_dir_no_symlink("/opt/var/file.txt")
 
 
+def test_open_parent_dir_traverses_execute_only_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.geteuid() == 0 or not hasattr(os, "O_PATH"):
+        pytest.skip("requires non-root user and os.O_PATH")
+
+    # Mode 0o111 simulates Android /data (0771) for an unprivileged caller while owning the dir in tests.
+    exec_only = tmp_path / "exec_only"
+    prefix = exec_only / "usr"
+    apt_dir = prefix / "etc" / "apt"
+    ssh_dir = prefix / "etc" / "ssh"
+    stg = exec_only / "stg"
+    run_dir = stg / "run"
+    logs_dir = stg / "logs"
+    real_dir = exec_only / "real_dir"
+    for d in (apt_dir, ssh_dir, run_dir, logs_dir, real_dir):
+        d.mkdir(parents=True)
+
+    sources = apt_dir / "sources.list"
+    sources.write_text("deb https://packages-cf.termux.dev/ stable main\n", encoding="utf-8")
+    sshd_cfg = ssh_dir / "sshd_config"
+    sshd_cfg.write_text("PerSourcePenalties no\n", encoding="utf-8")
+    pidfile = run_dir / "bootloop.pid"
+    pidfile.write_text("4242\n", encoding="utf-8")
+    repair_log = logs_dir / "repair.log"
+    repair_log.write_text("ok\n", encoding="utf-8")
+    real_file = real_dir / "data.txt"
+    real_file.write_bytes(b"payload")
+    link_dir = exec_only / "link_dir"
+    link_dir.symlink_to(real_dir)
+
+    monkeypatch.setattr(sv, "TERMUX_PREFIX", str(prefix))
+    monkeypatch.setattr(sv, "STG", str(stg))
+    monkeypatch.setattr(sv, "_run", lambda cmd, **kw: (0, "", ""))
+
+    os.chmod(exec_only, 0o111)
+    try:
+        ro_flags = (
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        )
+        with pytest.raises(PermissionError):
+            fd = os.open(str(exec_only), ro_flags)
+            os.close(fd)
+
+        assert sv._read_file_text(str(real_file), max_bytes=64) == "payload"
+        assert sv._file_hash(str(real_file)) == hashlib.sha256(b"payload").hexdigest()
+        assert sv._lstat_regular_mtime(str(repair_log)) > 0
+
+        ok_boot, _ = sv.check_bootloop()
+        ok_repair, _ = sv.check_repair_log()
+        ok_mirror, _ = sv.check_mirror()
+        ok_sshd, _ = sv.check_sshd_config()
+        assert ok_boot is True
+        assert ok_repair is True
+        assert ok_mirror is True
+        assert ok_sshd is True
+
+        with pytest.raises(ValueError, match="symlink not allowed"):
+            sv._read_file_bytes(str(link_dir / "data.txt"), max_bytes=64)
+        with pytest.raises(ValueError, match="symlink not allowed"):
+            sv._lstat_regular_mtime(str(link_dir / "data.txt"))
+    finally:
+        os.chmod(exec_only, 0o755)
+
+
+def test_open_parent_dir_prefers_o_path_and_falls_back_to_o_rdonly(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int, int | None]] = []
+    next_fd = [200]
+
+    def _fake_open(path: str, flags: int, dir_fd: int | None = None) -> int:
+        calls.append((path, flags, dir_fd))
+        fd = next_fd[0]
+        next_fd[0] += 1
+        return fd
+
+    monkeypatch.setattr(os, "open", _fake_open)
+    monkeypatch.setattr(os, "close", lambda fd: None)
+
+    o_path = 0x200000
+    monkeypatch.setattr(os, "O_PATH", o_path, raising=False)
+    fd, name = sv._open_parent_dir_no_symlink("/data/data/com.termux/files/home/file.txt")
+    assert name == "file.txt" and fd >= 200
+    assert calls
+    assert all((f & o_path) and (f & getattr(os, "O_NOFOLLOW", 0)) for _, f, _ in calls)
+
+    calls.clear()
+    monkeypatch.delattr(os, "O_PATH", raising=False)
+    fd2, name2 = sv._open_parent_dir_no_symlink("/data/data/com.termux/files/home/file.txt")
+    assert name2 == "file.txt" and fd2 >= 200
+    assert calls
+    assert all((f & os.O_ACCMODE) == os.O_RDONLY and (f & getattr(os, "O_NOFOLLOW", 0)) for _, f, _ in calls)
+
+
+def test_sdcard_root_symlink_alias_and_watchdog_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeStat:
+        def __init__(self, mode: int, uid: int, mtime: float = 0.0) -> None:
+            self.st_mode = mode
+            self.st_uid = uid
+            self.st_mtime = mtime
+
+    calls: list[tuple[str, int, int | None]] = []
+    next_fd = [300]
+    link_uid = [0]
+    symlink_parts: set[str] = {"sdcard"}
+    leaf_mode = [stat.S_IFREG | 0o644]
+    leaf_mtime = [time.time()]
+
+    def _fake_open(path: str, flags: int, dir_fd: int | None = None) -> int:
+        calls.append((path, flags, dir_fd))
+        if path in symlink_parts and (flags & getattr(os, "O_NOFOLLOW", 0)):
+            # Matches Linux O_PATH | O_DIRECTORY | O_NOFOLLOW behavior on symlinks.
+            raise OSError(errno.ENOTDIR, "not a directory")
+        fd = next_fd[0]
+        next_fd[0] += 1
+        return fd
+
+    def _fake_lstat(path: str, dir_fd: int | None = None) -> _FakeStat:
+        if path in symlink_parts:
+            return _FakeStat(stat.S_IFLNK | 0o777, link_uid[0])
+        if path == "watchdog.log":
+            return _FakeStat(leaf_mode[0], 1000, leaf_mtime[0])
+        return _FakeStat(stat.S_IFDIR | 0o755, 1000)
+
+    monkeypatch.setattr(os, "open", _fake_open)
+    monkeypatch.setattr(os, "close", lambda fd: None)
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    monkeypatch.setattr(sv, "STG", str(tmp_path / "missing-stg"))
+
+    # Root-owned /sdcard symlink at idx == 0 is allowed, while descendants keep O_NOFOLLOW.
+    ok, detail = sv.check_watchdog()
+    assert ok is True and "fresh" in detail
+    assert any(p == "sdcard" and not (f & getattr(os, "O_NOFOLLOW", 0)) for p, f, _ in calls)
+    assert all(f & getattr(os, "O_NOFOLLOW", 0) for p, f, _ in calls if p in ("stayturgid", "logs"))
+
+    # Non-root /sdcard symlink is rejected.
+    link_uid[0] = 1000
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        sv._open_parent_dir_no_symlink("/sdcard/stayturgid/logs/watchdog.log")
+
+    # Root-owned sdcard symlink below root (idx > 0) is rejected.
+    link_uid[0] = 0
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        sv._open_parent_dir_no_symlink("/opt/sdcard/stayturgid/logs/watchdog.log")
+
+    # Unexpected root-owned symlink name is rejected.
+    symlink_parts.add("evil")
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        sv._open_parent_dir_no_symlink("/evil/stayturgid/logs/watchdog.log")
+
+    # Symlinked subdirectory beneath /sdcard is rejected in check_watchdog().
+    symlink_parts.add("logs")
+    ok_sub, detail_sub = sv.check_watchdog()
+    assert ok_sub is False and "stale or missing" in detail_sub
+
+    # Symlinked watchdog.log beneath /sdcard is rejected in check_watchdog().
+    symlink_parts.remove("logs")
+    leaf_mode[0] = stat.S_IFLNK | 0o777
+    ok_leaf, detail_leaf = sv.check_watchdog()
+    assert ok_leaf is False and "stale or missing" in detail_leaf
+
+
 def test_reap_process_group_polls_killpg_after_leader_exits(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[str, int]] = []
     alive_checks = [0]

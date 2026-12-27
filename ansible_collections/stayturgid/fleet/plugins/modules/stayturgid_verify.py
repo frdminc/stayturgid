@@ -101,7 +101,7 @@ _READ_CHUNK_BYTES = 65536
 _KILL_GRACE_SEC = 0.25
 _KILL_WAIT_SEC = 1.0
 _WAIT_SLICE_SEC = 0.02
-_ROOT_OS_SYMLINKS = frozenset(("var", "tmp", "etc"))
+_ROOT_OS_SYMLINKS = frozenset(("var", "tmp", "etc", "sdcard"))
 
 ALL_CHECKS = [
     "sshd",
@@ -295,7 +295,10 @@ def _open_parent_dir_no_symlink(path):
     if not name or name in (".", ".."):
         raise ValueError("path must refer to a file")
     parent = os.path.dirname(path)
-    base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    # Prefer O_PATH where available so execute-only ancestors (e.g. Android /data mode 0771)
+    # can be traversed without directory read permission.
+    dir_mode = getattr(os, "O_PATH", 0) or os.O_RDONLY
+    base_flags = dir_mode | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     dir_flags = base_flags | getattr(os, "O_NOFOLLOW", 0)
     eloop_errnos = (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP))
     symlink_dir_errnos = eloop_errnos + (errno.ENOTDIR,)
@@ -313,6 +316,7 @@ def _open_parent_dir_no_symlink(path):
                         link_st = None
                     if link_st is not None and stat.S_ISLNK(link_st.st_mode):
                         # On macOS, /var, /tmp, and /etc are root-owned OS symlinks to private/*.
+                        # On Android, /sdcard is the root-owned shared-storage symlink alias.
                         if idx == 0 and part in _ROOT_OS_SYMLINKS and link_st.st_uid == 0:
                             next_fd = os.open(part, base_flags, dir_fd=cur_fd)
                         else:
