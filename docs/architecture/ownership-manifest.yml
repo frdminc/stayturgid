@@ -353,7 +353,7 @@
   note: "ADR 006 moved peer-start into the native agent (push model); stayturgid_peer_bootstrap.py (the dropped pull model) is still deployed."
 
 - concern: cfengine
-  title: "CFEngine device policy, cf-runagent control template, cf-run wrapper and pinned Mac formula"
+  title: "CFEngine device policy, cf-runagent control template and cf-run wrapper"
   paths:
     - device/termux/cfengine/**
     - control/cfengine/**
@@ -361,7 +361,6 @@
     - control/bin/cf_run.py
     - ansible/roles/control_node/templates/cf-runagent.cf.j2
     - just/cfengine.just
-    - packaging/homebrew/**
   disposition: decision-needed
   decision: D3
   note: >-
