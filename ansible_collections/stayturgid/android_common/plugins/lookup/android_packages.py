@@ -86,6 +86,7 @@ _HOST_PORT_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?):([0-9
 _IPV4_LIKE_RE = re.compile(r"^[0-9.]+$")
 _SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$")
 _BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[1-9]|\(\?P=")
+_PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*")
 
 
 def _has_forbidden_chars(value: str) -> bool:
@@ -445,6 +446,37 @@ def _coerce_output(value: Any, label: str) -> str:
     return text
 
 
+def _is_package_list_cmd(cmd: Sequence[str]) -> bool:
+    args = cmd[2:] if len(cmd) >= 3 and _is_timeout_bin(cmd[0]) else cmd
+    return len(args) == 5 and args[1] == "-s" and args[3] == "shell" and args[4] == _EXPECTED_SHELL_CMD
+
+
+def _validate_package_name(name: str) -> str:
+    if not _PACKAGE_NAME_RE.fullmatch(name):
+        raise AnsibleError("android_packages lookup received invalid package identifier")
+    return name
+
+
+def _normalize_success_stdout(cmd: Sequence[str], out_text: str) -> str:
+    """Preserve valid package-list stdout verbatim while sanitizing non-package lines."""
+    if not _is_package_list_cmd(cmd):
+        return _sanitize_diagnostic(out_text, max_len=_MAX_DIAG_LEN, preserve_newlines=True)
+    out_lines: list[str] = []
+    for part in out_text.split("\n"):
+        has_cr = part.endswith("\r")
+        body = part[:-1] if has_cr else part
+        stripped = body.strip()
+        if not stripped:
+            out_lines.append(part)
+        elif stripped.startswith("package:"):
+            _validate_package_name(stripped.split(":", 1)[1])
+            out_lines.append(part)
+        else:
+            cleaned = _sanitize_diagnostic(body, max_len=_MAX_DIAG_LEN, preserve_newlines=False)
+            out_lines.append(cleaned + ("\r" if has_cr else ""))
+    return "\n".join(out_lines)
+
+
 def _raw_run_command(cmd: Sequence[str]) -> tuple[int, str, str]:
     validated_cmd, py_timeout = _validate_cmd(cmd)
     target = _target_from_cmd(validated_cmd)
@@ -487,7 +519,7 @@ def _raw_run_command(cmd: Sequence[str]) -> tuple[int, str, str]:
         if rc != 0:
             safe_out = _sanitize_diagnostic(out_text, max_len=_MAX_DIAG_LEN)
         else:
-            safe_out = _sanitize_diagnostic(out_text, max_len=None, preserve_newlines=True)
+            safe_out = _normalize_success_stdout(validated_cmd, out_text)
         return rc, safe_out, safe_err
     finally:
         sys.stderr.write("🟢📱🟢 FREE — %s — control-node adb query complete\n" % target)
@@ -517,11 +549,13 @@ def _run_command(cmd: Sequence[str]) -> tuple[int, str, str]:
         raise AnsibleError("android_packages lookup command execution failed: %s" % _sanitize_diagnostic(str(exc)))
     if not isinstance(rc, int) or isinstance(rc, bool):
         raise AnsibleError("android_packages lookup received invalid return code")
-    safe_err = _sanitize_diagnostic(err, max_len=_MAX_DIAG_LEN)
+    out_text = _coerce_output(out, "stdout")
+    err_text = _coerce_output(err, "stderr")
+    safe_err = _sanitize_diagnostic(err_text, max_len=_MAX_DIAG_LEN)
     if rc != 0:
-        safe_out = _sanitize_diagnostic(out, max_len=_MAX_DIAG_LEN)
+        safe_out = _sanitize_diagnostic(out_text, max_len=_MAX_DIAG_LEN)
     else:
-        safe_out = _sanitize_diagnostic(out, max_len=None, preserve_newlines=True)
+        safe_out = _normalize_success_stdout(validated_cmd, out_text)
     return rc, safe_out, safe_err
 
 
@@ -575,4 +609,6 @@ class LookupModule(LookupBase):
             raise AnsibleError("android_packages lookup failed: %s" % _sanitize_diagnostic(str(exc)))
         if not isinstance(result, list) or not all(isinstance(item, str) for item in result):
             raise AnsibleError("android_packages lookup returned an invalid package list")
+        for item in result:
+            _validate_package_name(item)
         return result

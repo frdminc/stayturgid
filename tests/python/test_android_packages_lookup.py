@@ -479,6 +479,93 @@ def test_raw_run_command_guards_errors_and_invalid_outputs(monkeypatch: pytest.M
         mod._run_command(cmd)
 
 
+def test_success_stdout_preserves_token_like_package_names_and_validates_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exit-0 package-list stdout must not be mutated by diag_redact (PR #492)."""
+    pkg = _join("com.example.", "hf_", "abcdefghijklmnopqrst")
+    probe_val = _join("StdErr", "Tok", "4455")
+    cmd = ["adb", "-s", "SERIAL123", "shell", "pm list packages --user 0"]
+    raw_out = f"package:{pkg}\npackage:android\r\n"
+    raw_err = _join("Bea", "rer ", probe_val)
+
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda c, **kw: _FakePopen(c, rc=0, out=raw_out, err=raw_err, **kw))
+
+    rc_raw, out_raw, err_raw = mod._raw_run_command(cmd)
+    assert rc_raw == 0
+    assert out_raw == raw_out
+    assert TAG not in out_raw
+    assert probe_val not in err_raw
+    assert TAG in err_raw
+
+    rc_wrap, out_wrap, err_wrap = mod._run_command(cmd)
+    assert rc_wrap == 0
+    assert out_wrap == raw_out
+    assert TAG not in out_wrap
+    assert probe_val not in err_wrap
+    assert TAG in err_wrap
+
+    lm = _make_lookup()
+    assert lm.run(["SERIAL123"]) == [pkg, "android"]
+    assert lm.run(["SERIAL123", r"^com\.example\.hf_abcdefghijklmnopqrst$"]) == [pkg]
+
+    # Non-zero exit still redacts stdout.
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda c, **kw: _FakePopen(c, rc=1, out=raw_out, err=raw_err, **kw))
+    rc_fail, out_fail, err_fail = mod._raw_run_command(cmd)
+    assert rc_fail == 1
+    assert pkg not in out_fail
+    assert TAG in out_fail
+    assert probe_val not in err_fail
+
+    # Non-package lines on rc==0 are sanitized while valid package lines stay verbatim.
+    mixed = f"package:{pkg}\n" + _join("tok", "en=", probe_val) + "\n"
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda c, **kw: _FakePopen(c, rc=0, out=mixed, err="", **kw))
+    rc_mix, out_mix, _ = mod._run_command(cmd)
+    assert rc_mix == 0
+    assert f"package:{pkg}\n" in out_mix
+    assert probe_val not in out_mix
+    assert TAG in out_mix
+
+    # Malformed package lines fail closed on rc==0 without leaking their contents.
+    for bad_out in (
+        f"package:com.example.{TAG}\n",
+        "package:com.example.bad\x1b[31m\n",
+        "package:com.example.bad;id\n",
+        _join("package:tok", "en=", probe_val, "\n"),
+        "package:\n",
+        _join("package:com.example.app\r", "Bea", "rer ", probe_val, "\n"),
+    ):
+        monkeypatch.setattr(mod.subprocess, "Popen", lambda c, _o=bad_out, **kw: _FakePopen(c, rc=0, out=_o, **kw))
+        with pytest.raises(AnsibleError) as exc_info:
+            mod._raw_run_command(cmd)
+        assert probe_val not in str(exc_info.value)
+
+    # Large valid package lists (> diag_redact 64 KiB cap) are preserved untruncated.
+    large_pkgs = "\n".join(f"package:com.example.pkg_{i:05d}" for i in range(2500)) + "\n"
+    assert len(large_pkgs) > 65_536
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda c, **kw: _FakePopen(c, rc=0, out=large_pkgs, **kw))
+    rc_big, out_big, _ = mod._run_command(cmd)
+    assert rc_big == 0
+    assert out_big == large_pkgs
+
+    # adb connect stdout on rc==0 is still sanitized.
+    connect_cmd = ["adb", "connect", "192.0.2.9:5555"]
+    monkeypatch.setattr(
+        mod.subprocess,
+        "Popen",
+        lambda c, **kw: _FakePopen(c, rc=0, out=_join("connected ", "Bea", "rer ", probe_val, "\n"), **kw),
+    )
+    rc_conn, out_conn, _ = mod._run_command(connect_cmd)
+    assert rc_conn == 0
+    assert probe_val not in out_conn
+    assert TAG in out_conn
+
+    # Defense in depth: LookupModule.run rejects invalid package names returned by packages_matching.
+    monkeypatch.setattr(mod, "packages_matching", lambda *_a, **_kw: [f"com.example.{TAG}"])
+    with pytest.raises(AnsibleError):
+        lm.run(["SERIAL123"])
+
+
 def test_reap_handles_permission_error_and_process_lookup_error(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = _FakePopen(["adb"], pid=60606, rc=None)
     calls: list[int] = []
