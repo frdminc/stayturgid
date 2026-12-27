@@ -76,6 +76,7 @@ import re
 import signal
 import stat
 import subprocess
+import time
 import unicodedata
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -120,6 +121,9 @@ _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _SHELL_META_CHARS = frozenset(";|&$`()<>\\'\"!*?{}[]~#%^=\t\n\r")
 
 _DEVICE_STANDARD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$")
+_DEVICE_MDNS_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?: [A-Za-z0-9._-]+)*(?: \([1-9][0-9]*\))?\._adb-tls-(?:connect|pairing)\._tcp\.?$"
+)
 _DEVICE_IPV6_ENDPOINT_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\]:([1-9][0-9]{0,4})$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _PURPOSE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,126}[A-Za-z0-9._-])?$")
@@ -155,12 +159,16 @@ def _validate_device(value: Any) -> str:
         raise ValueError("device exceeds maximum length (%d)" % _MAX_DEVICE_LEN)
     if _has_unsafe_control_or_format(value):
         raise ValueError("device contains unsafe control or format characters")
-    if value != value.strip() or any(ch.isspace() for ch in value):
-        raise ValueError("device must not contain whitespace")
+    if value != value.strip():
+        raise ValueError("device must not contain leading or trailing whitespace")
     if value.startswith("-"):
         raise ValueError("device must not start with '-'")
     if ".." in value:
         raise ValueError("device must not contain '..'")
+    if _DEVICE_MDNS_RE.fullmatch(value) is not None:
+        return value
+    if any(ch.isspace() for ch in value):
+        raise ValueError("device must not contain whitespace")
 
     ipv6_match = _DEVICE_IPV6_ENDPOINT_RE.fullmatch(value)
     if ipv6_match is not None:
@@ -357,16 +365,37 @@ def _resolve_hermes_ping(environ: Mapping[str, str] | None = None) -> str | None
 
 def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_s: float = _KILL_GRACE_S) -> None:
     pid = getattr(proc, "pid", None)
-    if type(pid) is int and pid > 1:
+    if type(pid) is int and pid > 1 and hasattr(os, "killpg") and (not hasattr(os, "getpgrp") or pid != os.getpgrp()):
         try:
             os.killpg(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        try:
-            proc.wait(timeout=grace_s)
+        except ProcessLookupError:
+            try:
+                proc.wait(timeout=grace_s)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
             return
-        except subprocess.TimeoutExpired:
+        except (PermissionError, OSError):
             pass
+        deadline = time.monotonic() + max(0.0, grace_s)
+        while True:
+            try:
+                proc.poll()
+            except OSError:
+                pass
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                try:
+                    proc.wait(timeout=grace_s)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+                return
+            except (PermissionError, OSError):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(0.02, remaining))
         try:
             os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):

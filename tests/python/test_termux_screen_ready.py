@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import signal
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -116,6 +115,9 @@ def _run_main(
         "localhost:5555",
         "phone-01.tailnet.ts.net:5555",
         "adb-SERIAL123-abc._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
         "usb:1-2.3",
         "[fd7a:115c:a1e0::1]:5555",
         "[::1]:5555",
@@ -137,6 +139,13 @@ def test_validate_device_accepts_valid_targets(valid_device: str) -> None:
         " 100.1.2.3:5555",
         "100.1.2.3:5555 ",
         "dev 1",
+        " adb-SERIAL (2)._adb-tls-connect._tcp",
+        "adb-SERIAL (2)._adb-tls-connect._tcp ",
+        "Pixel 8  (2)._adb-tls-connect._tcp",
+        "Pixel 8 (0)._adb-tls-connect._tcp",
+        "Pixel 8 (2)._adb-tls-connect._tcp;id",
+        "adb-serial..bad (2)._adb-tls-connect._tcp",
+        "-adb-SERIAL (2)._adb-tls-connect._tcp",
         "-H",
         "--help",
         "-s",
@@ -625,24 +634,96 @@ def test_terminate_process_group_guards_killpg_against_unsafe_pids(
 
 def test_terminate_process_group_escalates_sigterm_to_sigkill_for_valid_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(mod.os, "getpgrp", lambda: 9999)
     monkeypatch.setattr(mod.os, "killpg", lambda p, s: killpg_calls.append((p, s)))
 
     class _StubbornProc:
         pid = 4242
+        polls = 0
         waits = 0
+
+        def poll(self) -> int | None:
+            self.polls += 1
+            return None
 
         def kill(self) -> None:
             raise AssertionError("proc.kill should not be called when pid > 1")
 
         def wait(self, timeout: float | None = None) -> int:
             self.waits += 1
-            if self.waits == 1:
-                raise subprocess.TimeoutExpired("hermes-ping", timeout or 1.0)
             return -signal.SIGKILL
 
     proc: Any = _StubbornProc()
     mod._terminate_process_group(proc, grace_s=0.01)
-    assert killpg_calls == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    assert killpg_calls[0] == (4242, signal.SIGTERM)
+    assert killpg_calls[-1] == (4242, signal.SIGKILL)
+    assert all(sig == 0 for _, sig in killpg_calls[1:-1])
+    assert len(killpg_calls) >= 3
+    assert proc.polls >= 1
+    assert proc.waits == 1
+
+
+def test_terminate_process_group_early_leader_exit_and_own_pgrp_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Own process group is never signaled via killpg.
+    own_pgrp = 7777
+    killpg_calls: list[tuple[int, int]] = []
+    killed = {"fallback": False, "waited": False}
+    monkeypatch.setattr(mod.os, "getpgrp", lambda: own_pgrp)
+    monkeypatch.setattr(mod.os, "killpg", lambda p, s: killpg_calls.append((p, s)))
+
+    class _OwnPgrpProc:
+        pid = own_pgrp
+
+        def kill(self) -> None:
+            killed["fallback"] = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            killed["waited"] = True
+            return 0
+
+    own_proc: Any = _OwnPgrpProc()
+    mod._terminate_process_group(own_proc, grace_s=0.01)
+    assert killpg_calls == []
+    assert killed == {"fallback": True, "waited": True}
+
+    # 2. Leader exits early (poll() == 0) while a descendant keeps killpg(pid, 0) alive -> SIGKILL fires.
+    desc_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(mod.os, "killpg", lambda p, s: desc_calls.append((p, s)))
+
+    class _EarlyLeaderSurvivingGroup:
+        pid = 5555
+        polls = 0
+        waits = 0
+
+        def poll(self) -> int:
+            self.polls += 1
+            return 0
+
+        def kill(self) -> None:
+            raise AssertionError("proc.kill should not be called")
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits += 1
+            return 0
+
+    surviving: Any = _EarlyLeaderSurvivingGroup()
+    mod._terminate_process_group(surviving, grace_s=0.01)
+    assert desc_calls[0] == (5555, signal.SIGTERM)
+    assert desc_calls[-1] == (5555, signal.SIGKILL)
+    assert surviving.polls >= 1 and surviving.waits == 1
+
+    # 3. Group disappears cleanly during polling -> no SIGKILL sent.
+    clean_calls: list[tuple[int, int]] = []
+
+    def _vanishing_killpg(p: int, s: int) -> None:
+        clean_calls.append((p, s))
+        if s == 0:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(mod.os, "killpg", _vanishing_killpg)
+    vanishing: Any = _EarlyLeaderSurvivingGroup()
+    mod._terminate_process_group(vanishing, grace_s=0.05)
+    assert clean_calls == [(5555, signal.SIGTERM), (5555, 0)]
 
 
 # ---------------------------------------------------------------------------
