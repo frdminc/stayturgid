@@ -221,6 +221,7 @@ def test_validation_rejects_subclasses_and_invalid_types() -> None:
         "http://127.0.0.1:5080/api path",
         "http://-bad.example/api",
         "http://[fe80::1%25eth0]:5080/api",
+        "http://[::1",
         "http:///no-host",
     ],
 )
@@ -706,6 +707,106 @@ def test_post_batch_rejects_oversized_response_and_nan_payload(monkeypatch: pyte
 
     with pytest.raises(mod.ReingestInputError):
         mod._post_batch("http://127.0.0.1:5080/api", "u", "p", [{"x": math.nan}])
+
+
+def test_main_malformed_ipv6_uri_returns_2(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = mod.main(["--dry-run", "--uri", "http://[::1"])
+    assert rc == 2
+    assert "URI is invalid" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        http.client.IncompleteRead(b"partial"),
+        OSError("connection reset"),
+        TimeoutError("read timed out"),
+        urllib.error.URLError(_join("http://", "alice", ":", "leakpw", "@bad.local")),
+    ],
+)
+def test_post_batch_does_not_retry_after_2xx_body_read_error(
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+) -> None:
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    class _FakeResp:
+        status = 200
+
+        def read(self, amt: int = -1) -> bytes:
+            raise exc
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _FakeOpener:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def open(self, req: object, timeout: float = 0.0) -> _FakeResp:
+            self.calls += 1
+            return _FakeResp()
+
+    opener = _FakeOpener()
+    monkeypatch.setattr(mod, "_build_opener", lambda: opener)
+    with pytest.raises(SystemExit) as excinfo:
+        mod._post_batch("http://127.0.0.1:5080/api", "u", "p", [{"ok": 1}], timeout=5.0, max_attempts=5)
+    assert opener.calls == 1
+    msg = str(excinfo.value)
+    assert "response read failed after HTTP 200" in msg
+    assert "leakpw" not in msg
+
+
+def test_main_flushes_batches_by_encoded_byte_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = [{"ts": f"2026-07-2{i}T00:00:00Z", "m": "🔋"} for i in range(3)]
+    row_len = len(json.dumps(rows[0], allow_nan=False).encode("utf-8"))
+    # Exact encoded size of 2 rows is "[" + row + ", " + row + "]".
+    two_row_bytes = 2 + row_len + 2 + row_len
+    p = tmp_path / "bytes.jsonl"
+    p.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in rows) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "BATCH", 50)
+    monkeypatch.setenv(_join("OPENOBSERVE_ROOT_", "EMAIL"), _join("ops", "@", "example", ".com"))
+    monkeypatch.setenv(_join("OPENOBSERVE_ROOT_", "PASS", "WORD"), _join("pw", "-", "test"))
+
+    posted: list[list[dict[str, object]]] = []
+
+    def _capture(_uri: str, _user: str, _password: str, batch: list[dict[str, object]]) -> None:
+        assert len(json.dumps(batch, allow_nan=False).encode("utf-8")) <= mod.MAX_BATCH_BYTES
+        posted.append(list(batch))
+
+    orig_post_batch = mod._post_batch
+    monkeypatch.setattr(mod, "_post_batch", _capture)
+
+    # Exact fit for 2 rows -> batches [2, 1].
+    monkeypatch.setattr(mod, "MAX_BATCH_BYTES", two_row_bytes)
+    assert mod.main(["--file", str(p), "--uri", "http://127.0.0.1:5080/api"]) == 0
+    assert [len(b) for b in posted] == [2, 1]
+    assert "posted=3 skipped_corrupt=0" in capsys.readouterr().out
+
+    # 1 byte shy of 2 rows -> batches [1, 1, 1].
+    posted.clear()
+    monkeypatch.setattr(mod, "MAX_BATCH_BYTES", two_row_bytes - 1)
+    assert mod.main(["--file", str(p), "--uri", "http://127.0.0.1:5080/api"]) == 0
+    assert [len(b) for b in posted] == [1, 1, 1]
+    assert "posted=3 skipped_corrupt=0" in capsys.readouterr().out
+
+    # Single row alone exceeding MAX_BATCH_BYTES fails consistently in dry-run and live mode.
+    single_row_bytes = 2 + row_len
+    monkeypatch.setattr(mod, "MAX_BATCH_BYTES", single_row_bytes - 1)
+    assert mod.main(["--file", str(p), "--uri", "http://127.0.0.1:5080/api", "--dry-run"]) == 2
+    assert "exceeds" in capsys.readouterr().err
+
+    # Sender-level guard remains intact for direct callers.
+    monkeypatch.setattr(mod, "MAX_BATCH_BYTES", two_row_bytes - 1)
+    monkeypatch.setattr(mod, "_post_batch", orig_post_batch)
+    with pytest.raises(mod.ReingestInputError, match="exceeds"):
+        mod._post_batch("http://127.0.0.1:5080/api", "u", "p", [{"s": "x" * two_row_bytes}])
 
 
 def test_source_hygiene_and_py310_ast() -> None:

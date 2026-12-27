@@ -188,7 +188,10 @@ def _validate_uri(uri: object) -> str:
     lower = cleaned.lower()
     if not (lower.startswith("http://") or lower.startswith("https://")):
         raise ReingestInputError("URI scheme must be http or https")
-    parts = urllib.parse.urlsplit(cleaned)
+    try:
+        parts = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise ReingestInputError("URI is invalid") from exc
     if parts.scheme not in ("http", "https"):
         raise ReingestInputError("URI scheme must be http or https")
     if not parts.netloc:
@@ -801,7 +804,13 @@ def _post_batch(
             with opener.open(req, timeout=valid_timeout) as resp:
                 raw_status = getattr(resp, "status", None)
                 if type(raw_status) is int and 200 <= raw_status < 300:
-                    resp_body = resp.read(MAX_RESPONSE_BYTES + 1)
+                    try:
+                        resp_body = resp.read(MAX_RESPONSE_BYTES + 1)
+                    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                        raise SystemExit(
+                            f"OpenObserve response read failed after HTTP {raw_status}: "
+                            f"{_sanitize_diag(str(exc), max_len=MAX_DIAG_LEN)}"
+                        ) from None
                     if len(resp_body) > MAX_RESPONSE_BYTES:
                         raise SystemExit(f"OpenObserve response exceeded {MAX_RESPONSE_BYTES} bytes")
                     return
@@ -835,6 +844,13 @@ def _post_batch(
             if attempt < attempts:
                 time.sleep(min(MAX_BACKOFF_SECONDS, 2**attempt))
     raise SystemExit(f"gave up after {attempts} attempts: {last_err}")
+
+
+def _encoded_row_bytes(row: dict[str, object]) -> int:
+    try:
+        return len(json.dumps(row, allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise ReingestInputError(f"failed to encode batch JSON: {_sanitize_diag(exc, max_len=MAX_DIAG_LEN)}") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -886,6 +902,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     batch: list[dict[str, object]] = []
+    batch_bytes = 2  # "[]" array delimiters
     ok = 0
     skipped = 0
     try:
@@ -905,20 +922,28 @@ def main(argv: list[str] | None = None) -> int:
                     ev_ts_str = ev_ts if type(ev_ts) is str else ""
                     if ev_ts_str < since:
                         continue
+                row_bytes = _encoded_row_bytes(ev)
+                if 2 + row_bytes > MAX_BATCH_BYTES:
+                    raise ReingestInputError(f"encoded batch exceeds {MAX_BATCH_BYTES} bytes")
+                # Match json.dumps(batch, allow_nan=False) default separators=(", ", ": ").
+                if batch and batch_bytes + 2 + row_bytes > MAX_BATCH_BYTES:
+                    if not args.dry_run:
+                        _post_batch(uri, user, password, batch)
+                    ok += len(batch)
+                    batch = []
+                    batch_bytes = 2
+                batch_bytes = (batch_bytes + 2 + row_bytes) if batch else (2 + row_bytes)
                 batch.append(ev)
                 if len(batch) >= batch_size:
-                    if args.dry_run:
-                        ok += len(batch)
-                    else:
+                    if not args.dry_run:
                         _post_batch(uri, user, password, batch)
-                        ok += len(batch)
+                    ok += len(batch)
                     batch = []
+                    batch_bytes = 2
             if batch:
-                if args.dry_run:
-                    ok += len(batch)
-                else:
+                if not args.dry_run:
                     _post_batch(uri, user, password, batch)
-                    ok += len(batch)
+                ok += len(batch)
     except (ReingestInputError, OSError) as exc:
         print(_sanitize_diag(str(exc), max_len=MAX_DIAG_LEN), file=sys.stderr)
         return 2
