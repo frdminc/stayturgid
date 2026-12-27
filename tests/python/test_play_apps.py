@@ -9,7 +9,6 @@ import os
 import signal
 import stat
 import sys
-import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -17,11 +16,12 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MOD_DIR = REPO_ROOT / "ansible_collections" / "stayturgid" / "play" / "plugins" / "modules"
-if str(MOD_DIR) not in sys.path:
-    sys.path.insert(0, str(MOD_DIR))
 
-import play_apps as mod  # noqa: E402
+from ansible_collections.stayturgid.play.plugins.modules import play_apps as mod  # noqa: E402
+
+_DIAG_REDACT_PATH = (
+    REPO_ROOT / "ansible_collections" / "stayturgid" / "android_common" / "plugins" / "module_utils" / "diag_redact.py"
+)
 
 
 def _join(*parts: str) -> str:
@@ -84,203 +84,158 @@ def _run_module(mocker: Any, args: dict[str, Any], cmd_results: list[tuple[str, 
 
 
 # ---------------------------------------------------------------------------
-# Diagnostic sanitizer: coverage, idempotency, preservation, O(N) timing
+# Diagnostic sanitizer delegation (shared stayturgid.android_common.diag_redact)
 # ---------------------------------------------------------------------------
 
 
-def _sanitizer_cases() -> list[tuple[str, str, str]]:
-    tok = _join("Zz", "91", "Ab", "Cd", "Ef", "23", "Gh", "45")
-    usr = _join("al", "ice")
-    pwd = _join("p9", "X!", "k2", "Q")
-    pw_slash = _join("p9", "/", "k2")
-    xai_tok = _join("xa", "i-", "1234", "5678", "90ab", "cdef")
-    glpat_tok = _join("gl", "pat-", "1234", "5678", "90ab", "cdef")
-    ya29_tok = _join("ya", "29.", "1234", "5678", "90ab", "cdef")
-    hf_tok = _join("hf", "_", "1234", "5678", "90ab", "cdef")
-    npm_tok = _join("np", "m_", "1234", "5678", "90ab", "cdef")
-    disc_tok = _join("M", "a" * 24, ".", "b" * 6, ".", "c" * 28)
-    disc_o_tok = _join("O", "a" * 24, ".", "b" * 6, ".", "c" * 28)
-    disc_long_tok = _join("M", "a" * 24, ".", "b" * 6, ".", "c" * 43)
-    disc_mfa_tok = _join("mf", "a.", "a" * 40)
-    sk_live_tok = _join("sk", "_", "live", "_", "1234", "5678", "90ab", "cdef")
-    slk_hook = _join("https://", "hooks.slack.com", "/services/", "T00AA11BB", "/", "B00CC22DD", "/", "xyz987654321")
-    hawk_mac = _join("6R4r", "V5iE", "hawk", "Mac9")
-    pem_hdr = _join("-----BEG", "IN PRIV", "ATE KEY-----")
-    pem_end = _join("-----E", "ND PRIV", "ATE KEY-----")
-    pem_body = _join("QUJD", "REV", "GR0hJ")
+def test_sanitize_diagnostic_delegates_to_shared_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Path(mod._shared_sanitize_diagnostic.__code__.co_filename).resolve() == _DIAG_REDACT_PATH.resolve()
 
-    return [
-        ("ansi_c1_ctrl", _join("\x1b[31merr\x1b[0m\x9b2J\u200b\ud800\u2028\u2029\x00"), "\x1b"),
-        ("pem_block", _join(pem_hdr, "\n", pem_body, "\n", pem_end), pem_body),
-        ("bearer", _join("Authorization: ", "Bear", "er ", tok), tok),
-        ("basic", _join("Authorization: ", "Bas", "ic ", tok), tok),
-        ("digest", _join("Authorization: ", "Dig", "est ", 'username="', usr, '", nonce="', tok, '"'), tok),
-        ("st_hawk", _join("Authorization: ", "Ha", "wk ", 'id="', usr, '", mac="', hawk_mac, '"'), hawk_mac),
-        ("custom_auth", _join("Authorization: ", "Custom", "Scheme ", tok), tok),
-        ("auth_quoted", _join('Authorization: "', "Bear", "er ", tok, '"'), tok),
-        ("auth_quoted_key", _join('"Authorization": "', "Bear", "er ", tok, '"'), tok),
-        ("auth_json_esc", _join('\\"Authorization\\": \\"', "Bear", "er ", tok, '\\"'), tok),
-        ("cookie", _join("Cookie: ", "sid=", tok, "; theme=dark"), tok),
-        ("set_cookie", _join("Set-Cookie: ", "sid=", tok, "; HttpOnly"), tok),
-        ("x_api_key", _join("X-API-Key: ", tok), tok),
-        ("x_auth_token", _join("X-Auth-Token: ", tok), tok),
-        ("hdr_x_goog_key", _join("X-Goog-Api-", "Key: ", tok), tok),
-        ("hdr_api_key_sp", _join("API ", "Key: ", tok), tok),
-        ("hdr_api_key_multi_sp", _join("API  ", "Key: ", tok), tok),
-        ("yaml_secret", _join("sec", "ret: ", tok), tok),
-        ("yaml_pw", _join("pass", "word: ", pwd), pwd),
-        ("yaml_token", _join("to", "ken: ", tok), tok),
-        ("yaml_apikey", _join("api_", "key: ", tok), tok),
-        ("json_token", _join('{"to', 'ken": "', tok, '"}'), tok),
-        ("json_apikey", _join('{"api_', 'key": "', tok, '"}'), tok),
-        ("json_pw", _join('{"pass', 'word": "', pwd, '"}'), pwd),
-        ("json_secret", _join('{"sec', 'ret": "', tok, '"}'), tok),
-        ("json_secret_esc_nl", _join('{"a":"x\\nsec', "ret: ", tok, '"}'), tok),
-        ("standalone_bearer_json", _join('{"bear', 'er": "', tok, '"}'), tok),
-        ("standalone_bearer_esc_nl", _join('{"msg":"x\\nBear', "er ", tok, '"}'), tok),
-        ("standalone_bearer_nl", _join("Bear", "er\n", tok), tok),
-        ("q_key", _join("https://example.com/api?k", "ey=", tok), tok),
-        ("q_code", _join("https://example.com/cb?co", "de=", tok), tok),
-        ("q_code_amp", _join("https://example.com/cb?exit=1&co", "de=", tok), tok),
-        ("q_next_pct1", _join("https://example.com/l?next=%2Fcb%3Fco", "de%3D", tok), tok),
-        ("q_next_pct2", _join("https://example.com/l?next=%252Fcb%253Fto", "ken%253D", tok), tok),
-        ("uri_q_x_goog_sig", _join("https://storage.googleapis.com/b/o?X-Goog-Signa", "ture=", tok, "&x=1"), tok),
-        ("uri_q_otp", _join("https://example.com/verify?o", "tp=", tok, "&x=1"), tok),
-        ("uri_q_auth_code", _join("https://example.com/cb?auth_", "code=", tok, "&x=1"), tok),
-        ("uri_q_hmac", _join("https://example.com/hook?hm", "ac=", tok, "&x=1"), tok),
-        ("bare_q_enc_1", _join("to", "ken%3D", tok), tok),
-        ("slash_only_pw", _join("https://", usr, ":/", "@host.example/path"), usr),
-        ("empty_user_slash_pw", _join("https://", ":", pwd, "/", "@host.example/path"), pwd),
-        ("slash_in_pw", _join("https://", usr, ":", pw_slash, "@host.example/path"), pw_slash),
-        ("at_slash_bare", _join("https://", usr, "@", "/", "@host.example/path"), usr),
-        ("bare_u_p_host", _join(usr, ":", pwd, "@db.internal:5432"), pwd),
-        ("uri_proto_rel", _join("//", usr, ":", pwd, "@host.example/path"), pwd),
-        ("uri_bs_slash", _join("https:\\/\\/", usr, ":", pwd, "@host.example/path"), pwd),
-        ("uri_bs_slash_nested", _join("https://host.example\\/", usr, ":", pwd, "@other.example"), pwd),
-        ("uri_bs_dbl", _join("https:\\\\", usr, ":", pwd, "@host.example/path"), pwd),
-        ("enc_uri_pct1", _join("url=https%3A%2F%2F", usr, "%3A", pwd, "%40host.example%2Fp"), pwd),
-        ("enc_uri_pct2", _join("url=https%253A%252F%252F", usr, "%253A", pwd, "%2540host.example%252Fp"), pwd),
-        ("matrix_jsess", _join("https://example.com/app;jsession", "id=", tok), tok),
-        ("bare_pct23", _join("https://example.com/cb%23access_", "token%3D", tok), tok),
-        ("bare_pct2523", _join("https://example.com/cb%2523access_", "token%253D", tok), tok),
-        ("bare_q_acc_pct", _join("access_", "token%3D", tok), tok),
-        ("eq_dbl_slash_raw", _join("redirect=//", usr, ":", pwd, "@host.example"), pwd),
-        ("eq_dbl_slash_pct1", _join("redirect%3D%2F%2F", usr, "%3A", pwd, "%40host.example"), pwd),
-        ("pfx_xai", _join("err ", xai_tok), xai_tok),
-        ("pfx_glpat", _join("err ", glpat_tok), glpat_tok),
-        ("pfx_ya29", _join("err ", ya29_tok), ya29_tok),
-        ("pfx_hf", _join("err ", hf_tok), hf_tok),
-        ("pfx_npm", _join("err ", npm_tok), npm_tok),
-        ("pfx_discord", _join("err ", disc_tok), disc_tok),
-        ("pfx_discord_o", _join("err ", disc_o_tok), disc_o_tok[:10]),
-        ("pfx_discord_long", _join("err ", disc_long_tok), "ccc"),
-        ("pfx_discord_mfa", _join("err ", disc_mfa_tok), "aaa"),
-        ("st_sk_live", _join("err ", sk_live_tok), sk_live_tok),
-        ("slk_hook_st", _join("hook=", slk_hook), "T00AA11BB"),
-        ("cli_token_flag", _join("cmd --to", "ken ", tok), tok),
-        ("cli_api_key_eq", _join("cmd --api-", "key=", tok), tok),
-        ("cli_u_pw", _join("cu", "rl ", "-", "u ", usr, ":", pwd, " https://example.com"), pwd),
-        ("cli_u_pw_attached", _join("cu", "rl ", "-", "u", usr, ":", pwd, " https://example.com"), pwd),
-        ("cli_user_pw", _join("cu", "rl ", "--us", "er ", usr, ":", pwd, " https://example.com"), pwd),
-        ("cli_user_pw_eq", _join("cu", "rl ", "--us", "er=", usr, ":", pwd, " https://example.com"), pwd),
-        ("cli_proxy_u_pw", _join("cu", "rl ", "-", "U ", usr, ":", pwd, " https://example.com"), pwd),
-        ("cli_proxy_user_pw", _join("cu", "rl ", "--proxy-", "user ", usr, ":", pwd, " https://example.com"), pwd),
-        ("apkeep_t_flag", _join("apkeep -a com.foo.app -t ", tok), tok),
-        ("bearer_dquote_tok", _join("Bear", 'er "', tok, '"'), tok),
-        ("bearer_nl_folded", _join("Bear", "er\n  ", tok), tok),
-        ("red_smug_hdr", _join("Authorization: ", "Bear", "er [REDACTED]", tok), tok),
-        ("red_smug_uri", _join("https://[REDACTED]", tok, "@host.example"), tok),
-        ("red_smug_dbl_slash", _join("//[REDACTED]/", tok, "@host.example"), tok),
-        ("red_smug_dbl_slash_nested", _join("http://a.example//[REDACTED]", tok, "@b.example"), tok),
-        ("dbl_slash_red_sp", _join("// [REDACTED] ", tok, "@host.example"), tok),
-        ("dbl_slash_red_pct20", _join("https://[REDACTED]%20", tok, "@host.example"), tok),
-        ("red_smug_pct_at", _join("https://[REDACTED]", tok, "%40host.example"), tok),
-        ("red_smug_pct_mixed", _join("https%3A%2F%2F[REDACTED]", tok, "@host.example"), tok),
-        ("red_smug_pct_bare", _join("[REDACTED]", tok, "%40host.example"), tok),
-        ("red_smug_kv", _join("to", "ken=[REDACTED]", tok), tok),
-        ("red_smug_bearer", _join("Bear", "er [REDACTED]", tok), tok),
-        ("red_smug_cli", _join("cmd --to", "ken [REDACTED]", tok), tok),
-        ("dbl_brack_bearer", _join("Bear", "er [[", tok, "]]"), tok),
-        ("dbl_brack_uri", _join("https://[[", tok, "]]@host.example"), tok),
-        ("dbl_brack_kv", _join("to", "ken=[[", tok, "]]"), tok),
-        ("dbl_brack_red", _join("to", "ken=[[REDACTED]]"), "[[REDACTED]]"),
-        ("multiline_hdr", _join("Authorization: ", "Bear", "er ", tok, "\n  cont", tok, "\nHost: example.com"), tok),
-        ("crlf_hdr", _join("Authorization: ", "Bear", "er ", tok, "\r\n\tcont", tok, "\r\nHost: example.com"), tok),
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def spy(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "delegated:" + str(value)
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", spy)
+    assert mod.sanitize_diagnostic("hello", max_len=77) == "delegated:hello"
+    assert mod.sanitize_diagnostic("world", single_line=True) == "delegated:world"
+    assert mod.sanitize_diagnostic("default") == "delegated:default"
+    assert calls == [
+        ("hello", 77, False),
+        ("world", None, True),
+        ("default", None, False),
     ]
 
 
-@pytest.mark.parametrize(("name", "sample", "forbidden"), _sanitizer_cases())
-def test_sanitize_diagnostic_redacts_and_is_idempotent(name: str, sample: str, forbidden: str) -> None:
-    once = mod.sanitize_diagnostic(sample)
-    twice = mod.sanitize_diagnostic(once)
-    assert forbidden not in once, f"{name} leaked secret material: {once!r}"
-    assert once == twice, f"{name} not idempotent: {once!r} != {twice!r}"
+def test_sanitize_diagnostic_integration_smoke() -> None:
+    class _Boom:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
 
+    tok = _join("gh", "p_", "a" * 20)
+    ap_tok = _join("Zz", "91", "Ab", "Cd", "Ef", "23")
+    sec = "aaaa1111"
+    scheme = _join("ht", "tps://")
 
-def test_sanitize_diagnostic_preserves_clean_strings() -> None:
-    git_ssh = _join("git@", "github.com:org/repo.git")
-    ssh_uri = _join("ssh://git@", "github.com/org/repo.git")
-    https_clean = "https://example.com/path/to/resource?page=2&sort=asc#section"
-    clean_samples = [
-        git_ssh,
-        ssh_uri,
-        https_clean,
-        "alice@example.com",
-        "com.google.android.apps.authenticator2",
-        "adb connect 127.0.0.1:5555",
-        "arch=arm64-v8a",
-        "exit code=0 status=ok",
-        "https://example.com/@author/post",
-    ]
-    assert len(clean_samples) == 9
-    for sample in clean_samples:
-        assert mod.sanitize_diagnostic(sample) == sample
-        assert mod.sanitize_diagnostic(mod.sanitize_diagnostic(sample)) == sample
-    for extra in (
+    assert mod.sanitize_diagnostic(None) == ""
+    assert mod.sanitize_diagnostic(b"ok\xff") == "ok\ufffd"
+    assert mod.sanitize_diagnostic(_Boom()) == "<unprintable>"
+    assert mod.sanitize_diagnostic("line1\nline2") == "line1\nline2"
+    assert mod.sanitize_diagnostic("line1\nline2", single_line=True) == "line1 line2"
+
+    released = memoryview(b"abc")
+    released.release()
+    assert mod.sanitize_diagnostic(released) == "<unprintable>"
+
+    for sample, needle in [
+        ("\x1b[31mred\x1b[0m \u202eok", None),
+        ("err " + tok, tok),
+        (_join(scheme, "alice", ":", sec, "@example.com/a"), sec),
+        (_join("Authorization: ", "Bear", "er ", sec), sec),
+        (_join("apkeep -a com.foo.app -t ", ap_tok), ap_tok),
+        (_join("apkeep --auth-", "token ", ap_tok), ap_tok),
+        (_join("apkeep --oauth-", "token=", ap_tok), ap_tok),
+    ]:
+        once = mod.sanitize_diagnostic(sample)
+        assert mod.sanitize_diagnostic(once) == once
+        assert "\x1b" not in once
+        assert "\u202e" not in once
+        if needle is not None:
+            assert needle not in once
+            assert "[REDACTED]" in once
+
+    # Preserve benign identifiers and multiline package output.
+    for benign in (
+        "package:com.example.one\npackage:com.example.two",
+        "git@github.com:org/repo.git",
+        "https://example.com/path?page=1&sort=asc",
         "adb -s dev install -r --user 0 /tmp/a.apk",
-        "python -u script.py",
-        "python -u https://example.com/run",
-        "status code=200 ok",
-        "Bearer\nHost: example.com",
+        "exit code=0 status=ok",
     ):
-        assert mod.sanitize_diagnostic(extra) == extra
+        assert mod.sanitize_diagnostic(benign) == benign
 
 
-def test_sanitize_diagnostic_linear_time_adversarial() -> None:
-    pem_hdr = _join("-----BEG", "IN PRIV", "ATE KEY-----")
-    uri_up = _join("https://", "u", ":", "p", "@")
-    cases = {
-        "https_bare_at_50k": "https://" + ("a" * 50000) + "@host.example",
-        "enc_https_bare_at_50k": "https%3A%2F%2F" + ("a" * 50000) + "%40host.example",
-        "https_ats_up_8k": "https://" + (_join("a", ":", "b", "@") * 2000) + "host.example",
-        "https_multi_up_8k": (uri_up * 8000) + "host.example",
-        "auth_red_2700": "Authorization: " + ("[REDACTED]" * 2700),
-        "token_eq_5000": _join("to", "ken=") * 5000,
-        "50k_pem_hdr": pem_hdr + ("A" * 50000),
-        "50k_query": "?" + ("a=1&" * 12500),
-        "100k_query": "?" + ("a=1&" * 25000),
-        "50k_auth_nl": "Authorization: " + ("\n " * 25000),
-        "50k_cookie": "Cookie: " + ("a=b; " * 10000),
-        "50k_eq": "=" * 50000,
-        "100k_eq": "=" * 100000,
-        "50k_colon": ":" * 50000,
-        "100k_colon": ":" * 100000,
-        "50k_pct40": "%40" * 16666,
-        "50k_json_esc": '\\"a\\":\\"b\\",' * 5000,
-        "uri_100k": "https://" + ("x" * 100000) + "/path?page=1",
-        "enc_uri_100k": "https%3A%2F%2F" + ("x" * 100000) + "%40host.example",
-    }
-    for name, payload in cases.items():
-        t0 = time.perf_counter()
+def test_sanitize_diagnostic_withholds_oversized_without_pre_redaction_slicing() -> None:
+    sec = _join("Secret", "Pass", "12345")
+    pad = "a" * (mod.MAX_OUTPUT_BYTES - 10)
+    oversized_str = _join(pad, " https://alice:", sec, "@example.com/p")
+    oversized_bytes = oversized_str.encode("utf-8")
+
+    for payload in (
+        oversized_str,
+        oversized_bytes,
+        bytearray(oversized_bytes),
+        memoryview(oversized_bytes),
+    ):
         out = mod.sanitize_diagnostic(payload)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 0.08, f"{name} took {elapsed:.4f}s (>0.08s)"
-        assert mod.sanitize_diagnostic(out) == out, f"{name} not idempotent"
+        assert out == mod.OVERSIZED_OUTPUT_MESSAGE
+        assert sec not in out
+        assert "alice" not in out
 
 
 # ---------------------------------------------------------------------------
 # Strict validation & HOME checks
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "valid_device",
+    [
+        "dev",
+        "stock-android-device",
+        "RFCX",
+        "100.65.230.108:5555",
+        "localhost:5555",
+        "phone.lan.:5555",
+        "phone.lan.",
+        f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 61}.:65535",
+        "[::1]:5555",
+        "[fd00::1]",
+        "usb:1-2.3",
+        "adb-SER123-xyz._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
+    ],
+)
+def test_validate_device_accepts_valid_targets(valid_device: str) -> None:
+    assert mod._validate_device(valid_device) == valid_device
+
+
+@pytest.mark.parametrize(
+    "bad_device",
+    [
+        "",
+        "   ",
+        " dev",
+        "dev ",
+        "-s",
+        "--help",
+        ".hidden",
+        ":5555",
+        "dev..bad",
+        "dev;reboot",
+        "dev/x",
+        "dev\\x",
+        "dev 1",
+        "Pixel 8",
+        "Pixel 8 (0)._adb-tls-connect._tcp",
+        "Pixel  8 (2)._adb-tls-connect._tcp",
+        "100.101.1.2.:5555",
+        "999.999.999.999.:5555",
+        "999.999.999.999:5555",
+        "bad..example.com.:5555",
+        f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 62}:65535",
+        "[::1]:0",
+        "[::1]:99999",
+        "a" * 261,
+        _StrSub("localhost:5555"),
+    ],
+)
+def test_validate_device_rejects_invalid_targets(bad_device: object) -> None:
+    with pytest.raises(ValueError):
+        mod._validate_device(bad_device)
 
 
 def test_validation_rejects_subclasses_controls_and_injection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -296,10 +251,6 @@ def test_validation_rejects_subclasses_controls_and_injection(monkeypatch: pytes
         mod._validate_package("com.example.\u202eapp")
     with pytest.raises(ValueError):
         mod._validate_package("com.example.\ud800app")
-    with pytest.raises(ValueError):
-        mod._validate_device("-s")
-    with pytest.raises(ValueError):
-        mod._validate_device("dev;reboot")
     with pytest.raises(ValueError):
         mod._validate_executable("--exec")
     with pytest.raises(ValueError):
@@ -343,15 +294,16 @@ def test_validation_rejects_subclasses_controls_and_injection(monkeypatch: pytes
         mod._safe_expanduser("~otheruser/.cache")
 
 
-def test_package_installed_exact_match_and_shlex_quote() -> None:
+def test_package_installed_exact_match_and_multiline_preservation() -> None:
     seen: list[list[str]] = []
 
     class FakeModule:
         def run_command(self, cmd: list[str]) -> tuple[int, str, str]:
             seen.append(cmd)
-            return (0, "package:com.foo.app.extra\n", "")
+            return (0, "package:com.foo.app.extra\npackage:com.foo.app\n", "")
 
-    assert mod.package_installed(FakeModule(), "dev", "com.foo.app") is False
+    assert mod.package_installed(FakeModule(), "dev", "com.foo.app") is True
+    assert mod.package_installed(FakeModule(), "dev", "com.foo") is False
     assert seen
     assert seen[0][-1] == "com.foo.app"
 
@@ -486,22 +438,23 @@ def test_find_apk_and_splits_ignore_symlinks(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Subprocess hardening: killpg guard, env allowlist, bounded capture, timeout
+# Subprocess hardening: killpg guard, env allowlist, withheld bounds, timeout
 # ---------------------------------------------------------------------------
 
 
 def test_kill_process_group_guards_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(mod.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    monkeypatch.setattr(mod.os, "getpgrp", lambda: 9999)
 
-    for bad_pid in (-1, 0, 1, True, False, _IntSub(100), None, "100"):
+    for bad_pid in (-1, 0, 1, 9999, True, False, _IntSub(100), None, "100"):
         assert mod._kill_process_group(bad_pid, signal.SIGTERM) is False
     assert calls == []
     assert mod._kill_process_group(4242, signal.SIGTERM) is True
     assert calls == [(4242, signal.SIGTERM)]
 
 
-def test_run_subprocess_bounded_env_allowlist_truncation_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_subprocess_bounded_env_allowlist_withholding_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     secret_val = _join("leak", "_", "check", "_", "val")
     monkeypatch.setitem(os.environ, "UNALLOWLISTED_SECRET_VAR", secret_val)
 
@@ -513,13 +466,29 @@ def test_run_subprocess_bounded_env_allowlist_truncation_and_timeout(monkeypatch
     assert out.strip() == "MISSING"
     assert secret_val not in err
 
+    # Normal output within cap is redacted and returned in full.
+    sec = _join("Straddle", "Secret", "99")
+    normal_payload = _join("x" * 100, " https://alice:", sec, "@example.com/ok")
+    rc_ok, out_ok, _ = mod._run_subprocess_bounded(
+        [sys.executable, "-c", f"import sys; sys.stdout.write({normal_payload!r})"],
+        timeout=5.0,
+        max_output_bytes=256,
+    )
+    assert rc_ok == 0
+    assert sec not in out_ok
+    assert "[REDACTED]@example.com/ok" in out_ok
+
+    # Oversized output straddling cap is withheld with fixed safe message (never sliced pre-redaction).
+    straddle = _join("x" * 240, " https://alice:", sec, "@example.com/p")
     rc_soft, out_soft, _ = mod._run_subprocess_bounded(
-        [sys.executable, "-c", "import sys; sys.stdout.write('x' * 512)"],
+        [sys.executable, "-c", f"import sys; sys.stdout.write({straddle!r})"],
         timeout=5.0,
         max_output_bytes=256,
     )
     assert rc_soft == 0
-    assert "[output truncated]" in out_soft
+    assert out_soft == mod.OVERSIZED_OUTPUT_MESSAGE
+    assert sec not in out_soft
+    assert "alice" not in out_soft
 
     rc_t, out_t, _ = mod._run_subprocess_bounded(
         [sys.executable, "-c", "import sys; sys.stdout.write('x' * 4096)"],
@@ -527,7 +496,7 @@ def test_run_subprocess_bounded_env_allowlist_truncation_and_timeout(monkeypatch
         max_output_bytes=256,
     )
     assert rc_t in (0, -signal.SIGTERM, -signal.SIGKILL)
-    assert "[output truncated]" in out_t
+    assert out_t == mod.OVERSIZED_OUTPUT_MESSAGE
 
     rc_to, _out_to, err_to = mod._run_subprocess_bounded(
         [sys.executable, "-c", "import time; time.sleep(10)"],
@@ -537,20 +506,64 @@ def test_run_subprocess_bounded_env_allowlist_truncation_and_timeout(monkeypatch
     assert "timed out" in err_to
 
 
-def test_run_cmd_redacts_timeout_and_sanitizes_output() -> None:
-    tok = _join("secret", "Aas", "Token", "123")
+def test_bound_and_sanitize_text_and_adb_runner_withhold_oversized() -> None:
+    sec = _join("Cap", "Boundary", "Secret77")
+    pad = "y" * 240
+    straddle = _join(pad, " https://bob:", sec, "@example.com/x")
+
+    for payload in (
+        straddle,
+        straddle.encode("utf-8"),
+        bytearray(straddle.encode("utf-8")),
+        memoryview(straddle.encode("utf-8")),
+    ):
+        out = mod._bound_and_sanitize_text(payload, 256)
+        assert out == mod.OVERSIZED_OUTPUT_MESSAGE
+        assert sec not in out
+        assert "bob" not in out
+
+    released = memoryview(b"abc")
+    released.release()
+    assert mod._bound_and_sanitize_text(released, 256) == "<unprintable>"
+
+    class _FakeAdbMod:
+        def run_command(self, cmd: list[str]) -> tuple[int, str, str]:
+            return (0, "z" * (mod.MAX_OUTPUT_BYTES + 10), "")
+
+    rc, out_adb, err_adb = mod._safe_adb_runner(_FakeAdbMod())(["adb", "devices"])
+    assert rc == 1
+    assert out_adb == ""
+    assert err_adb == mod.OVERSIZED_OUTPUT_MESSAGE
+
+
+def test_run_cmd_redacts_timeout_and_sanitizes_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tok = _join("cred", "Aas", "Val", "123")
 
     class FakeModule:
+        params = {
+            "apkeep_bin": "apkeep",
+            "apkeep_source": "google-play",
+            "apkeep_options": "",
+        }
+
         def get_bin_path(self, name: str) -> str | None:
             return None
 
         def run_command(self, cmd: list[str]) -> tuple[int, str, str]:
-            return (124, _join("Authorization: ", "Bear", "er ", tok), "")
+            return (124, _join("Authorization: ", "Bear", "er ", tok), _join("echo ", tok))
 
     rc, text = mod.run_cmd(FakeModule(), ["apkeep", "-a", "com.foo.app", "-t", tok], timeout=5.0)
     assert rc == 124
     assert tok not in text
     assert "timed out" in text
+
+    monkeypatch.setenv("GPLAY_AAS_TOKEN", tok)
+    rc_dl, out_dl = mod.download_apkeep(FakeModule(), "com.foo.app", str(tmp_path / "dl"))
+    assert rc_dl == 124
+    assert tok not in out_dl
+
+    summary = mod._redact_cmd_summary(["apkeep", "-t" + tok, "--auth-token=" + tok, "--oauth-token", tok])
+    assert tok not in summary
 
 
 def test_main_rejects_symlink_apk_and_invalid_device(mocker: Any, tmp_path: Path) -> None:

@@ -74,7 +74,8 @@ def test_extract_xapk_base_apk(tmp_path):
     out = mod.extract_xapk(str(xapk), str(tmp_path))
     assert isinstance(out, list)
     assert out[0].endswith("base.apk")
-    assert open(out[0], "rb").read() == b"base-bytes"
+    with open(out[0], "rb") as fh:
+        assert fh.read() == b"base-bytes"
     assert mod.resolve_installable_apk(str(tmp_path), "com.example.app") == out[0]
 
 
