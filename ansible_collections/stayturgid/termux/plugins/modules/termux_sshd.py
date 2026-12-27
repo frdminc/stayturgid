@@ -143,6 +143,9 @@ _PATH_DIRECTIVES = frozenset(
         "xauthlocation",
     }
 )
+_PIDFILE_DIRECTIVE_RE = re.compile(r"^\s*pidfile(?:\s*=\s*|\s+)(.*)$", re.IGNORECASE)
+_MATCH_DIRECTIVE_RE = re.compile(r"^\s*match(?:\s*=\s*|\s+|$)", re.IGNORECASE)
+_UNSET = object()
 
 
 # --- Diagnostic sanitizer (delegated to stayturgid.android_common.diag_redact) ---
@@ -564,28 +567,85 @@ def _run_cmd(module, cmd, timeout_s=CMD_TIMEOUT_S, what="command", prefix=""):
     return rc, out_s, err_s
 
 
-def _build_detached_restart_cmd(prefix):
+def _validate_pidfile(path):
+    if not isinstance(path, str):
+        raise ValueError("PidFile must be a string")
+    if not path or path != path.strip():
+        raise ValueError("PidFile must be non-empty without leading or trailing whitespace")
+    _check_len_utf8(path, MAX_PATH_LEN, "PidFile")
+    if not path.startswith("/"):
+        raise ValueError("PidFile must be an absolute path")
+    if any(part == ".." for part in path.split("/")):
+        raise ValueError("PidFile must not contain '..' traversal segments")
+    return path
+
+
+def _extract_pidfile(config_text, prefix):
+    """Return the active listener's configured PidFile from pre-update sshd_config.
+
+    Returns the default ``<prefix>/var/run/sshd.pid`` when ``PidFile`` is absent,
+    and ``None`` when ``PidFile`` is ``none`` or invalid/unsafe so restart never
+    falls back to stopping an unrelated PID from the default file.
+    """
+    default_pidfile = os.path.join(prefix, "var", "run", "sshd.pid")
+    if not isinstance(config_text, str):
+        return default_pidfile
+    for line in config_text.splitlines():
+        if _MATCH_DIRECTIVE_RE.match(line):
+            break
+        match = _PIDFILE_DIRECTIVE_RE.match(line)
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        if not raw:
+            return None
+        if raw.startswith('"'):
+            try:
+                parts = shlex.split(raw, comments=False, posix=True)
+            except ValueError:
+                return None
+            value = parts[0] if parts else ""
+        else:
+            value = raw.split()[0]
+        if not value or value.lower() == "none":
+            return None
+        try:
+            return _validate_pidfile(value)
+        except ValueError:
+            return None
+    return default_pidfile
+
+
+def _build_detached_restart_cmd(prefix, pidfile=_UNSET):
     bash_q = shlex.quote(os.path.join(prefix, "bin", "bash"))
     sv_q = shlex.quote(os.path.join(prefix, "bin", "sv"))
     svdir_q = shlex.quote(os.path.join(prefix, "var", "service"))
     sshd_q = shlex.quote(os.path.join(prefix, "bin", "sshd"))
-    pidfile_q = shlex.quote(os.path.join(prefix, "var", "run", "sshd.pid"))
+    if pidfile is _UNSET:
+        pidfile = os.path.join(prefix, "var", "run", "sshd.pid")
+    if pidfile is None:
+        pid_read = "pid=''; "
+    else:
+        pidfile_q = shlex.quote(_validate_pidfile(pidfile))
+        pid_read = (
+            "pid=''; "
+            "if [ -f %(pidfile)s ] && [ ! -L %(pidfile)s ]; then "
+            "pid=\"$(head -c 32 %(pidfile)s 2>/dev/null | tr -d '\\r\\n' || true)\"; "
+            "fi; "
+        ) % {"pidfile": pidfile_q}
     restart = (
         "sleep 5; "
         "if [ -x %(sv)s ] && SVDIR=%(svdir)s %(sv)s status sshd >/dev/null 2>&1; "
         "then SVDIR=%(svdir)s %(sv)s restart sshd; "
         "else "
-        "pid=''; "
-        "if [ -f %(pidfile)s ] && [ ! -L %(pidfile)s ]; then "
-        "pid=\"$(head -c 32 %(pidfile)s 2>/dev/null | tr -d '\\r\\n' || true)\"; "
-        "fi; "
+        "%(pid_read)s"
         'case "$pid" in '
         "''|*[!0-9]*|0*|1) : ;; "
         "*) argv0=\"$(tr '\\0' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | head -n 1)\"; "
         'if [ "${argv0##*/}" = "sshd" ]; then kill "$pid" 2>/dev/null || true; sleep 1; fi ;; '
         "esac; "
         "%(sshd)s; fi"
-    ) % {"sv": sv_q, "svdir": svdir_q, "pidfile": pidfile_q, "sshd": sshd_q}
+    ) % {"sv": sv_q, "svdir": svdir_q, "pid_read": pid_read, "sshd": sshd_q}
     return "nohup %s -c %s </dev/null >/dev/null 2>&1 &" % (bash_q, shlex.quote(restart))
 
 
@@ -660,6 +720,7 @@ def main():
     service_dir = os.path.join(prefix, "var", "service", "sshd")
     config_changed = False
     down_removed = False
+    active_pidfile = os.path.join(prefix, "var", "run", "sshd.pid")
 
     # --- ensure_running: remove stale down file ---
     if module.params["ensure_running"]:
@@ -685,6 +746,7 @@ def main():
                     current = _read_file_in_dir(dfd, "sshd_config", MAX_CONFIG_BYTES)
                 finally:
                     os.close(dfd)
+            active_pidfile = _extract_pidfile(current, prefix)
             new_text = apply_config(current, module.params["config"])
         except (OSError, ValueError) as exc:
             module.fail_json(msg=_sanitize_diag("invalid sshd configuration: %s" % exc))
@@ -704,7 +766,7 @@ def main():
         # process; a bare pkill+sshd would race its automatic restart for
         # port 8022), falling back to PID-verified stop+start.
         bash = os.path.join(prefix, "bin", "bash")
-        outer = _build_detached_restart_cmd(prefix)
+        outer = _build_detached_restart_cmd(prefix, pidfile=active_pidfile)
         rc, out, err = _run_cmd(
             module,
             [bash, "-c", outer],

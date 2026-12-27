@@ -499,6 +499,143 @@ def test_detached_restart_quotes_prefix_validates_pid_and_fails_sanitized(mocker
     assert any("nohup " in c[-1] for c in seen_cmds)
 
 
+def test_extract_pidfile_parsing_and_safety(tmp_path):
+    prefix = str(tmp_path / "termux")
+    default_pid = os.path.join(prefix, "var", "run", "sshd.pid")
+
+    assert mod._extract_pidfile("", prefix) == default_pid
+    assert mod._extract_pidfile("Port 8022\n#PidFile /ignored.pid\n", prefix) == default_pid
+    assert (
+        mod._extract_pidfile("PidFile /custom/first.pid\nPidFile /custom/second.pid\n", prefix) == "/custom/first.pid"
+    )
+    assert mod._extract_pidfile("  pidfile=/custom/eq.pid\n", prefix) == "/custom/eq.pid"
+    assert mod._extract_pidfile('PidFile "/custom dir/my sshd.pid"\n', prefix) == "/custom dir/my sshd.pid"
+    assert mod._extract_pidfile("Match User guest\nPidFile /ignored/in-match.pid\n", prefix) == default_pid
+    assert mod._extract_pidfile("PidFile none\n", prefix) is None
+    assert mod._extract_pidfile('PidFile "NONE"\n', prefix) is None
+
+    for bad_line in (
+        "PidFile relative/sshd.pid\n",
+        "PidFile /var/run/../sshd.pid\n",
+        "PidFile /var/run/bad\x00.pid\n",
+        "PidFile /var/run/bad\u202e.pid\n",
+        'PidFile ""\n',
+        'PidFile "/unterminated\n',
+    ):
+        assert mod._extract_pidfile(bad_line, prefix) is None, bad_line
+
+
+def test_detached_restart_honors_pre_update_custom_pidfile(mocker, tmp_path):
+    import shlex
+    import subprocess
+
+    prefix = _setup_prefix(tmp_path)
+    old_pid = tmp_path / "custom dir" / "old.pid"
+    new_pid = tmp_path / "custom-new.pid"
+    default_pid = prefix / "var" / "run" / "sshd.pid"
+    config_path = prefix / "etc" / "ssh" / "sshd_config"
+    config_path.write_text('Port 8022\nPidFile "%s"\n' % old_pid, encoding="utf-8")
+
+    def capture_cmds(target_list):
+        def _fake_run(self, cmd, *a, **kw):
+            target_list.append(cmd)
+            return (0, "", "")
+
+        return _fake_run
+
+    # First update changes PidFile itself: restart must stop the active listener via old_pid.
+    first_cmds = []
+    out1, _ = _exec_module(
+        mocker,
+        dict(
+            termux_prefix=str(prefix),
+            config={"PidFile": str(new_pid), "PerSourcePenalties": "no"},
+            restart_on_change=True,
+            ensure_running=False,
+        ),
+        fake_run_command=capture_cmds(first_cmds),
+    )
+    assert out1["failed"] is False
+    nohup_1 = next(c[-1] for c in first_cmds if "nohup " in c[-1])
+    inner_1 = shlex.split(nohup_1)[3]
+    old_q = shlex.quote(str(old_pid))
+    new_q = shlex.quote(str(new_pid))
+    assert "[ -f %s ] && [ ! -L %s ]" % (old_q, old_q) in inner_1
+    assert "head -c 32 %s" % old_q in inner_1
+    assert str(new_pid) not in inner_1
+    assert str(default_pid) not in inner_1
+    assert "/proc/$pid/cmdline" in inner_1
+    assert "''|*[!0-9]*|0*|1" in inner_1
+
+    # Verify the generated pidfile read block honors regular files and refuses symlinks.
+    read_block = inner_1[inner_1.index("pid=''; ") : inner_1.index('case "$pid"')]
+    old_pid.parent.mkdir(parents=True)
+    old_pid.write_text("42424\n", encoding="utf-8")
+    res_reg = subprocess.run(
+        ["bash", "-c", read_block + 'printf "%s" "$pid"'],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert res_reg.stdout == "42424"
+
+    real_target = tmp_path / "real.pid"
+    real_target.write_text("99999\n", encoding="utf-8")
+    old_pid.unlink()
+    old_pid.symlink_to(real_target)
+    res_sym = subprocess.run(
+        ["bash", "-c", read_block + 'printf "%s" "$pid"'],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert res_sym.stdout == ""
+
+    # Subsequent update after PidFile changed: restart must now target new_pid.
+    second_cmds = []
+    out2, _ = _exec_module(
+        mocker,
+        dict(
+            termux_prefix=str(prefix),
+            config={"LoginGraceTime": "30"},
+            restart_on_change=True,
+            ensure_running=False,
+        ),
+        fake_run_command=capture_cmds(second_cmds),
+    )
+    assert out2["failed"] is False
+    nohup_2 = next(c[-1] for c in second_cmds if "nohup " in c[-1])
+    inner_2 = shlex.split(nohup_2)[3]
+    assert "[ -f %s ] && [ ! -L %s ]" % (new_q, new_q) in inner_2
+    assert "head -c 32 %s" % new_q in inner_2
+    assert str(old_pid) not in inner_2
+    assert str(default_pid) not in inner_2
+
+
+def test_detached_restart_pidfile_none_and_validation(tmp_path):
+    import shlex
+
+    prefix = str(tmp_path / "termux")
+    cmd_none = mod._build_detached_restart_cmd(prefix, pidfile=None)
+    inner_none = shlex.split(cmd_none)[3]
+    assert "pid=''; " in inner_none
+    assert "[ -f " not in inner_none
+    assert os.path.join(prefix, "var", "run", "sshd.pid") not in inner_none
+
+    for bad_pidfile in (
+        "",
+        "relative/sshd.pid",
+        "/var/run/../sshd.pid",
+        "/var/run/sshd.pid ",
+        "/var/run/sshd\x00.pid",
+        "/var/run/sshd\u202e.pid",
+        "/var/run/sshd\ud800.pid",
+        123,
+    ):
+        with pytest.raises(ValueError):
+            mod._build_detached_restart_cmd(prefix, pidfile=bad_pidfile)
+
+
 def test_stale_listener_outputs_are_sanitized(mocker, tmp_path):
     prefix = _setup_prefix(tmp_path)
     stale_marker = _join("Stale", "Leak", "998877")
