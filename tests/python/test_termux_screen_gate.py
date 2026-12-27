@@ -214,6 +214,7 @@ def test_bootstrap_alias_passes_the_alias_as_the_ping_name(monkeypatch):
     monkeypatch.setattr(boot.tr, "bootstrap_device", lambda *_a, **k: seen.update(k))
     monkeypatch.setattr(boot, "discover_pubkey_paths", lambda *_a, **_k: [])
     monkeypatch.setattr(boot, "read_pubkey_lines", lambda *_a, **_k: ["ssh-ed25519 AAA k"])
+    monkeypatch.setattr(boot, "is_wedged", lambda *_a, **_k: False)
     boot.bootstrap_alias("t2e", lambda alias: "100.1.2.3:5555", forward=False, verify_alias="")
     assert seen["host"] == "t2e"
 
