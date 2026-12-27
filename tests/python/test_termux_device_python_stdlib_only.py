@@ -10,6 +10,7 @@ package first, a declared pip package only if apt lacks it.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -18,6 +19,9 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 TERMUX_DEFAULTS = REPO / "ansible_collections/stayturgid/termux/roles/termux_userland/defaults/main.yml"
+TERMUX_COLLECTION_README = REPO / "ansible_collections/stayturgid/termux/README.md"
+TERMUX_MODULES_DIR = REPO / "ansible_collections/stayturgid/termux/plugins/modules"
+HACKING_DOC = REPO / "docs/hacking.md"
 FIRERPA_FILES = REPO / "ansible_collections/stayturgid/firerpa/roles/firerpa/files"
 # Repo-local packages a device script may try first and fall back from; they
 # exist only on the control node, so the import must be guarded.
@@ -111,3 +115,46 @@ def test_the_checker_itself(tmp_path, source, expected):
     probe.write_text(source, encoding="utf-8")
     found = third_party_imports(probe, {"ui_clearance"})  # a shipped sibling
     assert [line.split(" ", 1)[1] for line in found] == expected
+
+
+def test_termux_collection_readme_lists_all_shipped_modules() -> None:
+    shipped = sorted(
+        path.stem
+        for path in TERMUX_MODULES_DIR.glob("*.py")
+        if path.name != "__init__.py" and not path.name.startswith("_")
+    )
+    assert shipped, f"no shipped modules found in {TERMUX_MODULES_DIR}"
+    readme = TERMUX_COLLECTION_README.read_text(encoding="utf-8")
+    match = re.search(r"^- \*\*Modules:\*\*(.+?)(?=\n- |\n\n|\Z)", readme, flags=re.MULTILINE | re.DOTALL)
+    assert match is not None, "missing '**Modules:**' bullet in ansible_collections/stayturgid/termux/README.md"
+    listed = {token.removeprefix("stayturgid.termux.") for token in re.findall(r"`([^`]+)`", match.group(1))}
+    missing = [stem for stem in shipped if stem not in listed]
+    assert missing == [], (
+        "ansible_collections/stayturgid/termux/README.md '**Modules:**' bullet is missing shipped modules: "
+        + ", ".join(missing)
+    )
+    extra = sorted(listed - set(shipped))
+    assert extra == [], (
+        "ansible_collections/stayturgid/termux/README.md '**Modules:**' bullet lists unknown modules: "
+        + ", ".join(extra)
+    )
+
+
+def test_hacking_doc_shipped_file_count_matches() -> None:
+    expected = len(shipped_python_files())
+    hacking = HACKING_DOC.read_text(encoding="utf-8")
+    bullet = re.search(
+        r"^\d+\. \*\*Device-side Python is stdlib-only\.\*\*(.+?)(?=\n\d+\. |\n\n|\Z)",
+        hacking,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert bullet is not None, "missing 'Device-side Python is stdlib-only.' evidence bullet in docs/hacking.md"
+    matches = re.findall(r"\b(\d+)\s+files\b", bullet.group(1))
+    assert len(matches) == 1, (
+        "expected exactly one '<N> files' count in docs/hacking.md stdlib-only evidence bullet, "
+        f"found {len(matches)}: {matches}"
+    )
+    documented = int(matches[0])
+    assert documented == expected, (
+        f"docs/hacking.md documents {documented} shipped Python files, but shipped_python_files() returned {expected}"
+    )
