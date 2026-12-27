@@ -210,6 +210,108 @@ def test_build_am_start_rejects_invalid_inputs(kwargs):
 
 
 @pytest.mark.parametrize(
+    "component",
+    [
+        "com.android.settings/.Settings$WifiSettingsActivity",
+        "com.android.settings/com.android.settings.Settings$WifiSettingsActivity",
+        "com.example/.sub.Inner$Activity",
+        "com.example/.Outer$Mid$Inner",
+        "com.example/.$ProxyActivity",
+        "com.example/.Main",
+    ],
+)
+def test_validate_component_accepts_nested_dollar_classes(component):
+    assert mod._validate_component(component) == component
+    cmd = mod.build_am_start("android.intent.action.VIEW", None, None, component, {})
+    assert f"-n {shlex.quote(component)}" in cmd
+    if "$" in component:
+        assert f"'{component}'" in cmd
+    tokens = shlex.split(cmd)
+    assert tokens[tokens.index("-n") + 1] == component
+
+
+@pytest.mark.parametrize(
+    "component",
+    [
+        "$com.example/.Main",
+        "com.$example/.Main",
+        ".com.example/.Main",
+        "com.example./.Main",
+        "com.example/.Main.",
+        "com.example/..Main",
+        "com.example/.sub..Inner",
+        "com.example/.",
+        "com.example/.Main$;id",
+        "com.example/.Main$(id)",
+        "com.example/.Main$ x",
+        "com.example/.Main\n",
+        "com.example/",
+        "-com.example/.Main$A",
+    ],
+)
+def test_validate_component_rejects_invalid_component_forms(component):
+    with pytest.raises(ValueError):
+        mod._validate_component(component)
+
+
+def test_component_regex_is_linear_on_adversarial_input():
+    import time
+
+    adversarial = [
+        "com.example/.A" + "a$" * 20000 + "!",
+        "com.example/.A" + ".a$" * 15000 + "!",
+        "com.example/.A" + "." * 40000 + "!",
+        "com.example/.A" + "$" * 40000 + "!",
+        "a" + ".b" * 15000 + "/.Main!",
+    ]
+    for candidate in adversarial:
+        start = time.process_time()
+        assert mod._COMPONENT_RE.fullmatch(candidate) is None
+        assert time.process_time() - start < 1.0
+
+
+@pytest.mark.parametrize("key", [":settings:show_fragment", ":settings:show_fragment_title", ":a", "a:b.c-d"])
+def test_extras_accept_colon_prefixed_android_keys(key):
+    out = mod._validate_extras({key: "Wireless"})
+    assert out == {key: "Wireless"}
+    cmd = mod.build_am_start(
+        "android.settings.WIFI_SETTINGS",
+        None,
+        None,
+        "com.android.settings/.Settings$WifiSettingsActivity",
+        {key: "Wireless"},
+    )
+    assert f"--es {shlex.quote(key)} Wireless" in cmd
+    tokens = shlex.split(cmd)
+    assert tokens[tokens.index(key) + 1] == "Wireless"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "",
+        "-:settings",
+        ".settings",
+        ":settings;id",
+        ":settings key",
+        ":settings\nfoo",
+        ":settings\x00foo",
+        ":settings\u202efoo",
+        ":" + "a" * 256,
+        "$k",
+    ],
+)
+def test_extras_reject_invalid_colon_adjacent_keys(key):
+    with pytest.raises(ValueError):
+        mod._validate_extras({key: "v"})
+
+
+def test_extras_key_length_boundary_with_leading_colon():
+    key = ":" + "a" * 255
+    assert mod._validate_extras({key: "v"}) == {key: "v"}
+
+
+@pytest.mark.parametrize(
     "bad_timeout",
     [True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), 1e9, 10**400, "30", None, _IntSub(5)],
 )

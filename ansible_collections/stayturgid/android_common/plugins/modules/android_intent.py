@@ -111,8 +111,11 @@ _MIME_RE = re.compile(
     r"^[A-Za-z0-9*][A-Za-z0-9._+-]{0,126}/[A-Za-z0-9*][A-Za-z0-9._+-]{0,126}"
     r"(?:;[A-Za-z0-9._-]+=[A-Za-z0-9._-]+)*$"
 )
-_COMPONENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*/\.?[A-Za-z0-9_][A-Za-z0-9_.]*$")
-_EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}$")
+# Each dot-separated segment uses a character class disjoint from literal '.', so matching is linear (no ReDoS).
+# "$" is allowed only in activity class segments (e.g. ".Settings$WifiSettingsActivity", ".sub.Inner$Activity").
+_COMPONENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*/\.?[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*$")
+# A leading ":" is allowed for Android settings extras such as ":settings:show_fragment".
+_EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_:][A-Za-z0-9_.:-]{0,255}$")
 _NEG_DECIMAL_RE = re.compile(r"^-(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 
 _UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
