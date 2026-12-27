@@ -1508,6 +1508,23 @@ def _open_lock_file(lock_path, timeout=_LOCK_TIMEOUT_SECONDS, max_retries=_LOCK_
     raise OSError("lock file changed too many times while acquiring lock")
 
 
+def _cache_lock_timeout(module):
+    """Return a lock-wait budget that outlasts a holder's transfer and verification window."""
+    params = getattr(module, "params", None)
+    if not isinstance(params, dict):
+        return _LOCK_TIMEOUT_SECONDS
+    windows = []
+    for key in ("download_timeout", "install_timeout"):
+        val = params.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            windows.append(min(float(val), float(MAX_TIMEOUT_SECONDS)))
+    if not windows:
+        return _LOCK_TIMEOUT_SECONDS
+    # Cover gh_asset (60s), apksigner/aapt2 (2 * DEFAULT_FAST_TIMEOUT), hashing, and atomic copies.
+    headroom = 60.0 + (2.0 * DEFAULT_FAST_TIMEOUT) + _LOCK_TIMEOUT_SECONDS
+    return max(windows) + headroom
+
+
 def _verified_cached_download(module, fetch, tag_code):
     """Return a private APK copy and its verified version code, downloading it at most once.
 
@@ -1528,10 +1545,11 @@ def _verified_cached_download(module, fetch, tag_code):
         module.fail_json(msg="cannot prepare APK cache directory: %s" % _sanitize_diagnostic(str(exc)))
         return "", None
     cached = os.path.join(APK_CACHE_DIR, wanted + ".apk")
+    lock_timeout = _cache_lock_timeout(module)
     lock_fd = -1
     locked = False
     try:
-        lock_fd = _open_lock_file(cached + ".lock")
+        lock_fd = _open_lock_file(cached + ".lock", timeout=lock_timeout)
         locked = True
         cache_hit = False
         if _is_regular_file(cached, require_private=True):

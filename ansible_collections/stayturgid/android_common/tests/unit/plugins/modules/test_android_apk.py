@@ -9,6 +9,7 @@ import zipfile
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -1673,7 +1674,16 @@ def test_sanitize_diagnostic_module_smoke_and_truncation() -> None:
     ):
         once = mod._sanitize_diagnostic(raw)
         assert low not in once, f"leaked {low!r} in {once!r}"
-        assert "https://example.com/" in once, f"dropped URL in {once!r}"
+        tokens = once.split()
+        assert tokens, f"empty sanitized output from {raw!r}"
+        parsed = urlsplit(tokens[-1])
+        assert (parsed.scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment) == (
+            "https",
+            "example.com",
+            "/",
+            "",
+            "",
+        ), f"dropped URL in {once!r}"
         assert mod._sanitize_diagnostic(once) == once
 
     benign = "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]"
@@ -1826,6 +1836,88 @@ def test_open_lock_file_checks_uid_timeout_and_inode_swap(tmp_path: Path, monkey
     monkeypatch.setattr(mod.os, "lstat", always_swap)
     with pytest.raises(OSError, match="changed too many times"):
         mod._open_lock_file(str(lock_path), timeout=1.0, max_retries=3)
+
+
+def test_cache_lock_timeout_and_waiter_outlasts_download_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headroom = 60.0 + (2.0 * mod.DEFAULT_FAST_TIMEOUT) + mod._LOCK_TIMEOUT_SECONDS
+    assert mod._cache_lock_timeout(_StubModule(tmp_path, params={})) == mod._LOCK_TIMEOUT_SECONDS
+    assert (
+        mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": True})) == mod._LOCK_TIMEOUT_SECONDS
+    )
+    assert mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": 0})) == mod._LOCK_TIMEOUT_SECONDS
+    assert mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": 1800})) == 1800.0 + headroom
+    assert (
+        mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": 180, "install_timeout": 600}))
+        == 600.0 + headroom
+    )
+    assert (
+        mod._cache_lock_timeout(_StubModule(tmp_path, params={"download_timeout": mod.MAX_TIMEOUT_SECONDS + 500}))
+        == float(mod.MAX_TIMEOUT_SECONDS) + headroom
+    )
+
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(mod, "APK_CACHE_DIR", str(cache))
+    monkeypatch.setattr(mod, "_LOCK_POLL_SECONDS", 5.0)
+    payload = b"PK-downloaded-by-peer"
+    digest = sha256(payload).hexdigest()
+    lock_path = cache / (digest + ".apk.lock")
+    cached_apk = cache / (digest + ".apk")
+
+    holder = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    state: dict[str, Any] = {"t": 0.0, "released": False}
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(mod, "_now", lambda: state["t"])
+
+        def advance_and_release(secs: float) -> None:
+            state["t"] += secs
+            if state["t"] >= 120.0 and not state["released"]:
+                cached_apk.write_bytes(payload)
+                os.chmod(cached_apk, 0o600)
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                state["released"] = True
+
+        monkeypatch.setattr(mod, "_sleep", advance_and_release)
+        stub = _StubModule(
+            tmp_path / "waiter",
+            params={"checksum": digest, "download_timeout": 1800, "install_timeout": 180},
+        )
+        (tmp_path / "waiter").mkdir(mode=0o700)
+        copy, code = mod._verified_cached_download(
+            stub,
+            lambda: (_ for _ in ()).throw(AssertionError("fetch should not run after cache hit")),
+            tag_code=None,
+        )
+        assert state["released"] is True
+        assert state["t"] >= 120.0
+        assert code is None
+        assert Path(copy).read_bytes() == payload
+    finally:
+        if not state["released"]:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+    # A lock held beyond the derived download/verification budget still fails closed.
+    holder2 = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    clock = {"t": 0.0}
+    try:
+        fcntl.flock(holder2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(mod, "_now", lambda: clock["t"])
+        monkeypatch.setattr(mod, "_sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+        stub_short = _StubModule(
+            tmp_path / "waiter2",
+            params={"checksum": digest, "download_timeout": 60, "install_timeout": 60},
+        )
+        (tmp_path / "waiter2").mkdir(mode=0o700)
+        with pytest.raises(RuntimeError, match="APK cache error: timed out acquiring lock file"):
+            mod._verified_cached_download(stub_short, lambda: "", tag_code=None)
+        assert clock["t"] >= 60.0 + headroom
+    finally:
+        fcntl.flock(holder2, fcntl.LOCK_UN)
+        os.close(holder2)
 
 
 def test_apk_path_symlink_rejected(mocker: Any, tmp_path: Path) -> None:
