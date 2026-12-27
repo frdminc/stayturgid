@@ -8,6 +8,7 @@ import signal
 import subprocess
 import tarfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -282,6 +283,289 @@ def test_corrupt_cached_binary_fails_closed(tmp_path: Path) -> None:
             cache_dir=cache_dir,
             architecture="linux_arm64",
         )
+
+
+@pytest.mark.parametrize("window", [1, 1800, 86400])
+def test_download_window_accepts_valid_explicit_bounds(window: int) -> None:
+    assert cache_otelcol._download_window(window) == window
+
+
+@pytest.mark.parametrize("window", [True, False, 0, -1, 86401, "30", 30.5])
+def test_download_window_rejects_invalid_explicit_values(window: object) -> None:
+    with pytest.raises(cache_otelcol.ArtifactError):
+        cache_otelcol._download_window(window)
+
+
+def test_download_window_validates_env_var_bounds_and_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS", raising=False)
+    assert cache_otelcol._download_window(None) == 1800
+    monkeypatch.setenv("STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS", "1")
+    assert cache_otelcol._download_window(None) == 1
+    monkeypatch.setenv("STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS", "86400")
+    assert cache_otelcol._download_window(None) == 86400
+
+    for bad in ["", "abc", "10.5", "True", "9" * 5000]:
+        monkeypatch.setenv("STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS", bad)
+        with pytest.raises(cache_otelcol.ArtifactError, match="not an integer"):
+            cache_otelcol._download_window(None)
+
+    for out_of_range in ["0", "-5", "86401"]:
+        monkeypatch.setenv("STAYTURGID_DOWNLOAD_TIMEOUT_SECONDS", out_of_range)
+        with pytest.raises(cache_otelcol.ArtifactError, match="between 1 and 86400"):
+            cache_otelcol._download_window(None)
+
+
+@pytest.mark.parametrize("timeout", [1, 3600])
+def test_resolve_latest_version_accepts_valid_timeout_bounds(monkeypatch: pytest.MonkeyPatch, timeout: int) -> None:
+    seen_timeouts: list[object] = []
+
+    def urlopen(request, timeout=None):
+        seen_timeouts.append(timeout)
+        return _Release(json.dumps({"tag_name": "v0.170.1"}).encode("utf-8"))
+
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", urlopen)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    assert cache_otelcol.resolve_latest_version(timeout_seconds=timeout) == "0.170.1"
+    assert seen_timeouts == [timeout]
+
+
+@pytest.mark.parametrize("timeout", [True, False, 0, -1, 3601, "30", 30.5, None])
+def test_resolve_latest_version_rejects_invalid_timeout(timeout: object) -> None:
+    with pytest.raises(cache_otelcol.ArtifactError, match="release lookup timeout"):
+        cache_otelcol.resolve_latest_version(timeout_seconds=timeout)
+
+
+def test_resolve_latest_version_replaces_invalid_utf8_and_rejects_bad_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b'{"tag_name": "v0.170.1", "body": "\xff\xfe"}'
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(payload))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    assert cache_otelcol.resolve_latest_version() == "0.170.1"
+
+    bad_tag = b'{"tag_name": "v0.170.\xff"}'
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(bad_tag))
+    with pytest.raises(cache_otelcol.ArtifactError, match="not a dotted version"):
+        cache_otelcol.resolve_latest_version()
+
+    newline_tag = json.dumps({"tag_name": "v0.170.1\n"}).encode("utf-8")
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(newline_tag))
+    with pytest.raises(cache_otelcol.ArtifactError, match="not a dotted version"):
+        cache_otelcol.resolve_latest_version()
+
+
+@pytest.mark.parametrize("raw_payload", [b"[]", b'"v0.170.1"', b"123", b"null", b"true"])
+def test_resolve_latest_version_rejects_non_dict_payload(monkeypatch: pytest.MonkeyPatch, raw_payload: bytes) -> None:
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(raw_payload))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    with pytest.raises(cache_otelcol.ArtifactError, match="expected JSON object"):
+        cache_otelcol.resolve_latest_version()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"tag_name": None}, {"tag_name": 123}, {"tag_name": True}, {"tag_name": ["v0.170.1"]}],
+)
+def test_resolve_latest_version_rejects_non_string_tag_name(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]
+) -> None:
+    raw = json.dumps(payload).encode("utf-8")
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(raw))
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    with pytest.raises(cache_otelcol.ArtifactError, match="tag_name must be a string"):
+        cache_otelcol.resolve_latest_version()
+
+
+def test_resolve_latest_version_catches_recursion_error_and_deep_nesting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(b'{"tag_name":"v0.1.0"}'))
+
+    def raise_recursion(_raw: str) -> object:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(cache_otelcol.json, "loads", raise_recursion)
+    with pytest.raises(cache_otelcol.ArtifactError, match="could not resolve"):
+        cache_otelcol.resolve_latest_version()
+
+    monkeypatch.undo()
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    deep = (b"[" * 5000) + (b"]" * 5000)
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", lambda *_a, **_k: _Release(deep))
+    with pytest.raises(cache_otelcol.ArtifactError):
+        cache_otelcol.resolve_latest_version()
+
+
+def test_resolve_latest_version_catches_url_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_a: object, **_k: object) -> object:
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(cache_otelcol.urllib.request, "urlopen", fail)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    with pytest.raises(cache_otelcol.ArtifactError, match="offline"):
+        cache_otelcol.resolve_latest_version()
+
+
+def test_github_token_passes_utf8_replace_to_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(cache_otelcol.shutil, "which", lambda name: "/usr/bin/gh")
+    seen_kwargs: dict[str, object] = {}
+
+    def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="tok-from-gh\n", stderr="")
+
+    monkeypatch.setattr(cache_otelcol.subprocess, "run", run)
+    assert cache_otelcol._github_token() == "tok-from-gh"
+    assert seen_kwargs["encoding"] == "utf-8"
+    assert seen_kwargs["errors"] == "replace"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError("exec failed"),
+        subprocess.SubprocessError("sub failed"),
+        ValueError("invalid arg"),
+        OverflowError("timeout too large"),
+    ],
+)
+def test_download_aria2_catches_subprocess_runtime_errors_and_uses_utf8_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    partial = tmp_path / "otel.partial"
+    partial.write_bytes(b"kept")
+    seen_kwargs: dict[str, object] = {}
+
+    def fail(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_kwargs.update(kwargs)
+        raise exc
+
+    monkeypatch.setattr(cache_otelcol.shutil, "which", lambda name: "/usr/bin/aria2c")
+    monkeypatch.setattr(cache_otelcol.subprocess, "run", fail)
+    with pytest.raises(cache_otelcol.ArtifactError, match="download of otel.partial failed") as raised:
+        cache_otelcol.download_to("https://example.invalid/otel.tar.gz", partial, 30)
+    assert seen_kwargs["encoding"] == "utf-8"
+    assert seen_kwargs["errors"] == "replace"
+    assert "partial file was kept" in str(raised.value)
+    assert partial.read_bytes() == b"kept"
+
+
+@pytest.mark.parametrize(
+    "bad_version",
+    ["", "v0.156.0", "../0.156.0", "0.156.0\n", "1", "0.156.0-rc1", 123, True, ["0.156.0"]],
+)
+def test_cache_latest_rejects_invalid_explicit_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_version: object
+) -> None:
+    monkeypatch.setattr(
+        cache_otelcol,
+        "resolve_latest_version",
+        lambda: pytest.fail("resolve_latest_version should not be called"),
+    )
+    with pytest.raises(cache_otelcol.ArtifactError, match="dotted version string"):
+        cache_otelcol.cache_latest(cache_root=tmp_path / "root", architecture="linux_arm64", version=bad_version)
+
+
+def test_cache_latest_accepts_valid_explicit_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive = _artifact(tmp_path)
+    monkeypatch.setattr(
+        cache_otelcol,
+        "resolve_latest_version",
+        lambda: pytest.fail("resolve_latest_version should not be called"),
+    )
+    monkeypatch.setattr(cache_otelcol, "archive_url", lambda version, arch: archive.as_uri())
+    result = cache_otelcol.cache_latest(cache_root=tmp_path / "root", architecture="linux_arm64", version="0.156.0")
+    assert result["version"] == "0.156.0"
+    assert result["changed"] is True
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://example.invalid/",
+        "https://example.invalid/dir/",
+        "https://example.invalid/.",
+        "https://example.invalid/dir/.",
+        "https://example.invalid/..",
+        "https://example.invalid/dir/..",
+        "https://example.invalid/dir/a\\b.tar.gz",
+        "https://example.invalid/dir/a\x00b.tar.gz",
+    ],
+)
+def test_ensure_cached_rejects_invalid_archive_names_without_creating_dir(tmp_path: Path, bad_url: str) -> None:
+    cache_dir = tmp_path / "should_not_exist"
+    with pytest.raises(cache_otelcol.ArtifactError, match="archive filename"):
+        cache_otelcol.ensure_cached(url=bad_url, cache_dir=cache_dir, architecture="linux_arm64")
+    assert not cache_dir.exists()
+
+
+def test_ensure_cached_rejects_invalid_timeout_without_creating_dir(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "should_not_exist"
+    with pytest.raises(cache_otelcol.ArtifactError):
+        cache_otelcol.ensure_cached(
+            url="https://example.invalid/otelcol-contrib_0.156.0_linux_arm64.tar.gz",
+            cache_dir=cache_dir,
+            architecture="linux_arm64",
+            timeout_seconds=True,
+        )
+    assert not cache_dir.exists()
+
+
+def test_prune_other_versions_ignores_symlinks_newlines_and_oserrors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    keep = root / "0.156.0"
+    keep.mkdir()
+    old = root / "0.155.0"
+    old.mkdir()
+    newline_dir = root / "0.153.0\n"
+    newline_dir.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    sentinel = external / "keep.txt"
+    sentinel.write_text("safe")
+    link = root / "0.154.0"
+    link.symlink_to(external, target_is_directory=True)
+
+    cache_otelcol._prune_other_versions(root, "0.156.0")
+    assert keep.is_dir()
+    assert not old.exists()
+    assert newline_dir.is_dir()
+    assert link.is_symlink()
+    assert sentinel.read_text() == "safe"
+
+    # Missing root is ignored cleanly.
+    cache_otelcol._prune_other_versions(tmp_path / "missing", "0.156.0")
+
+    # OSError on one child does not prevent pruning another valid directory.
+    flaky = root / "0.151.0"
+    flaky.mkdir()
+    other_old = root / "0.152.0"
+    other_old.mkdir()
+    real_is_symlink = Path.is_symlink
+
+    def guarded_is_symlink(self: Path) -> bool:
+        if self == flaky:
+            raise OSError("stat failed")
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", guarded_is_symlink)
+    cache_otelcol._prune_other_versions(root, "0.156.0")
+    assert flaky.is_dir()
+    assert not other_old.exists()
+
+
+def test_main_handles_keyboard_interrupt_with_exit_130(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def interrupt(**_kwargs: object) -> dict[str, object]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cache_otelcol, "cache_latest", interrupt)
+    code = cache_otelcol.main(["--cache-root", str(tmp_path / "root"), "--architecture", "linux_arm64"])
+    assert code == 130
+    assert "interrupted" in capsys.readouterr().err
 
 
 def test_config_has_required_pipeline_and_persistent_storage() -> None:
