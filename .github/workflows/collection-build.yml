@@ -30,9 +30,8 @@ jobs:
           echo "collection=${NS}.${COL}" >> "$GITHUB_OUTPUT"
       - name: ansible-galaxy collection build
         run: ansible-galaxy collection build "${{ steps.map.outputs.path }}" --output-path dist
-      - name: Install ansible and test venv
+      - name: Create the test venv
         run: |
-          uv tool install ansible-core
           uv venv .venv-test
           uv pip install -q -r tests/python/requirements.txt
       - name: Run collection unit tests
