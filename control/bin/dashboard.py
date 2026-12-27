@@ -663,6 +663,8 @@ def api_pending_ui_done(host: str):
         try:
             with open(mac_path, encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"expected JSON object, got {type(data).__name__}")
             if data.get("host") == host:
                 data["status"] = "done"
                 with tempfile.NamedTemporaryFile(

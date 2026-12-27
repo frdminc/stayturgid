@@ -55,7 +55,7 @@ def _setup_pending_ui(tmp_path, monkeypatch):
     state_dir = home / ".config" / "stayturgid" / "state"
     state_dir.mkdir(parents=True)
     conf = tmp_path / "devices.conf"
-    conf.write_text("oneui-device - 1.2.3.4 - S24\n")
+    conf.write_text("oneui-device - 192.0.2.1 - S24\n")
     monkeypatch.setattr(dashboard, "DEVICES_CONF", conf)
     monkeypatch.setattr(dashboard.os.path, "expanduser", lambda p: str(home) if p == "~" else p)
     return json, state_dir, state_dir / "pending_ui.json"
@@ -84,6 +84,18 @@ def test_pending_ui_done_logs_corrupt_json(tmp_path, monkeypatch, capsys):
     assert "warning" in capsys.readouterr().err.lower()
     assert mac_path.read_text() == "{corrupt"
     assert [p.name for p in state_dir.iterdir()] == ["pending_ui.json"]
+
+
+def test_pending_ui_done_warns_on_non_dict_json(tmp_path, monkeypatch, capsys):
+    _json, state_dir, mac_path = _setup_pending_ui(tmp_path, monkeypatch)
+    for payload in ("[]", "null"):
+        mac_path.write_text(payload)
+        resp = dashboard.app.test_client().post("/api/pending_ui/done/oneui-device")
+        assert resp.status_code == 200
+        assert b"No pending UI request found" in resp.data
+        assert "warning" in capsys.readouterr().err.lower()
+        assert mac_path.read_text() == payload
+        assert [p.name for p in state_dir.iterdir()] == ["pending_ui.json"]
 
 
 def test_pending_ui_done_write_failure_preserves_original_and_cleans_tmp(tmp_path, monkeypatch, capsys):
