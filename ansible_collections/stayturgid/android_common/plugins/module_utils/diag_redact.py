@@ -757,7 +757,7 @@ def _looks_like_header(raw: str) -> bool:
     colon = stripped.find(":")
     if colon <= 0 or any(ch.isspace() for ch in stripped[:colon]):
         return False
-    return not stripped[colon:].startswith(("://", r":\/", r":\\/"))
+    return not stripped.startswith(("://", r":\/", r":\\/"), colon)
 
 
 def _looks_like_header_at(text: str, pos: int) -> bool:
@@ -773,7 +773,7 @@ def _looks_like_header_at(text: str, pos: int) -> bool:
         if ch == ":":
             if i <= start:
                 return False
-            return not text[i:].startswith(("://", r":\/", r":\\/"))
+            return not text.startswith(("://", r":\/", r":\\/"), i)
         if ch.isspace():
             return False
         i += 1

@@ -490,11 +490,17 @@ def test_idempotency_including_bundled_curl_flags() -> None:
         assert p1 == p2 == p3, f"non-idempotent for {sample!r}: {p1!r} -> {p2!r} -> {p3!r}"
 
 
-def _measure_process_time(fn_input: str, *, max_len: int | None, reps: int = 3) -> float:
+def _measure_process_time(
+    fn_input: str,
+    *,
+    max_len: int | None,
+    max_bytes: int | None = None,
+    reps: int = 3,
+) -> float:
     best = float("inf")
     for _ in range(reps):
         t0 = time.process_time()
-        sanitize_diagnostic(fn_input, max_len=max_len)
+        sanitize_diagnostic(fn_input, max_len=max_len, max_bytes=max_bytes)
         best = min(best, time.process_time() - t0)
     return best
 
@@ -515,14 +521,50 @@ def test_linear_time_adversarial_inputs() -> None:
         ("shell_unclosed_outer_quote", lambda n: '--token "a"\'\n' * n, 200),
         ("dash_H_space_flood", lambda n: "-H " * n, 200),
         ("dash_H_dot_flood", lambda n: "-H." * n, 200),
+        ("dash_H_url_flood", lambda n: "-H https://192.0.2.10/ " * n, 200),
         ("dash_sH_space_flood", lambda n: "-sH " * n, 200),
         ("dash_su_flood", lambda n: "-su " * n, 200),
         ("esc_osc", lambda n: "\x1b]" * n, 200),
         ("kv_prefix", lambda n: "a" * n + _join("_pass", "word=", "aaaa1111"), 1000),
     ]
     for name, build, base_n in builders:
-        t1 = _measure_process_time(build(base_n), max_len=None, reps=5)
-        t4 = _measure_process_time(build(base_n * 4), max_len=None, reps=5)
-        t16 = _measure_process_time(build(base_n * 16), max_len=None, reps=5)
+        t1 = _measure_process_time(build(base_n), max_len=None, max_bytes=None, reps=5)
+        t4 = _measure_process_time(build(base_n * 4), max_len=None, max_bytes=None, reps=5)
+        t16 = _measure_process_time(build(base_n * 16), max_len=None, max_bytes=None, reps=5)
         assert t4 <= max(t1 * 12.0, 0.01), f"{name} 4N ratio too high: N={t1:.5f}s 4N={t4:.5f}s"
         assert t16 <= max(t1 * 48.0, 0.02), f"{name} 16N ratio too high: N={t1:.5f}s 16N={t16:.5f}s"
+
+
+def test_linear_time_dash_h_url_flood_unbounded() -> None:
+    unit = "-H https://192.0.2.10/ "
+    sample_20k = unit * 20_000
+    assert sanitize_diagnostic(sample_20k, max_len=None, max_bytes=None) == sample_20k.strip()
+
+    # Verify O(N) scaling up to 20,000 repetitions with both output limits disabled.
+    t1 = _measure_process_time(unit * 1_250, max_len=None, max_bytes=None, reps=3)
+    t4 = _measure_process_time(unit * 5_000, max_len=None, max_bytes=None, reps=3)
+    t16 = _measure_process_time(sample_20k, max_len=None, max_bytes=None, reps=3)
+    assert t4 <= max(t1 * 8.0, 0.02), f"dash_H_url_flood 4N ratio too high: N={t1:.5f}s 4N={t4:.5f}s"
+    assert t16 <= max(t1 * 32.0, 0.05), f"dash_H_url_flood 16N ratio too high: N={t1:.5f}s 16N={t16:.5f}s"
+    assert t16 < 2.0, f"dash_H_url_flood 20k too slow: {t16:.4f}s"
+
+    # Directly verify _looks_like_header_at stays O(1) independent of suffix length (no text[i:] copy).
+    assert not col_redact._looks_like_header_at(r"-H https:\/\/192.0.2.10/ ", 3)
+    assert not col_redact._looks_like_header_at(r"-H https:\\/192.0.2.10/ ", 3)
+    assert col_redact._looks_like_header_at("-H X-Custom: aaaa1111", 3)
+
+    sample_1k = unit * 1_000
+    t_small = float("inf")
+    t_large = float("inf")
+    for _ in range(3):
+        t0 = time.process_time()
+        for _ in range(2_000):
+            assert not col_redact._looks_like_header_at(sample_1k, 3)
+        t_small = min(t_small, time.process_time() - t0)
+        t0 = time.process_time()
+        for _ in range(2_000):
+            assert not col_redact._looks_like_header_at(sample_20k, 3)
+        t_large = min(t_large, time.process_time() - t0)
+    assert t_large <= max(t_small * 4.0, 0.01), (
+        f"_looks_like_header_at not O(1) wrt suffix length: 1k={t_small:.5f}s 20k={t_large:.5f}s"
+    )
