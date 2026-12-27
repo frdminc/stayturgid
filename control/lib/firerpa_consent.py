@@ -100,6 +100,16 @@ async def check_consent(action_summary: str, context: Context | None = None) -> 
         return "refuse"
     end try
     """
-    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=FIRERPA_HEAL_COUNTDOWN_SEC + 15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _log(WARNING, f"osascript consent prompt failed or timed out: {exc}")
+        return False
     out = res.stdout.strip()
     return out != "refuse"

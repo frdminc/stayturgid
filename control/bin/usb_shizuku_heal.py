@@ -74,7 +74,7 @@ _PORT_HEX = ":%04X" % PORT
 
 def real_runner(args: list[str], timeout: int) -> tuple[int, str]:
     try:
-        r = subprocess.run([dev.adb_bin(), *args], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([dev.adb_bin(), *args], capture_output=True, text=True, timeout=timeout, check=False)
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, "timeout"
