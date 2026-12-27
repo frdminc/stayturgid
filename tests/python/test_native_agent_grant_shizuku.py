@@ -426,3 +426,11 @@ def test_sanitize_diagnostic_redaction_stripping_and_preservation() -> None:
     ]
     for text in preserved:
         assert grant_shizuku.sanitize_diagnostic(text) == text
+
+
+def test_invalid_target_with_superscript_digit_exits_2(capsys):
+    rc = grant_shizuku.main(["Private-Lines: ²"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "ValueError" not in err
