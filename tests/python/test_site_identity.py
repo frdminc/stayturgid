@@ -546,3 +546,724 @@ def _repo_root_with_example(tmp_path: Path) -> Path:
     (root / "ansible" / "inventory").mkdir(parents=True)
     (root / "ansible" / "inventory" / "hosts.yml.example").write_text("all: {}\n", encoding="utf-8")
     return root
+
+
+# ---------------------------------------------------------------------------
+# Security hardening tests
+# ---------------------------------------------------------------------------
+
+
+def _good_cache_payload(inventory_path: Path) -> dict[str, Any]:
+    resolved = str(inventory_path.resolve())
+    return {
+        "inventory_path": resolved,
+        "inventory_paths": [resolved],
+        "telegram_allowed_users": ["alice", "bob"],
+        "telegram_home_channel": "-1001234567890",
+        "devices": {
+            "oneui-device": {
+                "alias": "oneui-device",
+                "ansible_host": "100.0.0.11",
+                "device_usb_serial": "EXAMPLE-SERIAL-ONEUI",
+                "device_lan_ip": "192.0.2.11",
+                "device_label": "Example One UI phone",
+                "ansible_port": 8022,
+                "ansible_user": "termux",
+                "stayturgid_automation_mode": "full",
+                "device_phone_number": "+15550100011",
+            },
+        },
+        "control_node": {
+            "ssh_user": "operator",
+            "lan_ip": "192.0.2.1",
+            "tailscale_ip": "100.0.0.1",
+        },
+    }
+
+
+def _write_json_file(path: Path, payload: object) -> None:
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        None,
+        "",
+        "   ",
+        " /opt/operator",
+        "/opt/operator ",
+        "relative/home",
+        "/opt/op\x00erator",
+        "/opt/op\nerator",
+        "/opt/op\u200berator",
+        "/opt/op\u202eerator",
+        "/opt/op\ud800erator",
+        "/opt/op\u2028erator",
+        "/opt/op\u2029erator",
+    ],
+)
+def test_safe_home_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch, bad_home: str | None) -> None:
+    import os
+    import pwd
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: (_ for _ in ()).throw(AssertionError("pwd fallback forbidden")))
+    fake_env: dict[str, str] = {} if bad_home is None else {"HOME": bad_home}
+    monkeypatch.setattr(os, "environ", fake_env)
+    assert si._safe_home() is None
+
+
+def test_import_safe_without_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+    import pwd
+    import sys
+
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: (_ for _ in ()).throw(AssertionError("pwd fallback forbidden")))
+    spec = importlib.util.spec_from_file_location("site_identity_no_home", si.__file__)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert mod._CACHE_DIR is None
+    assert mod._CACHE_FILE is None
+
+
+def test_write_cache_mode_0600_and_no_leftover_tmp(
+    fake_inventory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    cache_dir = tmp_path / "cache"
+    cache_file = cache_dir / ".identity_cache.json"
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+
+    si.load_site_identity(inventory_path=fake_inventory)
+    assert cache_file.is_file()
+    assert stat.S_IMODE(cache_file.lstat().st_mode) == 0o600
+    assert [p.name for p in cache_dir.iterdir()] == [".identity_cache.json"]
+
+
+def test_write_cache_refuses_symlinked_ancestor(
+    fake_inventory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+    cache_dir = link_dir / "nested"
+    cache_file = cache_dir / ".identity_cache.json"
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+
+    si.load_site_identity(inventory_path=fake_inventory)
+    assert not (real_dir / "nested").exists()
+
+
+def test_write_cache_cleans_temp_file_on_base_exception(
+    fake_inventory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    cache_dir = tmp_path / "cache"
+    cache_file = cache_dir / ".identity_cache.json"
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    site = si.load_site_identity(inventory_path=fake_inventory)
+    cache_file.unlink()
+
+    def boom_fsync(_fd: int) -> None:
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(os, "fsync", boom_fsync)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+        si._write_cache(site, (fake_inventory,))
+    assert list(cache_dir.iterdir()) == []
+
+
+def test_write_cache_replaces_symlink_without_touching_target(
+    fake_inventory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    victim = tmp_path / "victim.json"
+    victim.write_text("KEEP_ME", encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cache_file = cache_dir / ".identity_cache.json"
+    cache_file.symlink_to(victim)
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+
+    si.load_site_identity(inventory_path=fake_inventory)
+    assert not cache_file.is_symlink()
+    assert cache_file.is_file()
+    assert victim.read_text(encoding="utf-8") == "KEEP_ME"
+
+
+def test_write_cache_noop_when_cache_paths_none(fake_inventory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = si.load_site_identity(inventory_path=fake_inventory)
+    monkeypatch.setattr(si, "_CACHE_DIR", None)
+    monkeypatch.setattr(si, "_CACHE_FILE", None)
+    si._write_cache(site, (fake_inventory,))
+    assert si._cache_fresh(fake_inventory) is False
+    assert si._read_cache((fake_inventory,)) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e999",
+        '{"a": 1, "a": 2}',
+        '"\\ud800"',
+        '{"\\ud800": "x"}',
+        '{"a": ["\\udc00"]}',
+        "[" * 65 + "]" * 65,
+        '{"a": "' + "\ud800" + '"}',
+    ],
+)
+def test_loads_strict_json_rejects_bad_inputs(raw: str) -> None:
+    with pytest.raises(ValueError):
+        si._loads_strict_json(raw, max_bytes=1024 * 1024)
+
+
+def test_loads_strict_json_edge_cases() -> None:
+    assert si._loads_strict_json('"\\ud83d\\ude00"', max_bytes=1024) == "\U0001f600"
+    assert isinstance(si._loads_strict_json("[" * 64 + "]" * 64, max_bytes=1024), list)
+    with pytest.raises(ValueError):
+        si._loads_strict_json("{}", max_bytes=True)
+    with pytest.raises(ValueError):
+        si._loads_strict_json("{}", max_bytes=False)
+    with pytest.raises(ValueError):
+        si._loads_strict_json('{"k": "abcdef"}', max_bytes=5)
+
+
+def test_read_cache_rejects_symlink_and_oversized_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inv = tmp_path / "hosts.yml"
+    inv.write_text("# inv\n", encoding="utf-8")
+    real_cache = tmp_path / "real.json"
+    _write_json_file(real_cache, _good_cache_payload(inv))
+    link_cache = tmp_path / ".identity_cache.json"
+    link_cache.symlink_to(real_cache)
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(si, "_CACHE_FILE", link_cache)
+
+    assert si._cache_fresh(inv) is False
+    assert si._read_cache((inv,)) is None
+
+    big_cache = tmp_path / "big.json"
+    big_cache.write_bytes(b" " * (si._MAX_CACHE_BYTES + 1))
+    monkeypatch.setattr(si, "_CACHE_FILE", big_cache)
+    assert si._read_cache((inv,)) is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_port", True),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_port", False),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_port", 0),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_port", 65536),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_port", "8022"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_port", 8022.0),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_host", "bad host\n"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("ansible_host", "host\u202e.example"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("device_lan_ip", "not-an-ip"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("device_phone_number", "555-1234"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("device_label", "label\u200b"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("alias", "other-device"),
+        lambda p: p["devices"]["oneui-device"].__setitem__("extra", "nope"),
+        lambda p: p["devices"]["oneui-device"].pop("ansible_user"),
+        lambda p: p.__setitem__("devices", {}),
+        lambda p: p["control_node"].__setitem__("lan_ip", "not an ip"),
+        lambda p: p["control_node"].__setitem__("tailscale_ip", "bad..host"),
+        lambda p: p["control_node"].__setitem__("ssh_user", "op\x1b"),
+        lambda p: p["control_node"].__setitem__("extra", "nope"),
+        lambda p: p.__setitem__("telegram_allowed_users", "alice"),
+        lambda p: p.__setitem__("telegram_allowed_users", ["alice\u202e"]),
+        lambda p: p.__setitem__("telegram_allowed_users", [""]),
+        lambda p: p.__setitem__("telegram_home_channel", 12345),
+        lambda p: p.__setitem__("telegram_home_channel", "-100\n123"),
+        lambda p: p.__setitem__("inventory_path", "/different/hosts.yml"),
+        lambda p: p.__setitem__("unexpected", 1),
+    ],
+)
+def test_read_cache_rejects_poisoned_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate: Any) -> None:
+    inv = tmp_path / "hosts.yml"
+    inv.write_text("# inv\n", encoding="utf-8")
+    payload = _good_cache_payload(inv)
+    mutate(payload)
+    cache_file = tmp_path / ".identity_cache.json"
+    _write_json_file(cache_file, payload)
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    assert si._read_cache((inv,)) is None
+
+
+def test_read_cache_rejects_duplicate_device_ip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inv = tmp_path / "hosts.yml"
+    inv.write_text("# inv\n", encoding="utf-8")
+    payload = _good_cache_payload(inv)
+    second = dict(payload["devices"]["oneui-device"])
+    second["alias"] = "stock-android-device"
+    second["device_usb_serial"] = "EXAMPLE-SERIAL-STOCK"
+    second["device_lan_ip"] = "192.0.2.12"
+    payload["devices"]["stock-android-device"] = second
+    cache_file = tmp_path / ".identity_cache.json"
+    _write_json_file(cache_file, payload)
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    assert si._read_cache((inv,)) is None
+
+
+def test_read_cache_accepts_legacy_single_inventory_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inv = tmp_path / "hosts.yml"
+    inv.write_text("# inv\n", encoding="utf-8")
+    payload = _good_cache_payload(inv)
+    del payload["inventory_paths"]
+    cache_file = tmp_path / ".identity_cache.json"
+    _write_json_file(cache_file, payload)
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    site = si._read_cache((inv,))
+    assert site is not None
+    assert "oneui-device" in site.devices
+
+
+def test_newest_mtime_ignores_symlink_loops_and_external_targets(tmp_path: Path) -> None:
+    import os
+
+    outside = tmp_path / "outside.yml"
+    outside.write_text("outside\n", encoding="utf-8")
+    future = time.time() + 10000
+    os.utime(outside, (future, future))
+
+    inv_dir = tmp_path / "inv"
+    inv_dir.mkdir()
+    real_file = inv_dir / "hosts.yml"
+    real_file.write_text("inside\n", encoding="utf-8")
+    base_time = time.time() - 100
+    os.utime(real_file, (base_time, base_time))
+    os.utime(inv_dir, (base_time, base_time))
+
+    (inv_dir / "loop").symlink_to(inv_dir)
+    (inv_dir / "escape.yml").symlink_to(outside)
+
+    newest = si._newest_mtime((inv_dir,))
+    assert newest < future
+
+
+def test_ansible_listable_path_hardening(tmp_path: Path) -> None:
+    import stat
+
+    inv_dir = tmp_path / "inv"
+    inv_dir.mkdir()
+    example = inv_dir / "hosts.yml.example"
+    example.write_text("all: {}\n", encoding="utf-8")
+    gv = inv_dir / "group_vars"
+    gv.mkdir()
+    (gv / "all.yml").write_text("k: v\n", encoding="utf-8")
+    outside = tmp_path / "secret.yml"
+    outside.write_text("secret: true\n", encoding="utf-8")
+    (gv / "evil.yml").symlink_to(outside)
+    (gv / "loop_dir").symlink_to(gv)
+
+    mat = tmp_path / "mat"
+    listable = si._ansible_listable_path(example, tmp_dir=mat)
+    assert stat.S_IMODE(listable.lstat().st_mode) == 0o600
+    assert stat.S_IMODE((mat / "group_vars" / "all.yml").lstat().st_mode) == 0o600
+    assert not (mat / "group_vars" / "evil.yml").exists()
+    assert not (mat / "group_vars" / "loop_dir").exists()
+
+    sym_example = tmp_path / "sym.yml.example"
+    sym_example.symlink_to(example)
+    with pytest.raises(OSError):
+        si._ansible_listable_path(sym_example, tmp_dir=tmp_path / "mat2")
+
+    big_example = tmp_path / "big.yml.example"
+    big_example.write_bytes(b"a" * (si._MAX_INVENTORY_FILE_BYTES + 1))
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        si._ansible_listable_path(big_example, tmp_dir=tmp_path / "mat3")
+
+
+def test_load_site_identity_cleans_up_temp_dir_on_success_and_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    example = tmp_path / "hosts.yml.example"
+    example.write_text("all: {}\n", encoding="utf-8")
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def track_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", track_mkdtemp)
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(si, "_CACHE_FILE", tmp_path / "cache" / ".identity_cache.json")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: _make_run_result(_GOOD_INVENTORY))
+
+    si.load_site_identity(inventory_path=example, force_refresh=True)
+    assert len(created) == 1
+    assert not created[0].exists()
+
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "boom"))
+    with pytest.raises(RuntimeError, match="ansible-inventory failed"):
+        si.load_site_identity(inventory_path=example, force_refresh=True)
+    assert len(created) == 2
+    assert not created[1].exists()
+
+
+def test_load_site_identity_subprocess_kwargs_and_sanitization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hosts_yml = tmp_path / "hosts.yml"
+    hosts_yml.write_text("# dummy\n", encoding="utf-8")
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(si, "_CACHE_FILE", tmp_path / ".identity_cache.json")
+    seen: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return _make_run_result(_GOOD_INVENTORY)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    si.load_site_identity(inventory_path=hosts_yml)
+    assert seen["kwargs"]["stdin"] is subprocess.DEVNULL
+    assert seen["kwargs"]["timeout"] == 30.0
+    assert seen["kwargs"]["encoding"] == "utf-8"
+    assert seen["kwargs"]["errors"] == "replace"
+
+    noisy = "\x1b]52;c;secret\x07\x1b[31merr https://alice:s3cr3t@example.com/inv?token=xyz#frag\u202e\x00\u2028"
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", noisy))
+    with pytest.raises(RuntimeError) as exc_info:
+        si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+    msg = str(exc_info.value)
+    assert "s3cr3t" not in msg
+    assert "alice" not in msg
+    assert "token=xyz" not in msg
+    assert "#frag" not in msg
+    assert "\x1b" not in msg
+    assert "\u202e" not in msg
+    assert "\u2028" not in msg
+    assert "\x00" not in msg
+    assert "https://example.com/inv" in msg
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], False, json.dumps(_GOOD_INVENTORY), ""),
+    )
+    with pytest.raises(RuntimeError, match="ansible-inventory failed"):
+        si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+
+    def raise_timeout(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess:
+        raise subprocess.TimeoutExpired(cmd=["ansible-inventory"], timeout=30.0, output=b"", stderr=noisy.encode())
+
+    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    with pytest.raises(RuntimeError, match="timed out") as timeout_exc:
+        si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+    assert "s3cr3t" not in str(timeout_exc.value)
+    assert "https://example.com/inv" in str(timeout_exc.value)
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, '{"a": 1, "a": 2}', "")
+    )
+    with pytest.raises(RuntimeError, match="Could not parse"):
+        si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "[]", ""))
+    with pytest.raises(RuntimeError, match="top-level value must be an object"):
+        si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+
+
+def test_load_site_identity_rejects_nul_argument(tmp_path: Path) -> None:
+    with pytest.raises((RuntimeError, ValueError)):
+        si.load_site_identity(inventory_path=tmp_path / "bad\x00hosts.yml")
+
+
+def test_parse_inventory_and_validators_hardening() -> None:
+    for bad_port in (True, False, 0, 65536, 8022.0, "8022.5", "8022\u200b"):
+        data = json.loads(json.dumps(_GOOD_INVENTORY))
+        data["_meta"]["hostvars"]["oneui-device"]["ansible_port"] = bad_port
+        with pytest.raises(ValueError, match="ansible_port"):
+            si._parse_inventory(data)
+
+    data_str_port = json.loads(json.dumps(_GOOD_INVENTORY))
+    data_str_port["_meta"]["hostvars"]["oneui-device"]["ansible_port"] = "8022"
+    assert si._parse_inventory(data_str_port).devices["oneui-device"].ansible_port == 8022
+
+    data_unsafe = json.loads(json.dumps(_GOOD_INVENTORY))
+    data_unsafe["_meta"]["hostvars"]["oneui-device"]["device_label"] = "bad\u202elabel"
+    with pytest.raises(ValueError, match="Unsafe"):
+        si._parse_inventory(data_unsafe)
+
+    assert si._valid_hostname("node.example.com.") is True
+    assert si._valid_hostname("node.example.com..") is False
+    assert si._valid_hostname("node.example.com\n") is False
+    assert si._valid_hostname("node\u200b.example.com") is False
+    assert si._valid_ip("192.0.2.1") is True
+    assert si._valid_ip(" 192.0.2.1") is False
+    assert si._valid_ip("192.0.2.1\n") is False
+    assert si._valid_ip("192.0.2.1\u200b") is False
+    assert si._sanitize_output("https://u:pw@[2001:db8::1]:8443/p?tok=1#f") == "https://[2001:db8::1]:8443/p"
+
+
+def test_safe_home_accepts_valid_absolute_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    monkeypatch.setattr(os, "environ", {"HOME": "/opt/example-home"})
+    assert si._safe_home() == Path("/opt/example-home")
+
+
+def test_write_cache_rejects_nan_and_skips_symlinked_group_vars(
+    fake_inventory: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_file = cache_dir / ".identity_cache.json"
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    bad_dev: dict[str, Any] = {
+        "alias": "oneui-device",
+        "ansible_host": "100.0.0.11",
+        "device_usb_serial": "EXAMPLE-SERIAL-ONEUI",
+        "device_lan_ip": "192.0.2.11",
+        "device_label": "label",
+        "ansible_port": float("nan"),
+        "ansible_user": "termux",
+        "stayturgid_automation_mode": "full",
+    }
+    bad_site = si.Site(
+        telegram_allowed_users=(),
+        telegram_home_channel="",
+        devices={"oneui-device": si.Device(**bad_dev)},
+        control_node=si.ControlNode(ssh_user="operator", lan_ip="192.0.2.1", tailscale_ip="100.0.0.1"),
+    )
+    si._write_cache(bad_site, (fake_inventory,))
+    assert not cache_file.exists()
+
+    inv_dir = tmp_path / "sym_gv_inv"
+    inv_dir.mkdir()
+    example = inv_dir / "hosts.yml.example"
+    example.write_text("all: {}\n", encoding="utf-8")
+    real_gv = tmp_path / "real_gv"
+    real_gv.mkdir()
+    (real_gv / "all.yml").write_text("secret: true\n", encoding="utf-8")
+    (inv_dir / "group_vars").symlink_to(real_gv)
+    mat = tmp_path / "mat_sym_gv"
+    si._ansible_listable_path(example, tmp_dir=mat)
+    assert not (mat / "group_vars").exists()
+
+
+def test_load_site_identity_wraps_subprocess_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hosts_yml = tmp_path / "hosts.yml"
+    hosts_yml.write_text("# dummy\n", encoding="utf-8")
+    monkeypatch.setattr(si, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(si, "_CACHE_FILE", tmp_path / ".identity_cache.json")
+    for exc in (OSError("missing binary"), ValueError("bad arg"), OverflowError("bad timeout")):
+
+        def _boom(*_a: Any, _exc: Exception = exc, **_kw: Any) -> subprocess.CompletedProcess:
+            raise _exc
+
+        monkeypatch.setattr(subprocess, "run", _boom)
+        with pytest.raises(RuntimeError, match="failed to execute"):
+            si.load_site_identity(inventory_path=hosts_yml, force_refresh=True)
+
+
+def test_open_dir_secure_macos_root_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import stat
+    import sys
+
+    fake_root = tmp_path / "macroot"
+    for name in ("var", "tmp", "etc", "custom"):
+        target = fake_root / "private" / name / "folders" / "ab"
+        target.mkdir(parents=True)
+        (fake_root / name).symlink_to(f"private/{name}")
+
+    # Non-root-level var symlink inside /sub must still be refused.
+    sub_dir = fake_root / "sub"
+    (sub_dir / "private" / "var").mkdir(parents=True)
+    (sub_dir / "var").symlink_to("private/var")
+
+    # Wrong-target root symlink and symlinked private/var target must be refused.
+    (fake_root / "private" / "other").mkdir(parents=True)
+    bad_root = tmp_path / "badroot"
+    (bad_root / "private" / "other").mkdir(parents=True)
+    (bad_root / "var").symlink_to("private/other")
+
+    sym_priv_root = tmp_path / "symprivroot"
+    (sym_priv_root / "private").mkdir(parents=True)
+    (sym_priv_root / "real_var").mkdir(parents=True)
+    (sym_priv_root / "private" / "var").symlink_to("../real_var")
+    (sym_priv_root / "var").symlink_to("private/var")
+
+    abs_target_root = tmp_path / "absroot"
+    (abs_target_root / "private" / "var" / "folders" / "ab").mkdir(parents=True)
+    (abs_target_root / "var").symlink_to("/private/var")
+
+    real_open = os.open
+    real_lstat = os.lstat
+
+    def install_root(root_path: Path, *, platform: str, uid: int) -> None:
+        monkeypatch.setattr(sys, "platform", platform)
+
+        def fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if dir_fd is None and path == "/":
+                return real_open(str(root_path), flags, mode)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+            st = real_lstat(path, dir_fd=dir_fd)
+            if dir_fd is not None and stat.S_ISLNK(st.st_mode):
+                vals = list(st)
+                vals[4] = uid
+                return os.stat_result(vals)
+            return st
+
+        monkeypatch.setattr(os, "open", fake_open)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    install_root(fake_root, platform="darwin", uid=0)
+    for name in ("var", "tmp", "etc"):
+        fd = si._open_dir_secure(Path(f"/{name}/folders/ab"), create=False)
+        try:
+            expected_st = os.stat(fake_root / "private" / name / "folders" / "ab")
+            got_st = os.fstat(fd)
+            assert (got_st.st_dev, got_st.st_ino) == (expected_st.st_dev, expected_st.st_ino)
+        finally:
+            os.close(fd)
+
+    created_fd = si._open_dir_secure(Path("/var/folders/ab/newchild"), create=True)
+    os.close(created_fd)
+    assert (fake_root / "private" / "var" / "folders" / "ab" / "newchild").is_dir()
+
+    # Non-system root symlink, nested var symlink, non-root uid, and non-darwin must fail.
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/custom/folders/ab"), create=False)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/sub/var"), create=False)
+
+    install_root(fake_root, platform="darwin", uid=1000)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/var/folders/ab"), create=False)
+
+    install_root(fake_root, platform="linux", uid=0)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/var/folders/ab"), create=False)
+
+    install_root(bad_root, platform="darwin", uid=0)
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._open_dir_secure(Path("/var"), create=False)
+
+    install_root(sym_priv_root, platform="darwin", uid=0)
+    with pytest.raises(OSError):
+        si._open_dir_secure(Path("/var"), create=False)
+
+    install_root(abs_target_root, platform="darwin", uid=0)
+    abs_fd = si._open_dir_secure(Path("/var/folders/ab"), create=False)
+    try:
+        expected_st = os.stat(abs_target_root / "private" / "var" / "folders" / "ab")
+        got_st = os.fstat(abs_fd)
+        assert (got_st.st_dev, got_st.st_ino) == (expected_st.st_dev, expected_st.st_ino)
+    finally:
+        os.close(abs_fd)
+
+
+def test_materialize_ansible_listable_path_resolves_mkdtemp_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import tempfile
+
+    example = tmp_path / "hosts.yml.example"
+    example.write_text("all: {}\n", encoding="utf-8")
+
+    private_var = tmp_path / "private" / "var"
+    private_var.mkdir(parents=True)
+    fake_var = tmp_path / "var"
+    fake_var.symlink_to(private_var)
+
+    def fake_mkdtemp(prefix: str = "") -> str:
+        created = private_var / f"{prefix}sim"
+        created.mkdir()
+        return str(fake_var / created.name)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", fake_mkdtemp)
+    listable, created_dir = si._materialize_ansible_listable_path(example)
+    try:
+        assert created_dir == (private_var / "stayturgid-inv-sim").resolve(strict=True)
+        assert listable == created_dir / "hosts.yml"
+        assert listable.is_file()
+    finally:
+        if created_dir is not None:
+            shutil.rmtree(created_dir, ignore_errors=True)
+
+    # User-supplied symlinked tmp_dir must still be rejected.
+    with pytest.raises(OSError, match="Refusing symlinked path component"):
+        si._materialize_ansible_listable_path(example, tmp_dir=fake_var / "user-mat")
+
+
+def test_control_node_hostname_cache_roundtrip_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inv = tmp_path / "hosts.yml"
+    inv.write_text("# inv\n", encoding="utf-8")
+    data = json.loads(json.dumps(_GOOD_INVENTORY))
+    for host_vars in data["_meta"]["hostvars"].values():
+        host_vars["stayturgid_mac_peer"] = {
+            "user": "op",
+            "lan": "mac.local",
+            "tailscale": "mac.ts.net",
+        }
+        host_vars["stayturgid_control_ssh_user"] = "op"
+
+    site = si._parse_inventory(data)
+    assert site.control_node == si.ControlNode(ssh_user="op", lan_ip="mac.local", tailscale_ip="mac.ts.net")
+
+    cache_dir = tmp_path / "cache"
+    cache_file = cache_dir / ".identity_cache.json"
+    monkeypatch.setattr(si, "_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(si, "_CACHE_FILE", cache_file)
+    si._write_cache(site, (inv,))
+    cached = si._read_cache((inv,))
+    assert cached is not None
+    assert cached.control_node == site.control_node
+
+    for field, bad_val in (
+        ("lan", "not an ip"),
+        ("lan", "bad..host"),
+        ("tailscale", "bad host"),
+        ("tailscale", "-bad"),
+    ):
+        bad_data = json.loads(json.dumps(data))
+        bad_data["_meta"]["hostvars"]["oneui-device"]["stayturgid_mac_peer"][field] = bad_val
+        with pytest.raises(ValueError, match="Control node has invalid"):
+            si._parse_inventory(bad_data)
+
+
+def test_sanitize_output_dcs_bare_esc_and_non_rfc_urls() -> None:
+    assert si._sanitize_output("a\x1bP1;2qdata\x1b\\b") == "ab"
+    assert si._sanitize_output("a\x1bP1;2qdata\x07b") == "ab"
+    assert si._sanitize_output("a\x1bP1;2qdata") == "a"
+    assert si._sanitize_output("a\x1bMb") == "ab"
+    assert si._sanitize_output("a\x90qdata\x9cb") == "ab"
+    assert si._sanitize_output("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://u:123/@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://u:123/@localhost/p?t=1#f") == "https://localhost/p"
+    assert si._sanitize_output("https://u:123/@127.0.0.1:8080/p?t=1#f") == "https://127.0.0.1:8080/p"
+    assert si._sanitize_output("https://u:123/a/b@intranet/p?t=1#f") == "https://intranet/p"
+    assert si._sanitize_output("https://u:p/w@[2001:db8::1]:8443/p?t=1#f") == "https://[2001:db8::1]:8443/p"
+    assert si._sanitize_output("https://u:" + "9" * 5000 + "/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert si._sanitize_output("https://host:8080/@alice/r?t=1#f") == "https://host:8080/@alice/r"
+    assert (
+        si._sanitize_output("https://example.com:8080/@example.org/x?t=1#f")
+        == "https://example.com:8080/@example.org/x"
+    )
+    assert si._sanitize_output("https://medium.com/@alice/post?t=1#f") == "https://medium.com/@alice/post"
