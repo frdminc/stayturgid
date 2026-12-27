@@ -146,6 +146,8 @@ stayturgid_lib_files:
     dest: ui_clearance.py
   - src: control/lib/a11y_services.py
     dest: a11y_services.py
+  - src: control/lib/diag_redact.py
+    dest: diag_redact.py
   - src: control/lib/termux_api.py
     dest: termux_api.py
   - src: control/lib/ui_guard.py
