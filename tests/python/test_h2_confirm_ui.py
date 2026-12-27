@@ -370,6 +370,8 @@ def test_terminate_process_group_guards_pid_le_1(monkeypatch: pytest.MonkeyPatch
 
     calls: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    monkeypatch.setattr(mod, "_KILL_GRACE_SEC", 0.02)
+    monkeypatch.setattr(mod, "_WAIT_SLICE_SEC", 0.005)
     for bad_pid in (-1, 0, 1, os.getpgrp(), True, False, _SubInt(os.getpgrp() + 99999), None, "99999"):
         fake: Any = SimpleNamespace(pid=bad_pid, poll=lambda: 0, wait=lambda timeout=None: 0)
         mod._terminate_process_group(fake)
@@ -377,7 +379,102 @@ def test_terminate_process_group_guards_pid_le_1(monkeypatch: pytest.MonkeyPatch
 
     fake_ok: Any = SimpleNamespace(pid=os.getpgrp() + 99999, poll=lambda: None, wait=lambda timeout=None: 0)
     mod._terminate_process_group(fake_ok)
-    assert calls == [(fake_ok.pid, signal.SIGTERM), (fake_ok.pid, signal.SIGKILL)]
+    assert all(pid == fake_ok.pid for pid, _ in calls)
+    sigs = [sig for _, sig in calls]
+    assert sigs[0] == signal.SIGTERM
+    assert 0 in sigs
+    assert signal.SIGKILL in sigs
+    assert sigs.index(signal.SIGTERM) < sigs.index(signal.SIGKILL)
+
+
+def test_terminate_process_group_escalates_when_leader_exits_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typing import Any
+
+    target_pid = os.getpgrp() + 99999
+    calls: list[tuple[int, int]] = []
+    killed = False
+
+    def _fake_killpg(pid: int, sig: int) -> None:
+        nonlocal killed
+        calls.append((pid, sig))
+        if sig == signal.SIGKILL:
+            killed = True
+        elif sig == 0 and killed:
+            raise ProcessLookupError(errno.ESRCH, "No such process")
+
+    monkeypatch.setattr(os, "killpg", _fake_killpg)
+    monkeypatch.setattr(mod, "_KILL_GRACE_SEC", 0.02)
+    monkeypatch.setattr(mod, "_WAIT_SLICE_SEC", 0.005)
+    fake_proc: Any = SimpleNamespace(
+        pid=target_pid, poll=lambda: -signal.SIGTERM, wait=lambda timeout=None: -signal.SIGTERM
+    )
+    mod._terminate_process_group(fake_proc)
+
+    sigs = [sig for pid, sig in calls if pid == target_pid]
+    assert len(sigs) == len(calls)
+    assert sigs[0] == signal.SIGTERM
+    assert signal.SIGKILL in sigs
+    kill_idx = sigs.index(signal.SIGKILL)
+    assert 0 in sigs[:kill_idx]
+    assert sigs[kill_idx + 1 :] == [0]
+
+
+def test_terminate_process_group_kills_sigterm_ignoring_child() -> None:
+    import select
+
+    child_code = (
+        "import os, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print(os.getpid(), flush=True); "
+        "time.sleep(60)"
+    )
+    parent_code = (
+        "import signal, subprocess, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL); "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1]]); "
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", parent_code, child_code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        assert proc.stdout is not None
+        ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+        assert ready, "timed out waiting for child process to report its PID"
+        line = proc.stdout.readline().decode("ascii").strip()
+        child_pid = int(line)
+        assert child_pid != proc.pid
+        assert os.getpgid(child_pid) == proc.pid
+        os.kill(child_pid, 0)
+
+        mod._terminate_process_group(proc)
+
+        assert proc.poll() is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+    finally:
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.stdout is not None:
+            proc.stdout.close()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def test_run_subprocess_rejects_non_list_argv() -> None:

@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -342,20 +343,28 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
         self_pgid = -1
     if pid == self_pgid:
         return
-    import signal
 
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, sig)
-        except ProcessLookupError:
-            break
-        except PermissionError:
-            pass
-        deadline = time.monotonic() + _KILL_GRACE_SEC
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(_WAIT_SLICE_SEC)
-        if proc.poll() is not None:
-            break
+    try:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, sig)
+            except PermissionError:
+                # Recheck as children exit, including after a denied signal.
+                pass
+            deadline = time.monotonic() + _KILL_GRACE_SEC
+            while True:
+                # Reap the leader so a zombie-only group disappears on Linux and Darwin.
+                proc.poll()
+                remaining = deadline - time.monotonic()
+                try:
+                    os.killpg(pid, 0)
+                except PermissionError:
+                    pass
+                if remaining <= 0:
+                    break
+                time.sleep(min(_WAIT_SLICE_SEC, remaining))
+    except ProcessLookupError:
+        pass
     try:
         proc.wait(timeout=_KILL_GRACE_SEC)
     except (subprocess.TimeoutExpired, OSError):
