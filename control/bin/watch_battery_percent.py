@@ -30,12 +30,17 @@ never turned into a failure — this tool must never block a real deploy).
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "control" / "lib"))
@@ -56,7 +61,7 @@ _HISTORY_LINE_RE = re.compile(
 )
 
 
-def parse_setting_value(raw):
+def parse_setting_value(raw: str | None) -> str | None:
     """Normalize `settings get` output: strip, map the "null" sentinel to None."""
     if raw is None:
         return None
@@ -66,20 +71,24 @@ def parse_setting_value(raw):
     return value
 
 
-def battery_percent_hidden(value):
+def battery_percent_hidden(value: str | None) -> bool:
     """True if the setting is in the "hidden" (bug-reproduced) state."""
     return value in (None, "0")
 
 
-def extract_dumpsys_attribution(dumpsys_text, namespace=NAMESPACE, key=KEY):
+def extract_dumpsys_attribution(
+    dumpsys_text: str | None,
+    namespace: str = NAMESPACE,
+    key: str = KEY,
+) -> list[dict[str, str | None]]:
     """Best-effort attribution for one settings row from `dumpsys settings`
     output. Returns [] (never raises) when the historical-operations
     section is absent or the format doesn't match — the raw dumpsys capture
     saved alongside this is the fallback evidence."""
-    hits = []
+    hits: list[dict[str, str | None]] = []
     if not dumpsys_text:
         return hits
-    needle = "%s:%s" % (namespace, key)
+    needle = f"{namespace}:{key}"
     for line in dumpsys_text.splitlines():
         if needle not in line:
             continue
@@ -94,7 +103,14 @@ def extract_dumpsys_attribution(dumpsys_text, namespace=NAMESPACE, key=KEY):
     return hits
 
 
-def build_evidence_record(host, command, before, after, dumpsys_before, dumpsys_after):
+def build_evidence_record(
+    host: str,
+    command: Sequence[str],
+    before: str | None,
+    after: str | None,
+    dumpsys_before: str | None,
+    dumpsys_after: str | None,
+) -> dict[str, Any]:
     changed = before != after
     return {
         "host": host,
@@ -111,64 +127,161 @@ def build_evidence_record(host, command, before, after, dumpsys_before, dumpsys_
     }
 
 
-def _adb(serial, *args, timeout=20):
+def _safe_host_slug(host: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", host).strip("._") or "host"
+
+
+def _write_evidence_atomic(out_dir: Path, host: str, record: dict[str, Any]) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slug = _safe_host_slug(host)
+    ts = datetime.datetime.now().strftime("%Y%m%dT%H%M%S%f")
+    out_path = out_dir / f"{slug}-{ts}.json"
+    payload = json.dumps(record, indent=2, sort_keys=True) + "\n"
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{slug}-", suffix=".tmp", dir=out_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return out_path
+
+
+def _format_cmd_error(result: subprocess.CompletedProcess[str]) -> str:
+    raw = (result.stderr or result.stdout or "").strip()
+    if not raw:
+        return ""
+    first = raw.splitlines()[0]
+    if len(first) > 200:
+        first = first[:197] + "..."
+    return f": {first}"
+
+
+def _adb(serial: str, *args: str, timeout: float = 20) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [dev.adb_bin(), "-s", serial, "shell", *args],
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=timeout,
     )
 
 
-def _get_value(serial):
-    result = _adb(serial, "settings", "get", NAMESPACE, KEY)
+def _get_value(serial: str) -> str | None:
+    try:
+        result = _adb(serial, "settings", "get", NAMESPACE, KEY)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        print(
+            f"[watch-battery-percent] warning: failed to read {NAMESPACE}:{KEY} on {serial}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    if result.returncode != 0:
+        print(
+            f"[watch-battery-percent] warning: settings get exited {result.returncode} on {serial}"
+            f"{_format_cmd_error(result)}",
+            file=sys.stderr,
+        )
+        return None
     return parse_setting_value(result.stdout)
 
 
-def _get_dumpsys(serial):
-    result = _adb(serial, "dumpsys", "settings", timeout=30)
+def _get_dumpsys(serial: str) -> str:
+    try:
+        result = _adb(serial, "dumpsys", "settings", timeout=30)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        print(
+            f"[watch-battery-percent] warning: failed to run dumpsys settings on {serial}: {exc}",
+            file=sys.stderr,
+        )
+        return ""
+    if result.returncode != 0:
+        print(
+            f"[watch-battery-percent] warning: dumpsys settings exited {result.returncode} on {serial}"
+            f"{_format_cmd_error(result)}",
+            file=sys.stderr,
+        )
+        return ""
     return result.stdout or ""
 
 
-def main(argv):
+def main(argv: Sequence[str]) -> int:
     if "--" not in argv:
         print(__doc__)
         return 2
     sep = argv.index("--")
-    host_args, command = argv[:sep], argv[sep + 1 :]
+    host_args, command = list(argv[:sep]), list(argv[sep + 1 :])
     if len(host_args) != 1 or not command:
         print(__doc__)
         return 2
     host = host_args[0]
 
-    serial = dev.resolve_adb(host)
+    try:
+        serial = str(dev.resolve_adb(host))
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(
+            f"[watch-battery-percent] warning: failed to resolve adb host {host!r}: {exc}; falling back to {host!r}",
+            file=sys.stderr,
+        )
+        serial = host
 
     before = _get_value(serial)
     dumpsys_before = _get_dumpsys(serial)
-    print("[watch-battery-percent] before=%r — running: %s" % (before, " ".join(command)))
+    print(f"[watch-battery-percent] before={before!r} — running: {' '.join(command)}")
 
-    rc = subprocess.call(command)
+    try:
+        rc = subprocess.call(command)
+    except FileNotFoundError as exc:
+        print(f"[watch-battery-percent] command not found: {command[0]} ({exc})", file=sys.stderr)
+        return 127
+    except OSError as exc:
+        print(f"[watch-battery-percent] failed to execute {command[0]}: {exc}", file=sys.stderr)
+        return 126
+    except KeyboardInterrupt:
+        print("[watch-battery-percent] interrupted", file=sys.stderr)
+        return 130
 
     after = _get_value(serial)
     dumpsys_after = _get_dumpsys(serial)
 
     record = build_evidence_record(host, command, before, after, dumpsys_before, dumpsys_after)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
-    out_path = OUT_DIR / ("%s-%s.json" % (host, ts))
-    out_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    try:
+        out_path = _write_evidence_atomic(OUT_DIR, host, record)
+    except OSError as exc:
+        print(
+            f"[watch-battery-percent] warning: failed to write evidence to {OUT_DIR}: {exc}",
+            file=sys.stderr,
+        )
+        if record["changed"]:
+            print(
+                f"[watch-battery-percent] CHANGED: {before!r} -> {after!r} (evidence not saved)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[watch-battery-percent] unchanged ({before!r}) (evidence not saved)")
+        return rc
 
     if record["changed"]:
         print(
-            "[watch-battery-percent] CHANGED: %r -> %r — evidence saved to %s (attach to issue #16)"
-            % (before, after, out_path),
+            f"[watch-battery-percent] CHANGED: {before!r} -> {after!r} — evidence saved to {out_path} "
+            "(attach to issue #16)",
             file=sys.stderr,
         )
     else:
-        print("[watch-battery-percent] unchanged (%r) — evidence saved to %s" % (before, out_path))
+        print(f"[watch-battery-percent] unchanged ({before!r}) — evidence saved to {out_path}")
 
     return rc
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("[watch-battery-percent] interrupted", file=sys.stderr)
+        raise SystemExit(130)
