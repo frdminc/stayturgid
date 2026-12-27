@@ -70,6 +70,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_ROOT_OS_SYMLINKS = frozenset({"var", "tmp", "etc"})
 
 
 class _StrictJsonError(ValueError):
@@ -364,22 +365,45 @@ def _open_parent_dir_nofollow(path: Path) -> int:
     raw_parent = _validate_path_str(str(parent), max_len=MAX_PATH_LEN, require_abs=True)
     if raw_parent is None:
         raise _UnsafeFileError("invalid parent directory path")
-    cur_fd = os.open("/", _O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    base_flags = _O_RDONLY | _O_DIRECTORY | _O_CLOEXEC
+    dir_flags = base_flags | _O_NOFOLLOW
+    symlink_dir_errnos = (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP), errno.ENOTDIR)
+    cur_fd = os.open("/", base_flags)
     try:
+        idx = 0
         for part in Path(raw_parent).parts[1:]:
             if part in ("", "."):
                 continue
             if part == "..":
                 raise _UnsafeFileError("parent traversal forbidden")
             try:
-                nxt_fd = os.open(part, _O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
                 os.mkdir(part, mode=0o700, dir_fd=cur_fd)
-                nxt_fd = os.open(part, _O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+                nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in symlink_dir_errnos:
+                    try:
+                        link_st = os.lstat(part, dir_fd=cur_fd)
+                    except OSError:
+                        link_st = None
+                    if (
+                        idx == 0
+                        and part in _ROOT_OS_SYMLINKS
+                        and link_st is not None
+                        and stat.S_ISLNK(link_st.st_mode)
+                        and link_st.st_uid == 0
+                    ):
+                        nxt_fd = os.open(part, base_flags, dir_fd=cur_fd)
+                    else:
+                        raise
+                else:
+                    raise
             os.close(cur_fd)
             cur_fd = nxt_fd
+            idx += 1
         return cur_fd
-    except OSError:
+    except BaseException:
         os.close(cur_fd)
         raise
 

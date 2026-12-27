@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import errno
 import io
 import json
 import os
@@ -160,6 +162,84 @@ def test_safe_io_atomic_write_and_refusals(tmp_path: Path) -> None:
     # Invalid paths refused.
     for bad in ("", "a\x00b", "a\nb", "a\u202eb", "a\ud800b", "../escape", "a/../b"):
         assert landing._read_text_safe(Path(bad), max_bytes=1024) == (None, True)
+
+
+def test_open_parent_dir_allows_root_os_var_symlink_but_rejects_deeper_or_nonroot_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_var = tmp_path / "private" / "var"
+    folders = fake_var / "folders"
+    target_dir = folders / "state"
+    target_dir.mkdir(parents=True)
+    deep_link = folders / "link_sub"
+    deep_link.symlink_to(target_dir)
+    deep_var_link = folders / "var"
+    deep_var_link.symlink_to(target_dir)
+
+    real_open = os.open
+    real_close = os.close
+    real_lstat = os.lstat
+    root_fds: set[int] = set()
+    root_var_fallbacks = 0
+    lstat_uid = 0
+    sim_errno = errno.ELOOP
+
+    def _spy_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        nonlocal root_var_fallbacks
+        if path == "/" and dir_fd is None:
+            fd = real_open(path, flags, mode)
+            root_fds.add(fd)
+            return fd
+        if path == "var" and dir_fd in root_fds:
+            if flags & os.O_NOFOLLOW:
+                raise OSError(sim_errno, "simulated macOS root /var symlink")
+            assert flags == (landing._O_RDONLY | landing._O_DIRECTORY | landing._O_CLOEXEC)
+            root_var_fallbacks += 1
+            return real_open(
+                str(fake_var), landing._O_RDONLY | landing._O_DIRECTORY | landing._O_NOFOLLOW | landing._O_CLOEXEC
+            )
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def _spy_close(fd: int) -> None:
+        root_fds.discard(fd)
+        real_close(fd)
+
+    def _spy_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+        if path == "var" and dir_fd in root_fds:
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, lstat_uid, 0, 0, 0, 0, 0))
+        if dir_fd is None:
+            return real_lstat(path)
+        return real_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    monkeypatch.setattr(os, "close", _spy_close)
+    monkeypatch.setattr(os, "lstat", _spy_lstat)
+
+    # Root-owned /var symlink fallback succeeds (for ELOOP and ENOTDIR) and writes atomically.
+    landing._write_atomic_checked(Path("/var/folders/state/services.json"), b'{"services": []}\n')
+    assert root_var_fallbacks == 1
+    assert (target_dir / "services.json").read_text(encoding="utf-8") == '{"services": []}\n'
+
+    sim_errno = errno.ENOTDIR
+    landing._write_atomic_checked(Path("/var/folders/state/services.json"), b'{"services": [1]}\n')
+    assert root_var_fallbacks == 2
+    assert (target_dir / "services.json").read_text(encoding="utf-8") == '{"services": [1]}\n'
+
+    # Deeper symlinked directory under /var/folders must fail closed.
+    sim_errno = errno.ELOOP
+    with pytest.raises(OSError):
+        landing._write_atomic_checked(Path("/var/folders/link_sub/services.json"), b"{}\n")
+
+    # Deeper symlink named "var" (idx >= 1) must still fail closed.
+    with pytest.raises(OSError):
+        landing._write_atomic_checked(Path("/var/folders/var/services.json"), b"{}\n")
+
+    # Non-root-owned root /var symlink (st_uid == 1000) must fail closed.
+    lstat_uid = 1000
+    with pytest.raises(OSError):
+        landing._write_atomic_checked(Path("/var/folders/state/services.json"), b"{}\n")
 
 
 def test_safe_state_migration_and_symlink_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -447,7 +527,7 @@ def test_http_routes_render_hide_rescan_health_and_main(tmp_path: Path, monkeypa
     assert landing.PORT == 8088
     assert landing._parse_port("8088") == 8088
     for bad_port in ("0", "65536", "-1", "abc", ""):
-        with pytest.raises(Exception):
+        with pytest.raises(argparse.ArgumentTypeError):
             landing._parse_port(bad_port)
     with patch.object(landing.app, "run", side_effect=KeyboardInterrupt):
         assert landing.main(["--port", "8088"]) == 130
