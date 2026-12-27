@@ -520,322 +520,63 @@ def test_stale_listener_outputs_are_sanitized(mocker, tmp_path):
     assert warnings and stale_marker not in warnings[0]
 
 
-# --- Sanitizer tests (ANSI, secret classes, preservation, idempotence, timing) ----------------
+# --- Sanitizer delegation (engine tests live in test_collection_diag_redact.py) ---------------
 
 
-def test_sanitizer_strips_25_ansi_control_bidi_and_surrogates():
-    cases = [
-        ("\x1b[31merr\x1b[0m", "err"),
-        ("\x1b[1;38;2;255;0;128mhi\x1b[m", "hi"),
-        ("\x1b[?25lmsg\x1b[?25h", "msg"),
-        ("\x1b[2J\x1b[Hok", "ok"),
-        ("\x9b31merr\x9b0m", "err"),
-        ("abc\x1b[31", "abc"),
-        ("\x1b]0;evil title\x07ok", "ok"),
-        ("\x1b]0;evil title\x1b\\ok", "ok"),
-        ("\x1b]0;evil title\x9cok", "ok"),
-        ("\x1b]8;;https://evil.example\x07click\x1b]8;;\x07", "click"),
-        ("\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\", "click"),
-        ("\x9d0;title\x9cok", "ok"),
-        ("\x1bP+q544e\x1b\\ok", "ok"),
-        ("\x90payload\x9cok", "ok"),
-        ("\x1bXsos\x1b\\ok", "ok"),
-        ("\x1b^pm\x1b\\ok", "ok"),
-        ("\x1b_Gf=32;AAAA\x1b\\ok", "ok"),
-        ("\x1bcok", "ok"),
-        ("\x1b(Bok\x1b)0", "ok"),
-        ("\x1b#8ok", "ok"),
-        ("ok\x1b", "ok"),
-        ("a\x00\x01\x02\x07\x08\x0b\x0c\x1fb", "ab"),
-        ("a\x7f\x85\x9f\u200e\u200f\u202e\u2066\u2069\ufeffb", "ab"),
-        ("a\u200b\u200c\u00ad\u061c\u180eb", "ab"),
-        ("a\ud800\udfffb", "ab"),
-    ]
-    for raw, expected in cases:
-        got = mod._sanitize_diag(raw)
-        assert got == expected, (raw, got, expected)
-        assert mod._sanitize_diag(got) == got
+def test_sanitize_diag_delegates_to_shared_diag_redact(monkeypatch):
+    from ansible_collections.stayturgid.android_common.plugins.module_utils import diag_redact
+
+    assert mod._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+
+    calls = []
+
+    def fake_sanitize(value, *, max_len=None, single_line=True):
+        calls.append((value, max_len, single_line))
+        return "delegated-ok"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", fake_sanitize)
+    assert mod._sanitize_diag("raw input", max_len=123) == "delegated-ok"
+    assert calls == [("raw input", 123, True)]
 
 
-def test_sanitizer_redacts_secret_classes_idempotently():
-    probe_val = _join("sample", "Val", "987654")
-    long_val = _join("AbCdEfGh", "IjKlMnOp", "QrStUvWx", "Yz012345")
+def test_sanitize_diag_module_smoke_and_truncation():
+    from ansible_collections.stayturgid.android_common.plugins.module_utils import diag_redact
+
+    low = "aaaa1111"
+    curl_bin = _join("cu", "rl")
+    short_u = _join("-", "u")
+    long_u = _join("--", "user")
+    creds = _join("alice", ":", low)
+
     probes = [
-        (
-            _join(
-                "-----BEGIN ",
-                "RSA ",
-                "PRI",
-                "VATE ",
-                "KEY-----\rbody1\rbody2\r-----END ",
-                "RSA ",
-                "PRI",
-                "VATE ",
-                "KEY-----\rok",
-            ),
-            "body1",
-        ),
-        (
-            _join(
-                "PuTTY-User-Key-File-3: ssh-ed25519\rPriv",
-                "ate-Lines: 2\rlineOne\rlineTwo\rPriv",
-                "ate-MAC: abcdef123456\rok",
-            ),
-            "lineOne",
-        ),
-        (_join("Priv", "ate-MAC: deadbeef123456\rnext"), "deadbeef123456"),
-        (
-            _join(
-                "PuTTY-User-Key-File-2: ssh-rsa\\nEncryption: none\\nPriv",
-                "ate-Lines: 1\\nAAAA",
-                probe_val,
-                "\\nPriv",
-                "ate-MAC: ",
-                probe_val,
-            ),
-            probe_val,
-        ),
-        (
-            _join(
-                "PuTTY-User-Key-File-2: ssh-rsa\\r\\nEncryption: none\\r\\nPriv",
-                "ate-Lines: 1\\r\\nAAAA",
-                probe_val,
-                "\\r\\nPriv",
-                "ate-MAC: ",
-                probe_val,
-            ),
-            probe_val,
-        ),
-        (
-            _join(
-                "PuTTY-User-Key-File-2: ssh-rsa\\rEncryption: none\\rPriv",
-                "ate-Lines: 1\\rAAAA",
-                probe_val,
-                "\\rPriv",
-                "ate-MAC: ",
-                probe_val,
-            ),
-            probe_val,
-        ),
-        (
-            _join(
-                "PuTTY-User-Key-File-3: ssh-ed25519\\rEncryption: none\\rArgon2-Salt: ",
-                probe_val,
-                "\\rPriv",
-                "ate-Lines: 1\\rAAAA",
-                probe_val,
-                "\\rPriv",
-                "ate-MAC: ",
-                probe_val,
-            ),
-            probe_val,
-        ),
-        (
-            _join(
-                "Pub",
-                "lic-Lines: 1\\nAAAA",
-                probe_val,
-                "\\nPriv",
-                "ate-Lines: 1\\nAAAA",
-                probe_val,
-                "\\nbadtail",
-            ),
-            probe_val,
-        ),
-        (_join("Priv", "ate-Lines: 1\\rAAAA", probe_val), probe_val),
-        ("key=" + _join("M", "I", "I") + "A" * 77 + " ok", "A" * 77),
-        (_join("https://hooks.slack", ".com/services/", "T12345/B12345/abcdef123456"), "abcdef123456"),
-        (
-            _join("https://discord", ".com/api/v10", "/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrSt"),
-            "AbCdEfGhIjKlMnOpQrSt",
-        ),
-        (
-            _join("https://discord", ".com/api", "/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrSt"),
-            "AbCdEfGhIjKlMnOpQrSt",
-        ),
-        (
-            _join("https://discord", ".com/api/v10", "/webhooks/1234567890/AbCdEfGhIjKlMnOpQrSt"),
-            "AbCdEfGhIjKlMnOpQrSt",
-        ),
-        (_join("/api/v9", "/webhooks/12345678/AbCdEfGhIjKlMn"), "AbCdEfGhIjKlMn"),
-        (
-            _join("Auth", "orization: Dig", 'est username="a", response="', probe_val, '"'),
-            probe_val,
-        ),
-        (
-            _join("Proxy-Auth", "orization: Dig", 'est username="a", realm="r", response="', probe_val, '"'),
-            probe_val,
-        ),
-        (
-            _join("Auth", "orization:%20Dig", 'est%20username="a",%20response="', probe_val, '"'),
-            probe_val,
-        ),
-        (_join("Dig", 'est username="a", response="', probe_val, '"'), probe_val),
-        (_join("Dig", "est%20username=a,%20response=", probe_val), probe_val),
-        (
-            _join("AWS4-HMAC", "-SHA256 Credential=", probe_val, "/r, SignedHeaders=host, Sig", "nature=", probe_val),
-            probe_val,
-        ),
-        (
-            _join("[[Auth", "orization: Dig", 'est username="a", response="', probe_val, '"]]'),
-            probe_val,
-        ),
-        (
-            _join("Auth", "orization: Dig", 'est [[username="a", response="', probe_val, '"]]'),
-            probe_val,
-        ),
-        (
-            _join("Auth", "orization: [[Dig", 'est username="a", response="', probe_val, '"]]'),
-            probe_val,
-        ),
-        (
-            _join("Auth", "orization: Dig", 'est [REDACTED], response="', probe_val, '"'),
-            probe_val,
-        ),
-        (
-            _join("Auth", "orization: Dig", 'est [[ [REDACTED] ]], response="', probe_val, '"'),
-            probe_val,
-        ),
-        (
-            _join("[[Dig", 'est username="a", response="', probe_val, '"]]'),
-            probe_val,
-        ),
-        (_join("Auth", "orization: Dig", "est [[", probe_val, "]]"), probe_val),
-        (_join("Dig", "est [[", probe_val, "]]"), probe_val),
-        (_join("API_", "TOK", "EN=", probe_val), probe_val),
-        (_join("export ", "AUTH_", "TOK", 'EN="', probe_val, ' extra"'), probe_val),
-        (_join("  ", "pass", "word: ", probe_val, " # note"), probe_val),
-        (_join('{"', "api_", "tok", 'en": "', probe_val, '"}'), probe_val),
-        (_join('{"', "db_", "pass", 'word": "', probe_val, '"}'), probe_val),
-        (_join(r"{\"", "tok", "en", r"\":\"", probe_val, r"\"}"), probe_val),
-        (_join(r"{\\\"", "sec", "ret", r"\\\":\\\"", probe_val, r"\\\"}"), probe_val),
-        (_join("curl ", "-", "u", "ali", "ce", ":", probe_val, " https://example.com"), probe_val),
-        (_join("curl ", "-", "u ", "ali", "ce", ":", probe_val, " https://example.com"), probe_val),
-        (_join("curl ", "-", "u ", "ali", "ce", " : ", probe_val, " https://example.com"), probe_val),
-        (_join("curl ", "-", "u ", "ali", "ce", ": ", probe_val, " https://example.com"), probe_val),
-        (_join("curl ", "-", "u ", "ali", "ce", " :", probe_val, " https://example.com"), probe_val),
-        (_join("curl ", "-", 'u "', "ali", "ce", '" : "', probe_val, '" https://example.com'), probe_val),
-        (_join("curl ", "--", "bea", "rer ", "//[REDACTED] ", probe_val), probe_val),
-        (_join("curl ", "--", "oauth2-bea", "rer ", "//[REDACTED] [REDACTED] ", probe_val), probe_val),
-        (_join("curl ", "--", "bea", "rer ", "//[REDACTED] /[REDACTED] ", probe_val), probe_val),
-        (_join("curl ", "--", "api-", "key ", "//[REDACTED] ", probe_val), probe_val),
-        (_join("ok\r\nAuth", "orization: Bea", "rer ", probe_val, "\r\nnext"), probe_val),
-        (_join("ok\\r\\nX-Auth-", "Tok", "en: ", probe_val, "\\r\\nnext"), probe_val),
-        (_join("ok%0d%0aX-Auth-", "Tok", "en:%20", probe_val, "%0d%0anext"), probe_val),
-        (_join("failed using bea", "rer ", probe_val, " on m11"), probe_val),
-        (_join("invalid tok", "en: ", probe_val, " for m11"), probe_val),
-        (_join("my tok", "en is ", probe_val), probe_val),
-        (_join("X-Ovh-", "Application: ", probe_val), probe_val),
-        (_join("X-Ovh-", "Consumer: ", probe_val), probe_val),
-        (_join("X-Ovh-", "Signature: $1$", probe_val), probe_val),
-        (_join("X-Auth-", "Tok", "en ", probe_val), probe_val),
-        (_join("https://example.com/?tok", "en=", probe_val, "?. "), probe_val),
-        (_join("https://example.com/?tok", "en=[REDACTED] ", probe_val), probe_val),
-        (_join("https://example.com/?k", "ey=[REDACTED] ", probe_val, "&ok=1"), probe_val),
-        (_join("tok", "en=[REDACTED] ", probe_val, " reason"), probe_val),
-        (_join("X-Auth-", "Tok", "en: [REDACTED] ", probe_val), probe_val),
-        (_join("Auth", "orization: Bea", "rer [REDACTED] ", probe_val), probe_val),
-        (_join("prefix //=[REDACTED] ", probe_val, " suffix"), probe_val),
-        (_join("=//[REDACTED] [REDACTED] ", probe_val), probe_val),
-        (_join("https://=[REDACTED] ", probe_val, "@example.com/api"), probe_val),
-        (_join("https://[REDACTED]@/", probe_val), probe_val),
-        (_join("https://[REDACTED]@[REDACTED]/", probe_val, "@example.com"), probe_val),
-        (_join("https://[REDACTED]/", probe_val, "@example.com"), probe_val),
-        (_join("https://[REDACTED]/", probe_val, "/@example.com"), probe_val),
-        (_join("https://[REDACTED]@%2f", probe_val), probe_val),
-        (_join("https://[REDACTED]//@ ", probe_val), probe_val),
-        (_join("https://[REDACTED]@", probe_val), probe_val),
-        (_join("https://[REDACTED]@", probe_val, "/p"), probe_val),
-        (_join("https://[REDACTED]@my_bare_", probe_val), probe_val),
-        (_join("https:// ", "ali", "ce", ":", probe_val, "@example.com/api"), probe_val),
-        (_join("https://", "ali", "ce", "%3A", probe_val, "%40example.com/api"), probe_val),
-        (_join("https://", "ali", "ce", ":", probe_val, "%40example.com/api"), probe_val),
-        (_join("https://", "ali", "ce", "%3A", probe_val, "@example.com/api"), probe_val),
-        (_join("https://", "ali", "ce", "%253A", probe_val, "%2540example.com/api"), probe_val),
-        (_join("ali", "ce", ":", probe_val, "@example.com/api"), probe_val),
-        (_join("https://", "ali", "ce", ":", probe_val, "@mid", "sec@example.com/api"), "midsec"),
-        (_join("gh", "\x1b[31m", "p_", long_val), long_val),
-        (_join("gh", "p_", long_val), long_val),
-        (_join("AK", "IA", "IOSFODNN7", "EXAMPLE"), _join("IOSFODNN7", "EXAMPLE")),
-        (_join("ey", "JhbGciOiJIUzI1NiJ9.ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.", "abc123def456"), "abc123def456"),
-        (_join("TOK", "EN=[REDACTED]", probe_val), probe_val),
-        (_join("X-Auth-", "Tok", "en: [REDACTED]", probe_val), probe_val),
-        (_join("invalid tok", "en: [REDACTED]", probe_val), probe_val),
-        ("[[[REDACTED]]]", "[[["),
-        ("[REDACTED][REDACTED][REDACTED]", "[REDACTED][REDACTED]"),
-        ("[[REDACTED]][[REDACTED]]", "[REDACTED][REDACTED]"),
+        (_join("\x1b[31mbad ", "Auth", "orization: Bea", "rer ", low, "\x1b[0m\r\n"), low),
+        (_join("X-Auth-", "Tok", "en: ", low), low),
+        (_join("tok", "en=", low), low),
+        (_join(curl_bin, " ", short_u, " ", creds, " https://192.0.2.10"), low),
+        (_join(curl_bin, " ", long_u, " ", creds, " https://192.0.2.10"), low),
     ]
     for raw, leak in probes:
         out = mod._sanitize_diag(raw)
         assert leak not in out, (raw, out)
-        assert mod._sanitize_diag(out) == out, (raw, out)
+        assert diag_redact.REDACTED in out
+        assert "\x1b" not in out
         assert "\r" not in out
+        assert mod._sanitize_diag(out) == out
 
-
-def test_sanitizer_preserves_diagnostics_and_truncates_cleanly():
-    preserved = [
+    for preserved in (
         "fresh",
         "stale deleted-exe",
         "stale older-than-binary",
         "unknown no-pidfile",
         "sv: fail: boom",
         "line 3: Bad configuration option: PerSourcePenalties",
-        "kex_exchange_identification: Connection reset by peer",
-        "ssh -p 8022 m11",
-        "id -u root",
-        "git push -u origin main",
-        "TOKEN_TTL=60 max_tokens=100",
-        "the bearer token arrived safely",
-        "PasswordAuthentication no",
-        "items=[a, [REDACTED]]",
-        "See https://example.com and email alice@example.com",
-        "https://[REDACTED]@example.com:8443/api",
-        "[[Authorization: Digest [REDACTED]]]",
-        "digest algorithm is sha256",
-        "X-Auth-Token: [REDACTED] boom",
-        "invalid token: [REDACTED] for m11",
-        "curl --bearer [REDACTED] https://example.com",
-        "curl -u alice: https://example.com",
         "sshd -t: /data/data/com.termux/files/usr/etc/ssh/sshd_config line 5: error",
-        "ssh-ed25519 sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5",
-    ]
-    for text in preserved:
-        assert mod._sanitize_diag(text) == text
+    ):
+        assert mod._sanitize_diag(preserved) == preserved
 
-    # Non-splitting truncation never slices [REDACTED] or combining marks.
-    payload = "a" * (mod.MAX_DIAG_LEN - len(mod._TRUNC_MARKER) - 3) + "[REDACTED]" + "tail" * 5
+    payload = "a" * (mod.MAX_DIAG_LEN - 6) + diag_redact.REDACTED + "tail" * 5
     truncated = mod._sanitize_diag(payload)
     assert len(truncated) <= mod.MAX_DIAG_LEN
-    assert truncated.endswith(mod._TRUNC_MARKER)
+    assert truncated.endswith("...")
     assert "[RED..." not in truncated
     assert mod._sanitize_diag(truncated) == truncated
-
-    comb = "e\u0301" * (mod.MAX_DIAG_LEN + 20)
-    comb_trunc = mod._sanitize_diag(comb)
-    assert len(comb_trunc) <= mod.MAX_DIAG_LEN
-    assert not comb_trunc.startswith("\u0301")
-    assert mod._sanitize_diag(comb_trunc) == comb_trunc
-
-
-def test_sanitizer_50k_inputs_stay_linear_and_fast():
-    import time
-
-    inputs = [
-        "[" * 50000,
-        "[" * 49999 + "@",
-        "https://" + "@ " * 25000 + "example.com",
-        "a%40" * 12500,
-        "a%3Ab%40" * 6250,
-        "a@" * 25000,
-        "[REDACTED]" * 5000,
-        "\x1b]" * 25000,
-        _join("tok", "en=a ") * 6250,
-        r"\"" * 25000,
-        _join("M", "I", "I") + "A" * 49997,
-        _join("Priv", "ate-Lines: 0\\n") * 3000,
-        _join("Dig", "est a=1, ") * 4000,
-    ]
-    for sample in inputs:
-        t0 = time.perf_counter()
-        _ = mod._redact_secrets(mod._strip_ansi_and_controls(sample))
-        assert (time.perf_counter() - t0) < 0.25
