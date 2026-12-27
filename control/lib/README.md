@@ -54,6 +54,7 @@ ANDROID_SERIAL="$(./control/lib/resolve_adb.py oneui-device)" fdroidcl install c
 | `a11y_services.py`                                 | Accessibility service merge/profiles                          |
 | `termux_api.py` / `termux_ssh_bootstrap.py`        | Termux API + SSH bootstrap                                    |
 | `stayturgid_root.py`                               | Repo-root discovery                                           |
+| `diag_redact.py`                                   | Shared linear-time diagnostic redactor and sanitizer          |
 | `*.json` profiles                                  | a11y / fleet app profile defaults                             |
 
 See [docs/architecture/components/control.md](../../docs/architecture/components/control.md), and [docs/architecture/components/screen-control-lease.md](../../docs/architecture/components/screen-control-lease.md).
