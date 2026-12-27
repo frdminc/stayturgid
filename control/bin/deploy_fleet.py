@@ -252,6 +252,7 @@ def install_collections() -> None:
         check=True,
         stdout=subprocess.DEVNULL,
         cwd=REPO_ROOT,
+        timeout=300,
     )
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(current_hash)

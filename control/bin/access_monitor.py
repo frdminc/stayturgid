@@ -107,7 +107,7 @@ def _identity_ok(addr, usb_serial):
 def adb_reachable(addrs, usb_serial="-"):
     """First adb endpoint that answers and is the inventory device (stale LAN IPs may be another phone's)."""
     try:
-        listed = subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=15).stdout
+        listed = subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=15, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         listed = ""
     for addr in addrs:
@@ -116,7 +116,7 @@ def adb_reachable(addrs, usb_serial="-"):
                 return "adb:%s" % addr
             continue
         try:
-            out = subprocess.run([ADB, "connect", addr], capture_output=True, text=True, timeout=15).stdout
+            out = subprocess.run([ADB, "connect", addr], capture_output=True, text=True, timeout=15, check=False).stdout
             if "connected to" in out and _identity_ok(addr, usb_serial):
                 return "adb:%s" % addr
         except (OSError, subprocess.TimeoutExpired):
