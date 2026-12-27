@@ -449,6 +449,11 @@ def fetch_bounded_url(
                     raise ValueError(f"response exceeds maximum size ({clean_max_bytes} bytes)")
             data = resp.read(clean_max_bytes + 1)
     except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                exc.close()
+            except OSError:
+                pass
         raise RuntimeError(f"HTTP request failed: {_truncate_diagnostic(str(exc))}") from exc
 
     if type(data) is not bytes:
@@ -1237,27 +1242,60 @@ def _sanitized_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict
 
 def _terminate_process_safely(proc: subprocess.Popen[bytes]) -> None:
     """Terminate a child process (and its process group when pid > 1) and reap it cleanly."""
-    if proc.poll() is not None:
-        return
     pid = getattr(proc, "pid", 0)
-    use_pg = type(pid) is int and pid > 1 and hasattr(os, "killpg")
-    try:
-        if use_pg:
-            os.killpg(pid, signal.SIGTERM)
-        else:
+    use_pg = (
+        type(pid) is int and pid > 1 and hasattr(os, "killpg") and (not hasattr(os, "getpgrp") or pid != os.getpgrp())
+    )
+    if not use_pg:
+        if proc.poll() is not None:
+            return
+        try:
             proc.terminate()
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    try:
-        proc.wait(timeout=0.2)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        if use_pg:
-            os.killpg(pid, signal.SIGKILL)
-        else:
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.wait(timeout=0.2)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
             proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        proc.poll()
+        return
+    except (PermissionError, OSError):
+        pass
+
+    deadline = time.monotonic() + 0.2
+    while True:
+        proc.poll()
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+            return
+        except (PermissionError, OSError):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        time.sleep(min(0.02, remaining))
+
+    try:
+        os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
     try:

@@ -399,8 +399,11 @@ def test_fetch_bounded_url_guards_and_errors(monkeypatch: pytest.MonkeyPatch) ->
     req = urllib.request.Request("https://accounts.google.com/EmbeddedSetup", method="GET")
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         handler.redirect_request(req, None, 302, "Found", http.client.HTTPMessage(), "https://evil.example/")
-    assert exc_info.value.code == 302
-    assert "redirects" in str(exc_info.value.reason)
+    try:
+        assert exc_info.value.code == 302
+        assert "redirects" in str(exc_info.value.reason)
+    finally:
+        exc_info.value.close()
 
     class _FakeResp:
         def __init__(self, body: bytes, cl: str | None = None, url: str = mod.EMBEDDED_SETUP) -> None:
@@ -461,6 +464,28 @@ def test_fetch_bounded_url_guards_and_errors(monkeypatch: pytest.MonkeyPatch) ->
             mod.fetch_bounded_url(mod.EMBEDDED_SETUP, timeout=2.5, max_bytes=10)
         assert leak_tok not in str(rt_exc.value)
         assert "[REDACTED]" in str(rt_exc.value)
+
+    # HTTPError response socket is closed before RuntimeError is raised
+    closed = [False]
+
+    class _TrackingFp(io.BytesIO):
+        def close(self) -> None:
+            closed[0] = True
+            super().close()
+
+    http_err = urllib.error.HTTPError(
+        mod.EMBEDDED_SETUP,
+        502,
+        f"bad gateway {leak_tok}",
+        http.client.HTTPMessage(),
+        _TrackingFp(b"err"),
+    )
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: _FakeOpener(http_err))
+    with pytest.raises(RuntimeError) as http_rt_exc:
+        mod.fetch_bounded_url(mod.EMBEDDED_SETUP, timeout=2.5, max_bytes=10)
+    assert closed[0] is True
+    assert leak_tok not in str(http_rt_exc.value)
+    assert "[REDACTED]" in str(http_rt_exc.value)
 
 
 # ---------------------------------------------------------------------------
@@ -1018,3 +1043,82 @@ def test_run_subprocess_bounded_truncation_timeout_and_env_allowlist(monkeypatch
     assert blocked_var not in env_keys
     assert "PATH" in env_keys
     assert "HOME" in env_keys
+
+
+def test_terminate_process_safely_kills_surviving_descendant_after_leader_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal as _signal
+
+    class _FakeLeader:
+        def __init__(self, pid: int, returncode: int | None) -> None:
+            self.pid = pid
+            self._rc = returncode
+            self.terminated = False
+            self.killed = False
+            self.polls = 0
+            self.waits: list[float | None] = []
+
+        def poll(self) -> int | None:
+            self.polls += 1
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits.append(timeout)
+            return 0 if self._rc is None else self._rc
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+    own_pgrp = os.getpgrp()
+    child_pid = own_pgrp + 1000
+    signals: list[tuple[int, int]] = []
+    now = [0.0]
+
+    def _adv_mono() -> float:
+        now[0] += 0.11
+        return now[0]
+
+    def _fake_killpg(pgid: int, sig: int) -> None:
+        signals.append((pgid, sig))
+        if sig == 0:
+            # Simulate surviving SIGTERM-ignoring descendant even after leader exited
+            return
+
+    monkeypatch.setattr(mod.os, "killpg", _fake_killpg)
+    monkeypatch.setattr(mod.time, "monotonic", _adv_mono)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    # 1. Leader already exited (poll() == 0) while group survives -> must escalate to SIGKILL
+    leader = _FakeLeader(child_pid, 0)
+    mod._terminate_process_safely(leader)
+    assert signals[0] == (child_pid, _signal.SIGTERM)
+    assert any(sig == 0 for _pg, sig in signals)
+    assert signals[-1] == (child_pid, _signal.SIGKILL)
+    assert leader.polls >= 1
+    assert leader.waits == [2.0]
+
+    # 2. Group exits during SIGTERM -> ProcessLookupError returns without SIGKILL
+    signals.clear()
+
+    def _fake_killpg_gone(pgid: int, sig: int) -> None:
+        signals.append((pgid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(mod.os, "killpg", _fake_killpg_gone)
+    gone_leader = _FakeLeader(child_pid, 0)
+    mod._terminate_process_safely(gone_leader)
+    assert signals == [(child_pid, _signal.SIGTERM)]
+    assert gone_leader.polls == 1
+
+    # 3. Own process group must never be passed to os.killpg
+    signals.clear()
+    monkeypatch.setattr(mod.os, "killpg", _fake_killpg)
+    self_group_proc = _FakeLeader(own_pgrp, None)
+    mod._terminate_process_safely(self_group_proc)
+    assert signals == []
+    assert self_group_proc.terminated is True
+    assert self_group_proc.killed is False
