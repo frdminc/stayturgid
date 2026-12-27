@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import http.client
@@ -751,493 +750,139 @@ def test_home_env_and_subprocess_guards(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 # ---------------------------------------------------------------------------
-# Day-1 diagnostic sanitizer tests
+# Diagnostic sanitizer delegation & active-secret tests
 # ---------------------------------------------------------------------------
 
 
-def _build_secret_probes() -> list[tuple[str, str, str]]:
-    pem_begin = _join("-----BEGIN ", "RSA ", "PRIV", "ATE ", "KEY-----")
-    pem_end = _join("-----END ", "RSA ", "PRIV", "ATE ", "KEY-----")
-    openssh_begin = _join("-----BEGIN ", "OPENSSH ", "PRIV", "ATE ", "KEY-----")
-    openssh_end = _join("-----END ", "OPENSSH ", "PRIV", "ATE ", "KEY-----")
-    pgp_begin = _join("-----BEGIN ", "PGP ", "PRIV", "ATE ", "KEY ", "BLOCK-----")
-    pgp_end = _join("-----END ", "PGP ", "PRIV", "ATE ", "KEY ", "BLOCK-----")
-    aws_key = _join("AK", "IA", "0123", "4567", "89AB", "CDEF")
-    aws_sts = _join("AS", "IA", "FEDC", "BA98", "7654", "3210")
-    gh_pat = _join("gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
-    gh_fine = _join("github", "_pat_", "11AA22BB", "33CC44DD", "55EE66FF", "77GG88HH")
-    gl_pat = _join("gl", "pat-", "AbCdEf0123456789xyzw")
-    oai_key = _join("sk", "-", "AbCdEfGhIjKlMnOpQrStUvWxYz01234")
-    ant_key = _join("sk", "-ant-", "api03-AbCdEfGhIjKlMnOpQr")
-    proj_key = _join("sk", "-proj-", "AbCdEfGhIjKlMnOpQrStUv")
-    stripe_live = _join("sk", "_live_", "0123456789AbCdEfGhIj")
-    stripe_rk = _join("rk", "_live_", "0123456789AbCdEfGhIj")
-    gcp_key = _join("AI", "za", "SyAbCdEfGhIjKlMnOpQrStUvWxYz01")
-    slack_key = _join("xo", "xb-", "1234567890-abcdef1234")
-    slack_hook = _join(
-        "https://", "hooks.", "slack.com/", "services/", "T00000000/", "B00000000/", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX"
-    )
-    hf_key = _join("hf", "_", "AbCdEfGhIjKlMnOpQrStUvWxYz")
-    npm_key = _join("npm", "_", "0123456789AbCdEfGhIjKlMn")
-    sg_key = _join("SG", ".", "AbCdEfGhIjKlMnOpQr", ".", "StUvWxYz0123456789")
-    jwt = _join("eyJhbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y")
-    basic_b64 = base64.b64encode(_join("admin", ":", "s3cr3t", "val").encode("ascii")).decode("ascii")
-    pem_body = _join("MI", "IE", "owIBAAKCAQEAtestbody")
-    sigv4_scheme = _join("AWS4", "-HMAC-", "SHA256")
-    sigv4_cred = _join("Cred", "ential", "=")
-    sigv4_sig = _join("Sign", "ature", "=")
-    sigv4_scope = _join("/20260101/us-east-1/s3/", "aws4", "_request")
-    sigv4_short_scope = _join("/d/r/s/", "aws4", "_request")
-    return [
-        ("uri_basic", _join("http://", "alice", ":", "s3cr3t", "@db.local:5432/app"), "s3cr3t"),
-        ("uri_https", _join("https://", "bob", ":", "pw999", "@api.example/v1"), "pw999"),
-        ("uri_empty_user", _join("redis://", ":", "redispw", "@127.0.0.1:6379/0"), "redispw"),
-        ("uri_token_only", _join("https://", "tokonly99", "@api.example/v1"), "tokonly99"),
-        ("uri_at_in_pw", _join("https://", "u", ":", "p@ssword!", "@host.local/path"), "p@ssword!"),
-        ("uri_slash_in_pw", _join("https://", "alice", ":", "sec/retpw", "@host.local/path"), "sec/retpw"),
-        ("slash_only_pw_1", _join("https://", "alice", ":/", "@host.local/path"), "alice:/"),
-        ("slash_only_pw_2", _join("https://", "alice", "://", "@host.local/path"), "alice://"),
-        ("slash_only_pw_empty_u", _join("http://", ":/", "@host.local/path"), ":/@"),
-        ("slash_only_pw_pct1", _join("https%3A%2F%2F", "alice", "%3A%2F", "%40host.local"), "alice%3A%2F"),
-        ("at_slash_bare_uri", _join("https://", "alice", ":", "barepw", "@/path"), "barepw"),
-        ("at_slash_bare_token", _join("alice", ":", "baretok9", "@/"), "baretok9"),
-        ("redacted_scheme_creds", _join("[REDACTED]://", "alice", ":", "smugpw", "@host.local/a"), "smugpw"),
-        (
-            "q_next_pct1",
-            _join("https://app.local/cb?next=http%3A%2F%2F", "alice", "%3A", "pct1pw", "%40db.local%2Fa&ok=1"),
-            "pct1pw",
-        ),
-        (
-            "q_next_pct2",
-            _join(
-                "https://app.local/cb?next=http%253A%252F%252F", "alice", "%253A", "pct2pw", "%2540db.local%252Fa&ok=1"
-            ),
-            "pct2pw",
-        ),
-        ("bare_q_next_enc", _join("next=", "alice", "%3A", "bnextpw", "%40db.local"), "bnextpw"),
-        ("bare_q_next_enc_scheme", _join("next=https%3A%2F%2F", "alice", "%3A", "bsnextpw", "%40db.local"), "bsnextpw"),
-        ("proto_rel_creds", _join("next=//", "alice", ":", "protopw", "@evil.local/x"), "protopw"),
-        ("eq_dbl_slash_query", _join("https://host.local/api?to", "ken=//", "qssSecret99&ok=1"), "qssSecret99"),
-        ("eq_dbl_slash_path", _join("https://host.local/api?api_", "key=//", "dir/sec88&ok=1"), "sec88"),
-        ("eq_dbl_slash_bare_tok", _join("to", "ken=//", "bareSS77"), "bareSS77"),
-        ("eq_dbl_slash_bare_pw", _join("pass", "word", "=//", "barePassSS"), "barePassSS"),
-        ("pct_kv_token", _join("https://host.local/?to", "ken%3D", "pctKvSecret&a=1"), "pctKvSecret"),
-        ("q_pct5f", _join("https://host.local/api?access%5Fto", "ken=", "pct5fSec1&ok=1"), "pct5fSec1"),
-        ("q_pct255f", _join("https://host.local/api?access%255Fto", "ken=", "pct255fSec2&ok=1"), "pct255fSec2"),
-        ("q_pct5f_api_key", _join("https://host.local/api?api%5F", "key%3D", "pct5fApi3%26ok%3D1"), "pct5fApi3"),
-        ("matrix_jsess", _join("https://host.local/app;jsession", "id=", "jsessSec4?ok=1"), "jsessSec4"),
-        ("matrix_jsess_enc", _join("https://host.local/app%3Bjsession", "id%3D", "jsessEnc5%26ok%3D1"), "jsessEnc5"),
-        ("bare_pct23_id", _join("app.example/cb%23id_to", "ken=", "pct23IdSec6"), "pct23IdSec6"),
-        ("bare_pct23_id_enc", _join("app.example/cb%23id_to", "ken%3D", "pct23IdEnc7%26x%3D1"), "pct23IdEnc7"),
-        ("bare_pct2523_id", _join("app.example/cb%2523id_to", "ken=", "pct2523IdSec8"), "pct2523IdSec8"),
-        (
-            "bare_pct2523_id_enc",
-            _join("app.example/cb%2523id_to", "ken%253D", "pct2523IdEnc9%2526x%253D1"),
-            "pct2523IdEnc9",
-        ),
-        ("bare_q_acc_pct", _join("cb%3Faccess_to", "ken%3D", "accPctSec10%26ok%3D1"), "accPctSec10"),
-        ("bare_q_acc_pct2", _join("cb%253Faccess%255Fto", "ken%253D", "accPct2Sec11%2526ok%253D1"), "accPct2Sec11"),
-        ("kv_pw", _join("pass", "word", "=", "kvVal123"), "kvVal123"),
-        ("kv_json_pw", _join('{"pass', 'word": "', 'jsonVal888"}'), "jsonVal888"),
-        ("kv_json_esc_token", _join('{\\"to', 'ken\\": \\"', 'escTok777\\"}'), "escTok777"),
-        ("kv_client_secret", _join("client_", "secret", "=", "clSec666"), "clSec666"),
-        ("auth_bearer_plain", _join("Authorization: ", "Bearer ", "tok_plain_12345"), "tok_plain_12345"),
-        ("auth_basic_plain", _join("Authorization: ", "Basic ", basic_b64), basic_b64),
-        ("proxy_auth_bearer", _join("Proxy-Authorization: ", "Bearer ", "proxytok_555"), "proxytok_555"),
-        (
-            "auth_digest",
-            _join('Authorization: Digest username="adm", realm="ci", nonce="n1", response="', 'deadbeef1234"'),
-            "deadbeef1234",
-        ),
-        (
-            "auth_hawk",
-            _join('Authorization: Hawk id="u1", ts="123", nonce="n1", mac="', 'hawkmac9988"'),
-            "hawkmac9988",
-        ),
-        (
-            "auth_sigv4",
-            _join(
-                "Authorization: ",
-                sigv4_scheme,
-                " ",
-                sigv4_cred,
-                aws_key,
-                sigv4_scope,
-                ", SignedHeaders=host, ",
-                sigv4_sig,
-                "abcd",
-                "1234ef",
-            ),
-            _join("abcd", "1234ef"),
-        ),
-        ("cookie_header", _join("Cookie: session_id=", "sess_abc123; other=val99"), "sess_abc123"),
-        ("x_api_key_header", _join("X-API-Key: ", "xak_secret_42"), "xak_secret_42"),
-        ("standalone_bearer", _join("failed with Bearer ", "sb_tok_987654"), "sb_tok_987654"),
-        ("standalone_basic", _join("header Basic ", basic_b64), basic_b64),
-        ("standalone_digest", _join('Digest username="adm", response="', 'digresp99"'), "digresp99"),
-        ("standalone_hawk", _join('Hawk id="adm", mac="', 'hawkresp99"'), "hawkresp99"),
-        (
-            "standalone_sigv4",
-            _join(sigv4_scheme, " ", sigv4_cred, aws_key, sigv4_short_scope, ", ", sigv4_sig, "sig", "9988"),
-            _join("sig", "9988"),
-        ),
-        ("standalone_sigv4_cred", _join(sigv4_cred, aws_key, sigv4_scope), aws_key),
-        ("pem_rsa", _join(pem_begin, "\n", pem_body, "\n", pem_end), pem_body),
-        ("pem_openssh", _join(openssh_begin, "\\n", pem_body, "\\n", openssh_end), pem_body),
-        ("pem_pgp", _join(pgp_begin, "\n", pem_body, "\n", pgp_end), pem_body),
-        ("pem_unclosed", _join(pem_begin, "\n", pem_body, "truncated"), pem_body),
-        ("key_aws_id", _join("key=", aws_key), aws_key),
-        ("key_aws_sts", _join("id ", aws_sts), aws_sts),
-        ("key_gh_pat", _join("err ", gh_pat), gh_pat),
-        ("key_gh_fine", _join("err ", gh_fine), gh_fine),
-        ("key_gl_pat", _join("err ", gl_pat), gl_pat),
-        ("key_openai", _join("err ", oai_key), oai_key),
-        ("key_anthropic", _join("err ", ant_key), ant_key),
-        ("key_proj", _join("err ", proj_key), proj_key),
-        ("key_stripe_live", _join("err ", stripe_live), stripe_live),
-        ("key_stripe_rk", _join("err ", stripe_rk), stripe_rk),
-        ("key_gcp", _join("err ", gcp_key), gcp_key),
-        ("key_slack", _join("err ", slack_key), slack_key),
-        ("key_slack_hook", _join("POST ", slack_hook), "XXXXXXXXXXXXXXXXXXXXXXXX"),
-        ("key_hf", _join("err ", hf_key), hf_key),
-        ("key_npm", _join("err ", npm_key), npm_key),
-        ("key_sendgrid", _join("err ", sg_key), sg_key),
-        ("key_jwt", _join("err ", jwt), jwt),
+def test_sanitize_diag_delegates_to_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    import diag_redact
+
+    lib_dir = str(REPO / "control" / "lib")
+    assert lib_dir in sys.path
+    assert mod._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+    assert mod._REDACTED == diag_redact.REDACTED
+
+    before = sys.path.count(lib_dir)
+    _load_module("ci_fetch_sign_reload_check", SCRIPT_PATH)
+    assert sys.path.count(lib_dir) == before
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def fake_shared(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "delegated"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", fake_shared)
+    assert mod._sanitize_diag("hello") == "delegated"
+    assert mod._sanitize_diag("world", max_len=42) == "delegated"
+    assert mod._sanitize_diag("unbounded", max_len=None) == "delegated"
+    assert mod._sanitize_diag("zero", max_len=0) == "delegated"
+    assert mod._sanitize_diag("err val_99", secrets=("val_99",), max_len=40) == "delegated"
+    assert calls == [
+        ("hello", mod.MAX_DIAGNOSTIC_LEN, True),
+        ("world", 42, True),
+        ("unbounded", None, True),
+        ("zero", 0, True),
+        ("err [REDACTED]", 50, True),
     ]
 
 
-def test_sanitizer_all_core_probes_and_idempotency() -> None:
-    probes = _build_secret_probes()
-    assert len(probes) >= 46
-    for probe_id, raw, secret in probes:
-        out = mod._sanitize_diag(raw)
-        assert secret not in out, f"{probe_id} leaked secret: {out!r}"
-        assert "[REDACTED]" in out, f"{probe_id} missing [REDACTED]: {out!r}"
-        assert "]]" not in out, f"{probe_id} doubled bracket: {out!r}"
-        assert "[REDACTED][REDACTED]" not in out, f"{probe_id} repeated REDACTED: {out!r}"
-        assert mod._sanitize_diag(out) == out, f"{probe_id} not idempotent: {out!r}"
+def test_sanitize_diag_active_secrets_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_pw = _join("ks ", "pw/", "demo1")
+    monkeypatch.setenv("STAYTURGID_AGENT_KEYSTORE_PASSWORD", raw_pw)
+    active = mod._active_secrets(extra_secrets=(_join("extra", "_val_", "2"),))
+    assert raw_pw in active
+    assert "ks%20pw%2Fdemo1" in active
+    assert "ks+pw%2Fdemo1" in active
+    assert "extra_val_2" in active
 
-
-def test_sanitizer_auth_quoted_and_json_escaped() -> None:
-    cases = [
-        (
-            "auth_quoted_double",
-            _join('{"Authorization": "Bearer ', 'q_sec_111", "Accept": "application/json"}'),
-            "q_sec_111",
-            '"Accept": "application/json"',
-        ),
-        (
-            "auth_quoted_single",
-            _join("{'Proxy-Authorization': 'Basic ", "c2VjcmV0OnB3', 'Host': 'gh'}"),
-            "c2VjcmV0OnB3",
-            "'Host': 'gh'",
-        ),
-        (
-            "auth_quoted_embedded_esc",
-            _join('{"Authorization": "Digest realm=\\"gh\\", response=\\"', 'dig_esc_222\\"", "ok": 1}'),
-            "dig_esc_222",
-            '"ok": 1',
-        ),
-        (
-            "auth_json_esc_bearer",
-            _join('{"headers": "{\\"Authorization\\": \\"Bearer ', 'esc_sec_333\\", \\"Host\\": \\"gh\\"}"}'),
-            "esc_sec_333",
-            '\\"Host\\": \\"gh\\"',
-        ),
-        (
-            "proxy_auth_json_esc",
-            _join('{\\"Proxy-Authorization\\": \\"Bearer ', 'pesc_sec_444\\", \\"X-Id\\": \\"7\\"}'),
-            "pesc_sec_444",
-            '\\"X-Id\\": \\"7\\"',
-        ),
-        (
-            "auth_json_esc_nested_quote",
-            _join('{"h": "{\\"Authorization\\": \\"Digest resp=\\\\\\"', 'nesc_555\\\\\\"\\", \\"k\\": \\"v\\"}"}'),
-            "nesc_555",
-            '\\"k\\": \\"v\\"',
-        ),
-        (
-            "auth_json_esc_truncated_inner",
-            _join('{"headers": "{\\"Authorization\\": \\"Bearer ', 'trunc_666"}'),
-            "trunc_666",
-            '{"headers":',
-        ),
-        (
-            "auth_json_double_escaped",
-            _join('\\\\\\"Authorization\\\\\\": \\\\\\"Bearer ', 'dbl_esc_777\\\\\\"'),
-            "dbl_esc_777",
-            "Authorization",
-        ),
-    ]
-    for cid, raw, secret, keep in cases:
-        out = mod._sanitize_diag(raw)
-        assert secret not in out, f"{cid} leaked secret: {out!r}"
-        assert keep in out, f"{cid} lost context: {out!r}"
-        assert "]]" not in out, f"{cid} doubled bracket: {out!r}"
-        assert mod._sanitize_diag(out) == out, f"{cid} not idempotent: {out!r}"
-
-
-def test_sanitizer_red_smug_no_double_brackets() -> None:
-    cases = [
-        (_join("Authorization: [REDACTED] ", "smuggled_tok_1"), "smuggled_tok_1"),
-        (_join("Authorization: [REDACTED] Bearer ", "smuggled_tok_2"), "smuggled_tok_2"),
-        (_join("Authorization: Bearer [REDACTED] ", "smuggled_tok_3"), "smuggled_tok_3"),
-        (_join("Authorization: [REDACTED]] ", "smuggled_tok_4"), "smuggled_tok_4"),
-        (_join('{"Authorization": "[REDACTED] ', 'smuggled_tok_5"}'), "smuggled_tok_5"),
-        (_join('\\"Authorization\\": \\"[REDACTED] ', 'smuggled_tok_6\\"'), "smuggled_tok_6"),
-        (_join("Proxy-Authorization: [REDACTED]] ", "smuggled_tok_7"), "smuggled_tok_7"),
-        (_join("Bearer [REDACTED] ", "smuggled_bare_1"), "smuggled_bare_1"),
-        (_join("Bearer [REDACTED]] ", "smuggled_bare_2"), "smuggled_bare_2"),
-        (_join('Bearer "[REDACTED]" ', "smuggled_bare_3"), "smuggled_bare_3"),
-        (_join("Basic [REDACTED] ", "smuggled_basic_1"), "smuggled_basic_1"),
-        (_join('Digest [REDACTED] username="adm", response="', 'smuggled_dig_1"'), "smuggled_dig_1"),
-        (_join('Hawk [REDACTED] id="adm", mac="', 'smuggled_hawk_1"'), "smuggled_hawk_1"),
-        (_join('Authorization: "[REDACTED]" ', "smuggled_quote_1"), "smuggled_quote_1"),
-        (_join('Authorization: "[REDACTED]" Bearer ', "smuggled_quote_2"), "smuggled_quote_2"),
-        (_join("Authorization: '[REDACTED]' ", "smuggled_quote_3"), "smuggled_quote_3"),
-        (_join('Authorization: "[REDACTED]""', 'smuggled_quote_4"'), "smuggled_quote_4"),
-        (_join("https://app.local/cb?next=[REDACTED]%40", "smuggled_next_1", "%40db.local&ok=1"), "smuggled_next_1"),
-        (
-            _join("https://app.local/cb?next=[REDACTED]%2540", "smuggled_next_2", "%2540db.local&ok=1"),
-            "smuggled_next_2",
-        ),
-        (
-            _join("https://app.local/cb?next=http%3A%2F%2F[REDACTED]%40", "smuggled_next_3", "%40db.local&ok=1"),
-            "smuggled_next_3",
-        ),
-        (
-            _join("https://app.local/cb?next=http%3A%2F%2F[REDACTED]%40", "smuggled_next_4", "%2540db.local&ok=1"),
-            "smuggled_next_4",
-        ),
-        (_join("next=//[REDACTED]@", "smuggled_proto_1", "@db.local/x"), "smuggled_proto_1"),
-        (_join("next=[REDACTED]@", "smuggled_raw_1", "@db.local"), "smuggled_raw_1"),
-        (_join("https://app.local/?to", "ken=//[REDACTED]", "smuggled_ss_1&ok=1"), "smuggled_ss_1"),
-        (_join('{"m":"Authorization: \\"[REDACTED]\\" ', 'smuggled_json_q1"}'), "smuggled_json_q1"),
-        ("Authorization: [REDACTED]]", None),
-        ('Authorization: "[REDACTED]"', None),
-        ("Bearer [REDACTED]]", None),
-        ("Basic [REDACTED]]", None),
-        ("Digest [REDACTED]]", None),
-        ("token=[REDACTED]]", None),
-    ]
-    for raw, secret in cases:
-        out = mod._sanitize_diag(raw)
-        if secret is not None:
-            assert secret not in out, f"smuggling leaked {secret!r}: {out!r}"
-        assert "]]" not in out, f"double bracket found in {out!r} (from {raw!r})"
-        assert "[REDACTED][REDACTED]" not in out, f"repeated REDACTED in {out!r}"
-        assert mod._sanitize_diag(out) == out, f"not idempotent: {raw!r} -> {out!r}"
-
-
-def test_sanitizer_ansi_controls_active_secrets_and_benign() -> None:
-    seqs = [
-        "\x1b[31m",
-        "\x1b[0m",
-        "\x1b[1;33m",
-        "\x1b[38;5;196m",
-        "\x1b[38;2;255;0;0m",
-        "\x1b[2J",
-        "\x1b[?25l",
-        "\x9b31m",
-        "\x1b]0;evil-title\x07",
-        "\x1b]8;;https://evil.example\x1b\\",
-        "\x9d0;c1-osc\x9c",
-        "\x1bPdcs\x1b\\",
-        "\x1b_apc\x1b\\",
-        "\x1b^pm\x1b\\",
-        "\x1bXsos\x1b\\",
-        "\x1bc",
-        "\x00",
-        "\x07",
-        "\x08",
-        "\x0b",
-        "\x0c",
-        "\r\n",
-        "\x7f",
-        "\x85",
-        "\u200b",
-        "\u200e",
-        "\u202a",
-        "\u202e",
-        "\u2066",
-        "\u2069",
-        "\ufeff",
-        "\u2028",
-        "\u2029",
-        "\ud800",
-        "\udfff",
-    ]
-    for seq in seqs:
-        out = mod._sanitize_diag(f"pre{seq}post")
-        assert "pre" in out and "post" in out
-        assert all(unicodedata.category(ch) not in _FORBIDDEN_CATS for ch in out)
-        assert mod._sanitize_diag(out) == out
-
-    smuggled_key = _join("AK", "\u200b", "IA", "0123", "4567", "89AB", "CDEF")
-    assert mod._sanitize_diag(smuggled_key) == "[REDACTED]"
-
-    dyn_secret = _join("dyn_", "val_xyz", "_99")
+    dyn_secret = _join("dyn_", "val_demo", "_99")
     assert dyn_secret not in mod._sanitize_diag(f"err {dyn_secret}", secrets=(dyn_secret,))
+    assert "[REDACTED]" in mod._sanitize_diag(f"err {dyn_secret}", secrets=(dyn_secret,))
+
     esc_secret = _join("esc\x1b", "[31m", "val_88")
-    assert "val_88" not in mod._sanitize_diag(f"err {esc_secret}", secrets=(esc_secret,))
+    esc_out = mod._sanitize_diag(f"err {esc_secret}", secrets=(esc_secret,))
+    assert "val_88" not in esc_out and "[REDACTED]" in esc_out
+
+    zwsp_hidden = _join("err ", "dyn_", "\u200b", "val_demo", "_99")
+    zwsp_out = mod._sanitize_diag(zwsp_hidden, secrets=(dyn_secret,))
+    assert "val_demo" not in zwsp_out and "[REDACTED]" in zwsp_out
+
+    # Active secret straddling max_len (raw and ZWSP-split) must not leak a prefix.
+    boundary_raw = "a" * 28 + dyn_secret
+    b_out = mod._sanitize_diag(boundary_raw, secrets=(dyn_secret,), max_len=32)
+    assert len(b_out) <= 32
+    assert "dyn_" not in b_out and "[RE" not in b_out
+
+    boundary_zwsp = "a" * 28 + _join("dyn_", "\u200b", "val_demo", "_99")
+    bz_out = mod._sanitize_diag(boundary_zwsp, secrets=(dyn_secret,), max_len=32)
+    assert len(bz_out) <= 32
+    assert "dyn_" not in bz_out and "[RE" not in bz_out
+
+    assert mod._sanitize_diag("abc", max_len=0) == ""
+    assert mod._sanitize_diag("abc", max_len=-5) == ""
+    assert mod._sanitize_diag("abc", secrets=(dyn_secret,), max_len=0) == ""
+    assert mod._sanitize_diag(None) == ""
+    assert mod._sanitize_diag(b"ok\xff") == "ok\ufffd"
+
+    class Unprintable:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    assert mod._sanitize_diag(Unprintable()) == "<unprintable>"
+
+    gh_tok = _join("gh", "p_", "a1b2c3d4e5", "f6g7h8i9j0", "k1l2m3n4o5", "p6q7r8")
+    trunc = mod._sanitize_diag(f"error prefix {gh_tok}", max_len=32)
+    assert len(trunc) <= 32
+    assert "a1b2c3d4" not in trunc
+    assert mod._sanitize_diag(trunc) == trunc
+
+
+def test_sanitize_diag_redaction_stripping_and_preservation() -> None:
+    import diag_redact
+
+    sec = _join("val", "_demo_", "1234")
+    gh_tok = _join("gh", "p_", "a1b2c3d4e5", "f6g7h8i9j0", "k1l2m3n4o5", "p6q7r8")
+    sk_tok = _join("sk-", "proj-", "a1b2c3d4e5", "f6g7h8i9j0")
+    pem_hdr = _join("-----BE", "GIN ", "PRI", "VATE ", "KEY-----")
+    pem_ftr = _join("-----E", "ND ", "PRI", "VATE ", "KEY-----")
+    pem_body = _join("MI", "IE", "test", "body", "1234")
+
+    dirty = _join("pre\x1b[31m\x1b]0;title\x07\u202e\u200b\ud800\r\n", gh_tok, " post")
+    cleaned = mod._sanitize_diag(dirty)
+    assert "a1b2c3d4" not in cleaned
+    assert "title" not in cleaned
+    assert all(unicodedata.category(ch) not in _FORBIDDEN_CATS for ch in cleaned)
+    assert "[REDACTED]" in cleaned
+    assert mod._sanitize_diag(cleaned) == cleaned
+
+    cases = [
+        ("gh_tok", _join("err ", gh_tok), "a1b2c3d4e5"),
+        ("sk_tok", _join("err ", sk_tok), "a1b2c3d4e5"),
+        ("url_userinfo", _join("ht", "tps://alice:", sec, "@example.com/api"), sec),
+        ("curl_u", _join("cu", "rl ", "-", "u alice:", sec, " https://example.com"), sec),
+        ("curl_user", _join("cu", "rl ", "--", "user alice:", sec, " https://example.com"), sec),
+        ("auth_hdr", _join("Author", "ization: Bea", "rer ", sec), sec),
+        ("kv_pw", _join("pass", "word=", sec), sec),
+        ("pem_block", _join("err ", pem_hdr, "\n", pem_body, "\n", pem_ftr, " end"), pem_body),
+    ]
+    for name, raw, leak in cases:
+        out = mod._sanitize_diag(raw)
+        assert leak not in out, f"leak:{name}: {out!r}"
+        assert mod._REDACTED in out, f"missing_marker:{name}: {out!r}"
+        assert out == diag_redact.sanitize_diagnostic(raw, max_len=mod.MAX_DIAGNOSTIC_LEN, single_line=True)
+        assert mod._sanitize_diag(out) == out, f"idem:{name}: {out!r}"
 
     benign = [
         "run 42: signed app-release.apk",
         "SHA-256 mismatch for app-release-unsigned.apk",
         "HTTP 503 Service Unavailable",
         "Connection reset by peer (timeout=60s)",
-        "https://example.com/@alice/posts/1",
-        "http://[::1]:5080/@alice/repo",
-        "https://example.com:8443/api/v1/health?email=ops%40example.com&ok=1",
-        "mailto:ops@example.com",
-        "git@github.com:djbclark/stayturgid.git",
-        "Basic auth required; Authorization header missing",
-        "Digest mismatch detected while verifying bundle",
-    ]
-    for msg in benign:
-        assert mod._sanitize_diag(msg) == msg
-
-
-def test_sanitizer_50k_redos_under_100ms() -> None:
-    pem_begin = _join("-----BEGIN ", "RSA ", "PRIV", "ATE ", "KEY-----")
-    adv_inputs = [
-        _join("to", "ken=") * 9000,
-        _join("to", "ken=s&") * 7500,
-        pem_begin * 2000,
-        "https://h.local/?" + "a=1&" * 13000,
-        "Authorization: Bearer a\n" * 2500,
-        "Authorization: " + "\n" * 50000,
-        "https://" + "a@" * 26000 + "h",
-        "https://" * 7000 + "@",
-        "https://@" * 5556,
-        "https://a@" * 5000,
-        "https://a@" * 8000,
-        "http://a:" + "a" * 60000,
-        "http://a:" + "/" * 60000 + "@h",
-        "http%3A%2F%2F" * 4500 + "%40h",
-        "https%3A%2F%2F%40" * 2942,
-        "http%253A%252F%252F" * 3000 + "%2540h",
-        "https%253A%252F%252F%2540" * 2000,
-        "\x1b[" + "0" * 60000,
-        "\x1b]" + "a" * 60000,
-        '\\"Authorization\\": \\"' + "\\\\" * 30000,
-        "Authorization: " + "[REDACTED] " * 5500,
-        "Bearer " + "[REDACTED] " * 5500,
-        "Digest " + "a=b, " * 12000,
-        "Hawk " + "a=b, " * 12000,
-        "a_" * 30000 + _join("to", "ken=") + "s" * 100,
-        "a%5F" * 14000 + _join("to", "ken=") + "s" * 50,
-        "%23id_to" + "ken=" + "a" * 60000,
-        "next=[REDACTED]" + "%40a" * 18000,
-        "eyJ" * 20000,
-        "eyJ." * 15000,
-        _join("to", "ken=//") + "a" * 60000,
-        "\u202e\u200b\x85\u2028\u2029\ufeff" * 10000,
-        " a:b" * 12500 + "@h",
-        "u%3A" + "p%40" * 13000,
-        "--token --token " * 3200,
-    ]
-    for idx, payload in enumerate(adv_inputs):
-        assert len(payload) >= 50000, f"payload {idx} too short: {len(payload)}"
-        t0 = time.perf_counter()
-        out = mod._sanitize_diag(payload)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 0.08, f"adversarial input {idx} took {elapsed:.4f}s"
-        assert isinstance(out, str)
-
-
-def test_sanitizer_wave2_residual_leaks_and_idem() -> None:
-    xai_tok = _join("xa", "i-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
-    ya29_tok = _join("ya", "29.", "a0AfH6SMBxAbCdEfGhIjKlMnOpQrStUvWxYz012345")
-    discord_tok = _join("MTIzNDU2Nzg5MDEyMzQ1Njc4", ".", "AbCdEf", ".", "AbCdEfGhIjKlMnOpQrStUvWxYz012345")
-    discord_mfa = _join("mf", "a.", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEf")
-    cases = [
-        ("bare_u_p_host_port", _join("alice", ":", "bareHostPw1", "@db.example:5432/app"), "bareHostPw1"),
-        ("bare_u_p_host_path", _join("alice", ":", "bareHostPw2", "@api.example/v1"), "bareHostPw2"),
-        ("bare_u_p_host_plain", _join("alice", ":", "bareHostPw3", "@db.example"), "bareHostPw3"),
-        ("bare_u_p_host_pct1", _join("alice", "%3A", "barePct1Pw", "%40db.example%2Fa"), "barePct1Pw"),
-        ("bare_u_p_host_pct2", _join("alice", "%253A", "barePct2Pw", "%2540db.example%252Fa"), "barePct2Pw"),
-        ("q_code", _join("https://app.example/cb?code=", "qCodeSec1&state=1"), "qCodeSec1"),
-        ("q_code_pct1", _join("cb%3Fcode%3D", "qCodePctSec2%26ok%3D1"), "qCodePctSec2"),
-        ("q_key", _join("https://api.example/v1?key=", "qKeySec1&ok=1"), "qKeySec1"),
-        ("q_key_pct1", _join("api%3Fkey%3D", "qKeyPctSec2%26ok%3D1"), "qKeyPctSec2"),
-        ("q_pass_pct1", _join("api%3Fpass%3D", "qPassPctSec3%26ok%3D1"), "qPassPctSec3"),
-        (
-            "q_next_pct1_mixed_1",
-            _join("https://app.example/cb?next=https%3A//", "alice", "%3A", "mixPct1Pw", "%40db.example/a"),
-            "mixPct1Pw",
-        ),
-        (
-            "q_next_pct1_mixed_2",
-            _join("https://app.example/cb?next=https:%2F%2F", "alice", "%3A", "mixPct2Pw", "%40db.example/a"),
-            "mixPct2Pw",
-        ),
-        (
-            "q_next_pct1_redirect_uri",
-            _join("https://app.example/cb?redirect_uri=https%3A%2F%2F", "alice", "%3A", "redirPw", "%40db.example%2Fa"),
-            "redirPw",
-        ),
-        (
-            "q_next_pct1_proto_rel",
-            _join("https://app.example/cb?next=//", "alice", "%3A", "protoEncPw", "%40db.example/a"),
-            "protoEncPw",
-        ),
-        (
-            "q_next_pct2_alt_param",
-            _join("https://app.example/cb?foo=", "alice", "%253A", "altPct2Pw", "%2540db.example%252Fa"),
-            "altPct2Pw",
-        ),
-        ("bare_q_enc_1_tok", _join("cb%3Fto", "ken%3D", "bareQTok1"), "bareQTok1"),
-        ("bare_q_enc_1_code", _join("cb%3Fcode%3D", "bareQCode1"), "bareQCode1"),
-        ("bare_q_enc_1_key", _join("cb%3Fkey%3D", "bareQKey1"), "bareQKey1"),
-        ("bare_q_enc_1_pass", _join("cb%3Fpass%3D", "bareQPass1"), "bareQPass1"),
-        ("bare_q_enc_1_url", _join("url%3Dhttps%3A%2F%2Fhost.example%2F%3Fcode%3D", "bareQUrl1"), "bareQUrl1"),
-        ("pfx_xai", f"err {xai_tok}", xai_tok),
-        ("pfx_ya29", f"err {ya29_tok}", ya29_tok),
-        ("pfx_discord", f"err {discord_tok}", discord_tok),
-        ("pfx_discord_mfa", f"err {discord_mfa}", discord_mfa),
-        ("dbl_brack_tok_1", _join("to", "ken=[[REDACTED]]", "dblSmug1"), "dblSmug1"),
-        ("dbl_brack_tok_2", _join("to", "ken=[REDACTED]]", "dblSmug2"), "dblSmug2"),
-        ("dbl_brack_tok_3", _join("to", "ken=[REDACTED]", "dblSmug3"), "dblSmug3"),
-        ("dbl_brack_tok_4", _join("to", "ken=[[REDACTED][REDACTED]]", "dblSmug4"), "dblSmug4"),
-        ("dbl_brack_tok_5", _join("to", "ken=[REDACTED][[REDACTED]]", "dblSmug5"), "dblSmug5"),
-        ("red_smug_at_slash_1", _join("[REDACTED]@", "atSlashSmug1", "@/"), "atSlashSmug1"),
-        ("red_smug_at_slash_2", _join("[REDACTED]]@", "atSlashSmug2", "@/"), "atSlashSmug2"),
-        ("red_smug_at_slash_3", _join("user:[REDACTED]@", "atSlashSmug3", "@/"), "atSlashSmug3"),
-        ("red_smug_at_slash_4", _join("[REDACTED]:", "atSlashSmug4", "@/"), "atSlashSmug4"),
-        ("red_smug_at_slash_5", _join("[REDACTED]", "atSlashSmug5", "@/"), "atSlashSmug5"),
-        ("red_smug_at_slash_6", _join("a/[REDACTED]@", "atSlashSmug6", "@/"), "atSlashSmug6"),
-        ("bearer_dquote_tok", _join('Bearer "', 'dqBearer1"'), "dqBearer1"),
-        ("bearer_squote_tok", _join("Bearer '", "sqBearer1'"), "sqBearer1"),
-        ("bearer_json_esc_tok", _join('{"msg": "Bearer \\"', 'escBearer1\\""}'), "escBearer1"),
-        ("bearer_nospace_red", _join("Bearer [REDACTED]", "nsBearer1"), "nsBearer1"),
-        ("basic_dquote_tok", _join('Basic "', 'dqBasic1"'), "dqBasic1"),
-        ("cli_token_flag", _join("curl --to", "ken ", "cliTokVal1 --url x"), "cliTokVal1"),
-        ("cli_api_key_flag", _join("cmd --api-key ", "cliApiKeyVal2"), "cliApiKeyVal2"),
-        ("cli_ks_pass_flag", _join("cmd --ks-pass pass:", "cliKsPassVal3"), "cliKsPassVal3"),
-        ("cli_key_pass_flag", _join("cmd --key-pass pass:", "cliKeyPassVal4"), "cliKeyPassVal4"),
-        ("cli_token_quoted", _join("cmd --to", 'ken "', 'cliQuotedVal5"'), "cliQuotedVal5"),
-        ("cli_token_red_smug", _join("cmd --to", "ken [REDACTED]", "cliSmugVal6 --url x"), "cliSmugVal6"),
-        ("unicode_i_align", _join("İ https://", "alice", ":", "uniPwVal7", "@host.example/path"), "uniPwVal7"),
-    ]
-    for cid, raw, secret in cases:
-        out = mod._sanitize_diag(raw)
-        assert secret not in out, f"{cid} leaked secret: {out!r}"
-        assert "[REDACTED]" in out, f"{cid} missing [REDACTED]: {out!r}"
-        assert "]]" not in out, f"{cid} doubled bracket: {out!r}"
-        assert "[REDACTED][REDACTED]" not in out, f"{cid} repeated REDACTED: {out!r}"
-        assert mod._sanitize_diag(out) == out, f"{cid} not idempotent: {out!r}"
-
-    benign = [
-        "exit code: 1",
-        "exit code=1",
-        "duplicate key: foo",
-        "tests pass: 10",
-        "mailto%3Aops%40example.com",
-        "https://app.example/cb?next=https%3A%2F%2Fhost.example%2Fpath%3Femail%3Dops%40example.com",
-        "https://api.example.com/v1/items?page=2&limit=50",
         "apksigner sign --ks-pass env:AGENT_STORE_PASS --key-pass env:AGENT_KEY_PASS",
-        "cmd --token --verbose",
+        "git@github.com:djbclark/stayturgid.git",
+        "https://github.com/djbclark/stayturgid/actions/runs/42",
+        "mailto:ops@example.com",
+        _join("git push ", "-", "u origin master"),
     ]
     for msg in benign:
         assert mod._sanitize_diag(msg) == msg
@@ -1333,10 +978,3 @@ def test_wave2_io_reap_and_sign_secrets_hardening(tmp_path: Path, monkeypatch: p
     msg = str(exc_info.value)
     assert custom_ks_pw not in msg
     assert "agent install failed" in msg
-
-
-def test_sanitizer_truncation_after_redaction() -> None:
-    secret = _join("gh", "p_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
-    out = mod._sanitize_diag(f"error prefix {secret}", max_len=32)
-    assert len(out) <= 32
-    assert "AbCdEfGh" not in out
