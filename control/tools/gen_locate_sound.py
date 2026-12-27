@@ -58,6 +58,7 @@ MAX_DIAGNOSTIC_CHARS = 2000
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_ROOT_OS_SYMLINKS = frozenset({"var", "tmp", "etc"})
 
 
 def sanitize_diagnostic(text: object, *, max_len: int | None = MAX_DIAGNOSTIC_CHARS) -> str:
@@ -111,18 +112,35 @@ def _validate_target_path(target: Path) -> Path:
 
 def _open_parent_dir_no_symlink(target: Path) -> tuple[int, str]:
     path = _validate_target_path(target)
-    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    base_flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC
+    dir_flags = base_flags | _O_NOFOLLOW
+    eloop_errnos = (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP))
+    symlink_dir_errnos = (*eloop_errnos, errno.ENOTDIR)
     cur_fd = os.open("/", dir_flags)
     try:
-        for part in path.parent.parts[1:]:
-            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+        for idx, part in enumerate(path.parent.parts[1:]):
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in symlink_dir_errnos:
+                    try:
+                        link_st = os.lstat(part, dir_fd=cur_fd)
+                    except OSError:
+                        link_st = None
+                    if link_st is not None and stat.S_ISLNK(link_st.st_mode):
+                        # On macOS, /var, /tmp, and /etc are root-owned OS symlinks to private/*.
+                        if idx == 0 and part in _ROOT_OS_SYMLINKS and link_st.st_uid == 0:
+                            next_fd = os.open(part, base_flags, dir_fd=cur_fd)
+                        else:
+                            raise OSError(errno.ELOOP, f"refusing symlinked parent directory for {target}") from exc
+                    elif exc.errno in eloop_errnos:
+                        raise OSError(errno.ELOOP, f"refusing symlinked parent directory for {target}") from exc
+                    else:
+                        raise
+                else:
+                    raise
             os.close(cur_fd)
             cur_fd = next_fd
-    except OSError as exc:
-        os.close(cur_fd)
-        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
-            raise OSError(errno.ELOOP, f"refusing symlinked parent directory for {target}") from exc
-        raise
     except BaseException:
         os.close(cur_fd)
         raise

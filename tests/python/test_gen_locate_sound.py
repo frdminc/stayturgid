@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import stat
@@ -301,6 +302,90 @@ def test_main_refuses_symlink_targets_and_parents_before_ffmpeg(
         monkeypatch.setattr(mod, "AGENT_COPY", agent_path)
         assert mod.main() == 1
         assert capsys.readouterr().err
+
+
+def test_main_allows_root_os_var_symlink_but_rejects_deeper_or_nonroot_symlinks(
+    mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_var = tmp_path / "private" / "var"
+    out_dir = fake_var / "folders" / "termux"
+    agent_dir = fake_var / "folders" / "agent"
+    out_dir.mkdir(parents=True)
+    agent_dir.mkdir(parents=True)
+    deep_link = fake_var / "folders" / "link_sub"
+    deep_link.symlink_to(out_dir)
+    deep_var_link = fake_var / "folders" / "var"
+    deep_var_link.symlink_to(out_dir)
+
+    real_open = os.open
+    real_close = os.close
+    real_lstat = os.lstat
+    root_fds: set[int] = set()
+    root_var_fallbacks = 0
+    lstat_uid = 0
+
+    def _spy_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        nonlocal root_var_fallbacks
+        if path == "/" and dir_fd is None:
+            fd = real_open(path, flags, mode)
+            root_fds.add(fd)
+            return fd
+        if path == "var" and dir_fd in root_fds:
+            if flags & os.O_NOFOLLOW:
+                raise OSError(errno.ELOOP, "simulated macOS root /var symlink")
+            assert flags == (os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            root_var_fallbacks += 1
+            return real_open(str(fake_var), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def _spy_close(fd: int) -> None:
+        root_fds.discard(fd)
+        real_close(fd)
+
+    def _spy_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+        if path == "var" and dir_fd in root_fds:
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, lstat_uid, 0, 0, 0, 0, 0))
+        if dir_fd is None:
+            return real_lstat(path)
+        return real_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    monkeypatch.setattr(os, "close", _spy_close)
+    monkeypatch.setattr(os, "lstat", _spy_lstat)
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    payload = b"ID3fake-macos-var-mp3"
+    _make_fake_ffmpeg(monkeypatch, payload=payload)
+    monkeypatch.setattr(mod, "OUT", Path("/var/folders/termux/locate.mp3"))
+    monkeypatch.setattr(mod, "AGENT_COPY", Path("/var/folders/agent/locate.mp3"))
+    assert mod.main() == 0
+    assert root_var_fallbacks == 2
+    assert (out_dir / "locate.mp3").read_bytes() == payload
+    assert (agent_dir / "locate.mp3").read_bytes() == payload
+    capsys.readouterr()
+
+    def _never_run(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("ffmpeg must not execute for unsafe symlinked parent")
+
+    monkeypatch.setattr(subprocess, "run", _never_run)
+
+    # Deeper symlinked directory under /var/folders must fail closed before ffmpeg.
+    monkeypatch.setattr(mod, "OUT", Path("/var/folders/link_sub/locate.mp3"))
+    assert mod.main() == 1
+    assert "symlinked parent directory" in capsys.readouterr().err
+
+    # Deeper directory named "var" (idx >= 1) must still fail closed before ffmpeg.
+    monkeypatch.setattr(mod, "OUT", Path("/var/folders/var/locate.mp3"))
+    assert mod.main() == 1
+    assert "symlinked parent directory" in capsys.readouterr().err
+
+    # Non-root-owned root /var symlink must fail closed before ffmpeg.
+    lstat_uid = 1000
+    monkeypatch.setattr(mod, "OUT", Path("/var/folders/termux/locate.mp3"))
+    assert mod.main() == 1
+    assert "symlinked parent directory" in capsys.readouterr().err
 
 
 def test_main_sanitizes_ffmpeg_errors_and_handles_empty_or_symlink_output(
