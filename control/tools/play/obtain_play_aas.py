@@ -413,7 +413,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
             code,
             "redirects are not permitted",
             headers,
-            None,
+            fp,
         )
 
 
@@ -1129,7 +1129,7 @@ def _find_safe_venv_python(home: Path) -> Path | None:
             if _has_unsafe_unicode(raw_target):
                 return None
             resolved = Path(os.path.realpath(str(venv_py)))
-            if resolved.parts[:2] == ("/", "tmp") or resolved.parts[:3] == ("/", "var", "tmp"):
+            if any(resolved.is_relative_to(Path(os.path.realpath(root))) for root in ("/tmp", "/var/tmp")):
                 return None
             try:
                 py_fd = os.open(resolved, _file_read_flags())
@@ -1310,8 +1310,12 @@ def _run_subprocess_bounded(
     timeout: float = APKEEP_TIMEOUT_SECONDS,
     max_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
     env: Mapping[str, str] | None = None,
-) -> tuple[int, str, str]:
-    """Run cmd via Popen + selectors with bounded output capture, monotonic deadline, and sanitized env."""
+) -> tuple[int, str, str, bool]:
+    """Run cmd via Popen + selectors with bounded output capture, monotonic deadline, and sanitized env.
+
+    Returns ``(returncode, stdout, stderr, truncated)`` where ``truncated`` is
+    True if either stream produced more than ``max_bytes`` bytes.
+    """
     clean_timeout = _validate_timeout(timeout, "timeout", max_timeout=MAX_TIMEOUT_SECONDS)
     clean_max = _validate_exact_int(max_bytes, "max_bytes", min_value=1, max_value=MAX_HTTP_RESPONSE_BYTES)
     proc_env = _sanitized_subprocess_env(env)
@@ -1328,6 +1332,7 @@ def _run_subprocess_bounded(
     streams: dict[int, tuple[IO[bytes], bytearray]] = {}
     sel = selectors.DefaultSelector()
     deadline = time.monotonic() + clean_timeout
+    truncated = False
     try:
         for stream_obj in (proc.stdout, proc.stderr):
             if stream_obj is None:
@@ -1355,25 +1360,30 @@ def _run_subprocess_bounded(
                 if entry is None:
                     sel.unregister(key.fd)
                     continue
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(cmd, clean_timeout)
                 fh, buf = entry
-                while True:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    sel.unregister(key.fd)
+                    streams.pop(key.fd, None)
                     try:
-                        chunk = os.read(key.fd, 65536)
-                    except (BlockingIOError, InterruptedError):
-                        break
+                        fh.close()
                     except OSError:
-                        chunk = b""
-                    if not chunk:
-                        sel.unregister(key.fd)
-                        streams.pop(key.fd, None)
-                        try:
-                            fh.close()
-                        except OSError:
-                            pass
-                        break
-                    if len(buf) < clean_max:
-                        keep = clean_max - len(buf)
-                        buf.extend(chunk[:keep])
+                        pass
+                    continue
+                if len(buf) < clean_max:
+                    keep = clean_max - len(buf)
+                    buf.extend(chunk[:keep])
+                    if len(chunk) > keep:
+                        truncated = True
+                else:
+                    truncated = True
         remaining = max(0.0, deadline - time.monotonic())
         rc = proc.wait(timeout=remaining)
     except BaseException:
@@ -1396,7 +1406,7 @@ def _run_subprocess_bounded(
 
     out_text = bytes(out_buf).decode("utf-8", errors="replace")
     err_text = bytes(err_buf).decode("utf-8", errors="replace")
-    return (rc, out_text, err_text)
+    return (rc, out_text, err_text, truncated)
 
 
 def exchange_aas(email: str, oauth: str) -> str:
@@ -1408,7 +1418,7 @@ def exchange_aas(email: str, oauth: str) -> str:
     clean_apkeep = _validate_exact_str(apkeep, "apkeep", max_len=MAX_PATH_LEN)
     # Do not quote the oauth token value in a way that breaks apkeep; pass as argv.
     try:
-        returncode, raw_out, raw_err = _run_subprocess_bounded(
+        returncode, raw_out, raw_err, truncated = _run_subprocess_bounded(
             [clean_apkeep, "-e", clean_email, "--oauth-token", clean_oauth],
             timeout=APKEEP_TIMEOUT_SECONDS,
             max_bytes=MAX_SUBPROCESS_OUTPUT_BYTES,
@@ -1417,6 +1427,11 @@ def exchange_aas(email: str, oauth: str) -> str:
         raise RuntimeError(f"apkeep timed out after {APKEEP_TIMEOUT_SECONDS:.0f}s") from exc
     except OSError as exc:
         raise RuntimeError(f"apkeep execution failed: {_truncate_diagnostic(str(exc))}") from exc
+
+    if truncated:
+        raise RuntimeError(
+            f"apkeep output exceeded {MAX_SUBPROCESS_OUTPUT_BYTES} bytes (truncated; refusing partial token)"
+        )
 
     out = raw_out.strip()
     err = raw_err.strip()
@@ -1500,7 +1515,10 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: invalid configuration path: %s" % _truncate_diagnostic(str(exc)), file=sys.stderr)
         return 1
 
-    baseline = read_oauth_cookie()
+    try:
+        baseline = read_oauth_cookie()
+    except ValueError:
+        baseline = None
     if baseline:
         print(
             "Chrome already has an oauth_token (will wait until it changes — stale cookies fail exchange).",
@@ -1579,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         try:
             clean_apkeep = _validate_exact_str(apkeep, "apkeep", max_len=MAX_PATH_LEN)
-            rc_smoke, smoke_out, smoke_err = _run_subprocess_bounded(
+            rc_smoke, smoke_out, smoke_err, smoke_truncated = _run_subprocess_bounded(
                 [
                     clean_apkeep,
                     "-a",
@@ -1597,6 +1615,11 @@ def main(argv: list[str] | None = None) -> int:
                 max_bytes=MAX_SUBPROCESS_OUTPUT_BYTES,
             )
             print("apkeep_rc=%s" % rc_smoke, flush=True)
+            if smoke_truncated:
+                print(
+                    "NOTE: smoke test output exceeded %d bytes and was truncated." % MAX_SUBPROCESS_OUTPUT_BYTES,
+                    flush=True,
+                )
             if smoke_out:
                 print(_truncate_diagnostic(smoke_out, 300), flush=True)
             if smoke_err:

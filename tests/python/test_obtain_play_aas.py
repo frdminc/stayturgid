@@ -354,6 +354,49 @@ def test_find_safe_venv_python_guards(tmp_path: Path) -> None:
         tmp_bin.unlink(missing_ok=True)
 
 
+def test_find_safe_venv_python_rejects_canonicalized_macos_tmp_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "h"
+    bin_dir = home / ".venv-stayturgid-play" / "bin"
+    bin_dir.mkdir(parents=True, mode=0o700)
+    py = bin_dir / "python"
+
+    fake_private_tmp = tmp_path / "private" / "tmp"
+    fake_private_var_tmp = tmp_path / "private" / "var" / "tmp"
+    fake_private_tmp.mkdir(parents=True, mode=0o700)
+    fake_private_var_tmp.mkdir(parents=True, mode=0o700)
+    safe_dir = tmp_path / "opt" / "python"
+    safe_dir.mkdir(parents=True, mode=0o700)
+
+    real_realpath = os.path.realpath
+
+    def _macos_realpath(path: str | os.PathLike[str]) -> str:
+        s = os.fspath(path)
+        if s == "/tmp":
+            return str(fake_private_tmp)
+        if s == "/var/tmp":
+            return str(fake_private_var_tmp)
+        return real_realpath(path)
+
+    monkeypatch.setattr(mod.os.path, "realpath", _macos_realpath)
+
+    for idx, root in enumerate((fake_private_tmp, fake_private_var_tmp)):
+        target = root / f"fake_py_{idx}"
+        target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(target, 0o700)
+        py.unlink(missing_ok=True)
+        py.symlink_to(target)
+        assert mod._find_safe_venv_python(home) is None
+
+    safe_target = safe_dir / "python3"
+    safe_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(safe_target, 0o700)
+    py.unlink(missing_ok=True)
+    py.symlink_to(safe_target)
+    assert mod._find_safe_venv_python(home) == py
+
+
 # ---------------------------------------------------------------------------
 # URL & bounded no-redirect HTTP guards
 # ---------------------------------------------------------------------------
@@ -395,15 +438,30 @@ def test_validate_url_accepts_embedded_setup_and_rejects_bad_urls() -> None:
 
 
 def test_fetch_bounded_url_guards_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    redir_closed = [False]
+
+    class _TrackingFp(io.BytesIO):
+        def __init__(self, initial: bytes, closed_ref: list[bool]) -> None:
+            super().__init__(initial)
+            self._closed_ref = closed_ref
+
+        def close(self) -> None:
+            self._closed_ref[0] = True
+            super().close()
+
     handler = mod._NoRedirectHandler()
     req = urllib.request.Request("https://accounts.google.com/EmbeddedSetup", method="GET")
+    redir_fp = _TrackingFp(b"redirect", redir_closed)
     with pytest.raises(urllib.error.HTTPError) as exc_info:
-        handler.redirect_request(req, None, 302, "Found", http.client.HTTPMessage(), "https://evil.example/")
+        handler.redirect_request(req, redir_fp, 302, "Found", http.client.HTTPMessage(), "https://evil.example/")
     try:
         assert exc_info.value.code == 302
         assert "redirects" in str(exc_info.value.reason)
+        assert exc_info.value.fp is redir_fp
+        assert not redir_fp.closed
     finally:
         exc_info.value.close()
+    assert redir_closed[0] is True
 
     class _FakeResp:
         def __init__(self, body: bytes, cl: str | None = None, url: str = mod.EMBEDDED_SETUP) -> None:
@@ -467,18 +525,12 @@ def test_fetch_bounded_url_guards_and_errors(monkeypatch: pytest.MonkeyPatch) ->
 
     # HTTPError response socket is closed before RuntimeError is raised
     closed = [False]
-
-    class _TrackingFp(io.BytesIO):
-        def close(self) -> None:
-            closed[0] = True
-            super().close()
-
     http_err = urllib.error.HTTPError(
         mod.EMBEDDED_SETUP,
         502,
         f"bad gateway {leak_tok}",
         http.client.HTTPMessage(),
-        _TrackingFp(b"err"),
+        _TrackingFp(b"err", closed),
     )
     monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: _FakeOpener(http_err))
     with pytest.raises(RuntimeError) as http_rt_exc:
@@ -486,6 +538,22 @@ def test_fetch_bounded_url_guards_and_errors(monkeypatch: pytest.MonkeyPatch) ->
     assert closed[0] is True
     assert leak_tok not in str(http_rt_exc.value)
     assert "[REDACTED]" in str(http_rt_exc.value)
+
+    # Redirect HTTPError raised by _NoRedirectHandler closes the attached response fp
+    opener_redir_closed = [False]
+    opener_redir_fp = _TrackingFp(b"redir", opener_redir_closed)
+
+    class _RedirectingOpener:
+        def open(self, req_arg: Any, timeout: float) -> Any:
+            _ = timeout
+            return handler.redirect_request(
+                req_arg, opener_redir_fp, 302, "Found", http.client.HTTPMessage(), "https://evil.example/"
+            )
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: _RedirectingOpener())
+    with pytest.raises(RuntimeError, match="redirects are not permitted"):
+        mod.fetch_bounded_url(mod.EMBEDDED_SETUP, timeout=2.5, max_bytes=10)
+    assert opener_redir_closed[0] is True
 
 
 # ---------------------------------------------------------------------------
@@ -711,8 +779,30 @@ def test_read_oauth_cookie_and_exchange_aas(monkeypatch: pytest.MonkeyPatch) -> 
     assert "\u202e" not in err
     assert "[REDACTED]" in err
 
+    # Exchange fails closed on truncated stdout (>64 KiB) so partial token is never returned
+    partial_aas = _join("aas", "_et/", "A" * 200)
+    truncated_stdout = b"x" * 65499 + f"\nAAS Token: {partial_aas}".encode("utf-8")
+    assert len(truncated_stdout) > mod.MAX_SUBPROCESS_OUTPUT_BYTES
+
+    def _truncated_out_handler(_cmd: list[str], _kwargs: dict[str, Any]) -> tuple[int, bytes, bytes]:
+        return (0, truncated_stdout, b"")
+
+    _install_fake_popen(monkeypatch, _truncated_out_handler)
+    with pytest.raises(RuntimeError, match="truncated") as trunc_exc:
+        mod.exchange_aas("u@example.com", good_oauth)
+    assert partial_aas not in str(trunc_exc.value)
+    assert "aas_et/" not in str(trunc_exc.value)
+
+    # Exchange fails closed on truncated stderr (>64 KiB)
+    def _truncated_err_handler(_cmd: list[str], _kwargs: dict[str, Any]) -> tuple[int, bytes, bytes]:
+        return (0, f"AAS Token: {good_aas}\n".encode("utf-8"), b"e" * (mod.MAX_SUBPROCESS_OUTPUT_BYTES + 1))
+
+    _install_fake_popen(monkeypatch, _truncated_err_handler)
+    with pytest.raises(RuntimeError, match="truncated"):
+        mod.exchange_aas("u@example.com", good_oauth)
+
     # Exchange timeout
-    def _timeout_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+    def _timeout_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str, bool]:
         raise subprocess.TimeoutExpired(cmd, mod.APKEEP_TIMEOUT_SECONDS)
 
     monkeypatch.setattr(mod, "_run_subprocess_bounded", _timeout_run)
@@ -808,6 +898,80 @@ def test_main_timeout_and_invalid_cli_args(
     rc = mod.main(["-e", "op@example.com", "--timeout", "3", "--poll", "0.5", "--no-open"])
     assert rc == 1
     assert "timed out" in capsys.readouterr().err
+
+
+def test_main_invalid_baseline_cookie_proceeds_to_embedded_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "stayturgid").mkdir(parents=True, mode=0o700)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(mod, "CONFIG_DIR", mod._INITIAL_CONFIG_DIR)
+    monkeypatch.setattr(mod, "PLAY_ENV", mod._INITIAL_PLAY_ENV)
+    monkeypatch.setattr(mod, "APKEEP_INI", mod._INITIAL_APKEEP_INI)
+    monkeypatch.setitem(sys.modules, "browser_cookie3", types.ModuleType("browser_cookie3"))
+    monkeypatch.setattr(mod.shutil, "which", lambda _cmd: "/usr/bin/apkeep")
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    opened: list[str] = []
+
+    def _fake_open(url: str) -> bool:
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(mod.webbrowser, "open", _fake_open)
+
+    fresh_tok = _join("oauth2", "_4/", "FRESH_AFTER_INVALID_BASELINE")
+    aas_tok = _join("aas", "_et/", "LONG_AAS_TOKEN_123456")
+    calls_count = [0]
+
+    def _fake_read_cookie() -> str | None:
+        calls_count[0] += 1
+        if calls_count[0] == 1:
+            raise ValueError("invalid oauth_token format")
+        return fresh_tok
+
+    monkeypatch.setattr(mod, "read_oauth_cookie", _fake_read_cookie)
+    _install_fake_popen(
+        monkeypatch,
+        lambda _cmd, _kwargs: (0, f"AAS Token: {aas_tok}\n".encode("utf-8"), b""),
+    )
+
+    rc = mod.main(["-e", "op@example.com", "--timeout", "10", "--poll", "0.1"])
+    assert rc == 0
+    assert opened == [mod.EMBEDDED_SETUP]
+    assert calls_count[0] == 2
+
+
+def test_main_truncated_exchange_does_not_write_creds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_home = tmp_path / "home"
+    cfg = fake_home / ".config" / "stayturgid"
+    cfg.mkdir(parents=True, mode=0o700)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(mod, "CONFIG_DIR", mod._INITIAL_CONFIG_DIR)
+    monkeypatch.setattr(mod, "PLAY_ENV", mod._INITIAL_PLAY_ENV)
+    monkeypatch.setattr(mod, "APKEEP_INI", mod._INITIAL_APKEEP_INI)
+    monkeypatch.setitem(sys.modules, "browser_cookie3", types.ModuleType("browser_cookie3"))
+    monkeypatch.setattr(mod.shutil, "which", lambda _cmd: "/usr/bin/apkeep")
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    fresh_tok = _join("oauth2", "_4/", "FRESH_FOR_TRUNC_TEST")
+    seq = iter([None, fresh_tok])
+    monkeypatch.setattr(mod, "read_oauth_cookie", lambda: next(seq))
+
+    partial_aas = _join("aas", "_et/", "B" * 200)
+    truncated_stdout = b"x" * 65499 + f"\nAAS Token: {partial_aas}".encode("utf-8")
+    _install_fake_popen(monkeypatch, lambda _cmd, _kwargs: (0, truncated_stdout, b""))
+
+    rc = mod.main(["-e", "op@example.com", "--timeout", "10", "--poll", "0.1", "--no-open"])
+    assert rc == 1
+    assert "truncated" in capsys.readouterr().err
+    assert not (cfg / "play.env").exists()
+    assert not (cfg / "apkeep.ini").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1008,7 +1172,7 @@ def test_run_subprocess_bounded_truncation_timeout_and_env_allowlist(monkeypatch
     code_big = (
         "import sys; sys.stdout.write('A' * 4096); sys.stderr.write('B' * 4096); sys.stdout.flush(); sys.stderr.flush()"
     )
-    rc, out, err = mod._run_subprocess_bounded(
+    rc, out, err, truncated = mod._run_subprocess_bounded(
         [sys.executable, "-c", code_big],
         timeout=5.0,
         max_bytes=128,
@@ -1016,6 +1180,30 @@ def test_run_subprocess_bounded_truncation_timeout_and_env_allowlist(monkeypatch
     assert rc == 0
     assert out == "A" * 128
     assert err == "B" * 128
+    assert truncated is True
+
+    # 1b. Output exactly equal to max_bytes is not reported as truncated
+    code_exact = "import sys; sys.stdout.write('A' * 128); sys.stdout.flush()"
+    rc_exact, out_exact, err_exact, trunc_exact = mod._run_subprocess_bounded(
+        [sys.executable, "-c", code_exact],
+        timeout=5.0,
+        max_bytes=128,
+    )
+    assert rc_exact == 0
+    assert out_exact == "A" * 128
+    assert err_exact == ""
+    assert trunc_exact is False
+
+    # 1c. Output of max_bytes + 1 is reported as truncated
+    code_over = "import sys; sys.stdout.write('A' * 129); sys.stdout.flush()"
+    rc_over, out_over, _err_over, trunc_over = mod._run_subprocess_bounded(
+        [sys.executable, "-c", code_over],
+        timeout=5.0,
+        max_bytes=128,
+    )
+    assert rc_over == 0
+    assert out_over == "A" * 128
+    assert trunc_over is True
 
     # 2. Timeout terminates and reaps child (even one that ignores SIGTERM)
     code_hang = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"
@@ -1033,16 +1221,107 @@ def test_run_subprocess_bounded_truncation_timeout_and_env_allowlist(monkeypatch
     blocked_val = _join("blocked_", "sentinel_99")
     monkeypatch.setenv(blocked_var, blocked_val)
     code_env = "import json, os; print(json.dumps(sorted(os.environ.keys())))"
-    rc_env, out_env, _err_env = mod._run_subprocess_bounded(
+    rc_env, out_env, _err_env, trunc_env = mod._run_subprocess_bounded(
         [sys.executable, "-c", code_env],
         timeout=5.0,
         max_bytes=8192,
     )
     assert rc_env == 0
+    assert trunc_env is False
     env_keys = set(json.loads(out_env))
     assert blocked_var not in env_keys
     assert "PATH" in env_keys
     assert "HOME" in env_keys
+
+
+def test_run_subprocess_bounded_deadline_and_stderr_fairness(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Continuously readable stdout cannot exceed deadline; terminates process group
+    terminated: list[Any] = []
+    pipe_map: dict[int, _FakePipe] = {}
+    out_fd = 500
+    err_fd = 501
+    out_pipe = _FakePipe(b"", out_fd)
+    err_pipe = _FakePipe(b"", err_fd)
+    pipe_map[out_fd] = out_pipe
+    pipe_map[err_fd] = err_pipe
+
+    class _NeverEndingPopen:
+        def __init__(self, _cmd: list[str], **_kwargs: Any) -> None:
+            self.pid = 5151
+            self.stdout = out_pipe
+            self.stderr = err_pipe
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+    now = [0.0]
+    reads = [0]
+
+    def _adv_mono() -> float:
+        return now[0]
+
+    def _infinite_read(fd: int, amt: int) -> bytes:
+        _ = amt
+        reads[0] += 1
+        now[0] += 0.2
+        if fd == out_fd:
+            return b"x" * 64
+        return b""
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _NeverEndingPopen)
+    monkeypatch.setattr(mod.selectors, "DefaultSelector", lambda: _FakeSelector(pipe_map))
+    monkeypatch.setattr(mod.os, "set_blocking", lambda _fd, _b: None)
+    monkeypatch.setattr(mod.os, "read", _infinite_read)
+    monkeypatch.setattr(mod.time, "monotonic", _adv_mono)
+    monkeypatch.setattr(mod, "_terminate_process_safely", lambda p: terminated.append(p))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        mod._run_subprocess_bounded(["fake"], timeout=0.5, max_bytes=128)
+    assert len(terminated) == 1
+    assert reads[0] <= 5
+
+    # 2. Continuously readable stdout does not starve stderr within the same loop
+    out_pipe_2 = _FakePipe(b"", out_fd)
+    err_pipe_2 = _FakePipe(b"stderr-seen", err_fd)
+    pipe_map_2 = {out_fd: out_pipe_2, err_fd: err_pipe_2}
+    stderr_reads = [0]
+    stdout_reads = [0]
+    read_order: list[str] = []
+
+    class _FairPopen:
+        def __init__(self, _cmd: list[str], **_kwargs: Any) -> None:
+            self.pid = 5152
+            self.stdout = out_pipe_2
+            self.stderr = err_pipe_2
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+    def _fair_read(fd: int, amt: int) -> bytes:
+        _ = amt
+        if fd == out_fd:
+            stdout_reads[0] += 1
+            read_order.append("out")
+            return b"O" * 1024 if stdout_reads[0] <= 3 else b""
+        stderr_reads[0] += 1
+        read_order.append("err")
+        if stderr_reads[0] == 1:
+            return err_pipe_2.data
+        return b""
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _FairPopen)
+    monkeypatch.setattr(mod.selectors, "DefaultSelector", lambda: _FakeSelector(pipe_map_2))
+    monkeypatch.setattr(mod.os, "read", _fair_read)
+    monkeypatch.setattr(mod.time, "monotonic", lambda: 0.0)
+
+    rc, out, err, truncated = mod._run_subprocess_bounded(["fake"], timeout=5.0, max_bytes=64)
+    assert rc == 0
+    assert out == "O" * 64
+    assert err == "stderr-seen"
+    assert truncated is True
+    assert read_order.index("err") == 1
 
 
 def test_terminate_process_safely_kills_surviving_descendant_after_leader_exit(
