@@ -61,7 +61,7 @@ from control.lib.devices_conf_sync import ensure_aliases
 from control.lib.fleet_deploy_lock import FleetLockHeld, fleet_lock
 from control.lib.fleet_targets import FLEET_STATUS_VAR, offline_hosts, parse_inventory_hosts
 from control.lib.fleet_targets import inventory_list as _inventory_list
-from control.lib.secretspec_exec import secretspec_run
+from control.lib.secretspec_exec import BoundaryUnavailable, secretspec_run
 from control.lib.site_preflight import SitePreflightError
 from control.lib.site_preflight import apply as apply_site_preflight
 from control.lib.site_preflight import preview as preview_site_preflight
@@ -316,7 +316,11 @@ def run_playbook(
     # Its own session so the window can stop ansible and a download under it.
     # subprocess.run's timeout kills only the direct child and leaves the rest
     # reparented, still writing a partial that the next line then deleted.
-    proc = subprocess.Popen(cmd, env=repo_env(), cwd=REPO_ROOT, start_new_session=True)
+    try:
+        proc = subprocess.Popen(cmd, env=repo_env(), cwd=REPO_ROOT, start_new_session=True)
+    except OSError as exc:
+        print(f"ERROR: failed to run {cmd[0] if cmd else 'ansible-playbook'}: {exc}", file=sys.stderr)
+        return 1
     try:
         return proc.wait(timeout=DEPLOY_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -516,6 +520,9 @@ def main(argv: list[str] | None = None) -> int:
     except SitePreflightError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
+    except (BoundaryUnavailable, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print_footer(rc, scope, check=check)
     return rc
 
@@ -526,7 +533,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         sys.exit(130)
-    except AnsibleConfigError as exc:
+    except (AnsibleConfigError, BoundaryUnavailable, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(2)
     except subprocess.CalledProcessError as exc:

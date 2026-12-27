@@ -672,3 +672,73 @@ def test_deploy_dry_run_does_not_touch_devices_conf(monkeypatch):
     monkeypatch.setattr(df, "ensure_device_aliases", lambda targets: calls.append(("aliases", list(targets))) or [])
     df.deploy(df.Scope.FULL, ["m11"], check=True, devices_only=True)
     assert not any(c[0] == "aliases" for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_msg"),
+    [
+        (df.BoundaryUnavailable("sudo-secretspec is not on PATH"), "ERROR: sudo-secretspec is not on PATH"),
+        (
+            ValueError("alternate SecretSpec manifest selector '-f' is not allowed"),
+            "ERROR: alternate SecretSpec manifest selector '-f' is not allowed",
+        ),
+    ],
+)
+def test_main_reports_secretspec_error_and_aborts_before_later_playbooks(monkeypatch, capsys, exc, expected_msg):
+    calls = []
+    seen_playbooks = []
+    real_run_playbook = df.run_playbook
+    _stub_deploy_deps(monkeypatch, calls)
+    monkeypatch.setattr(df, "run_playbook", real_run_playbook)
+
+    def fail_secretspec_run(*command):
+        seen_playbooks.append(command[1] if len(command) > 1 else "")
+        raise exc
+
+    def fail_popen(*_args, **_kwargs):
+        raise AssertionError("subprocess.Popen must not be called when secretspec_run fails")
+
+    monkeypatch.setattr(df, "secretspec_run", fail_secretspec_run)
+    monkeypatch.setattr(df.subprocess, "Popen", fail_popen)
+
+    rc = df.main(["oneui-device"])
+    assert rc == 2
+    assert seen_playbooks == [str(df.SITE_PLAYBOOK)]
+    out = capsys.readouterr()
+    assert expected_msg in out.err
+    assert "Fleet deploy" not in out.out + out.err
+
+
+@pytest.mark.parametrize(
+    ("cmd", "exc", "expected_bin"),
+    [
+        (
+            ["sudo-secretspec", "run", "--", "ansible-playbook"],
+            FileNotFoundError(errno.ENOENT, "No such file or directory", "sudo-secretspec"),
+            "sudo-secretspec",
+        ),
+        (
+            ["secretspec", "run", "--", "ansible-playbook"],
+            PermissionError(errno.EACCES, "Permission denied", "secretspec"),
+            "secretspec",
+        ),
+        (
+            [],
+            FileNotFoundError(errno.ENOENT, "No such file or directory"),
+            "ansible-playbook",
+        ),
+    ],
+)
+def test_run_playbook_popen_oserror_returns_1(monkeypatch, capsys, cmd, exc, expected_bin):
+    monkeypatch.setattr(df, "secretspec_run", lambda *_args: list(cmd))
+    monkeypatch.setattr(df, "repo_env", lambda: {"PATH": "/bin"})
+
+    def fail_popen(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(df.subprocess, "Popen", fail_popen)
+
+    rc = df.run_playbook(df.SITE_PLAYBOOK, check=False, tags=None)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert f"ERROR: failed to run {expected_bin}: {exc}" in err
