@@ -77,13 +77,15 @@ def test_verify_drift_honors_explicit_config(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(vd, "require_limit_hosts", lambda ctx, limit: ["oneui-device"])
     seen = {}
 
-    def fake_run(cmd, **kwargs):
+    def fake_popen(cmd, **kwargs):
         seen["cmd"] = cmd
         seen["env"] = kwargs.get("env", {})
-        return type("R", (), {"returncode": 0})()
+        seen["start_new_session"] = kwargs.get("start_new_session")
+        return type("P", (), {"pid": 1234, "wait": lambda self, timeout=None: 0})()
 
-    monkeypatch.setattr(vd.subprocess, "run", fake_run)
+    monkeypatch.setattr(vd.subprocess, "Popen", fake_popen)
     assert vd.main(["--host", "oneui-device"]) == 0
+    assert seen["start_new_session"] is True
     assert seen["env"]["ANSIBLE_CONFIG"] == str(config)
     assert "-l" in seen["cmd"] and "oneui-device" in seen["cmd"]
 
@@ -96,7 +98,7 @@ def test_verify_drift_zero_hosts_exits_nonzero(tmp_path, monkeypatch, capsys) ->
         raise AnsibleConfigError(f"Limit '{limit}' matches zero hosts in config {ctx.config}")
 
     monkeypatch.setattr(vd, "require_limit_hosts", raise_zero)
-    monkeypatch.setattr(vd.subprocess, "run", lambda *a, **k: pytest.fail("playbook must not run"))
+    monkeypatch.setattr(vd.subprocess, "Popen", lambda *a, **k: pytest.fail("playbook must not run"))
     assert vd.main(["--host", "no-such-host"]) == 2
     assert str(config) in capsys.readouterr().err
 
