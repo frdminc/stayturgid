@@ -88,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
                 capture_output=True,
                 text=True,
                 timeout=25,
+                check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as e:
             issues.append("probe_error")
