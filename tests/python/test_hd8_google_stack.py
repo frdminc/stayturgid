@@ -74,3 +74,61 @@ def test_ensure_fire_tools_zip_downloads_under_lock(tmp_path, monkeypatch):
     assert zip_path.is_file() and zip_path.stat().st_size > 1_000_000
     assert any("curl" in c for c in calls)
     assert (tmp_path / "Fire-Tools.lock").is_file() or list(tmp_path.glob("*.lock"))
+
+
+def test_fix_hd8_run_command_propagates_timeout(monkeypatch):
+    import importlib.util
+    import subprocess
+
+    import pytest
+
+    repo = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("fix_hd8_google_stack", repo / "control/bin/fix_hd8_google_stack.py")
+    assert spec and spec.loader
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    def fake_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 180))
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        cli.run_command(["adb", "-s", "DEV", "shell", "dumpsys", "package", hgs.GSF_PKG])
+
+
+def test_fix_hd8_main_exits_124_on_gsf_probe_timeout_without_reinstall(monkeypatch, capsys):
+    import importlib.util
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("fix_hd8_google_stack", repo / "control/bin/fix_hd8_google_stack.py")
+    assert spec and spec.loader
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    monkeypatch.setattr(cli.dev, "resolve_adb", lambda _host: "USB123")
+    monkeypatch.setattr(cli.dev, "adb_bin", lambda: "adb")
+
+    def fake_subproc_run(cmd, **kw):
+        joined = " ".join(cmd)
+        if "connect" in joined:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if hgs.GSF_PKG in joined:
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 180))
+        return subprocess.CompletedProcess(cmd, 0, "versionCode=243530013\n", "")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_subproc_run)
+    monkeypatch.setattr(
+        cli.hgs,
+        "reinstall_gsf",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("reinstall_gsf must not run on timeout")),
+    )
+    monkeypatch.setattr(
+        cli.hgs,
+        "_ensure_fire_tools_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("download must not run on timeout")),
+    )
+
+    rc = cli.main(["fireos-device"])
+    assert rc == 124
+    assert "timed out" in capsys.readouterr().err

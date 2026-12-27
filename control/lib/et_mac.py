@@ -244,6 +244,7 @@ def collect_fleet_pubkey(host: str, *, timeout: int = 12) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             timeout=timeout + 5,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)[:200]
@@ -388,6 +389,7 @@ def etserver_launchd_running() -> bool | None:
             capture_output=True,
             text=True,
             timeout=5,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -436,7 +438,7 @@ def probe_control_ssh(
         cmd.extend(["-i", str(id_path)])
     cmd.extend([target, "true"])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)[:200]
     if proc.returncode == 0:

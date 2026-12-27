@@ -38,7 +38,7 @@ def host_uses_on_device_ui(alias: str) -> bool:
     return bool(dev.resolve_ssh_host(alias))
 
 
-def ssh_run_on_device(alias: str, script_name: str, args: list[str] | None = None) -> int:
+def ssh_run_on_device(alias: str, script_name: str, args: list[str] | None = None, *, timeout: float = 300) -> int:
     """SSH to alias and run python3 ~/.stayturgid/bin/<script_name> [args]."""
     host = dev.resolve_ssh_host(alias) or alias
     args = args or []
@@ -54,10 +54,19 @@ def ssh_run_on_device(alias: str, script_name: str, args: list[str] | None = Non
         )
     )
     print("On-device UI: ssh %s → %s %s" % (host, script_name, " ".join(args)))
-    r = subprocess.run(
-        ["ssh"] + SSH_OPTS + [host, remote],
-        cwd=REPO,
-    )
+    try:
+        r = subprocess.run(
+            ["ssh"] + SSH_OPTS + [host, remote],
+            cwd=REPO,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("WARN: on-device UI via SSH timed out after %ss\n" % timeout)
+        return 124
+    except OSError as exc:
+        sys.stderr.write("WARN: on-device UI via SSH failed: %s\n" % exc)
+        return 127
     return r.returncode
 
 

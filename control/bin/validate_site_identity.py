@@ -284,14 +284,18 @@ def check_drift(site, root: Path, extra_patterns: list[tuple[str, str]] | None =
     # Use git ls-files for tracked files only (fast, honours .gitignore)
     import subprocess
 
-    result = subprocess.run(
-        ["git", "ls-files"],
-        capture_output=True,
-        text=True,
-        cwd=root,
-        check=False,
-    )
-    if result.returncode != 0:
+    try:
+        result = subprocess.run(
+            ["git", "ls-files"],
+            capture_output=True,
+            text=True,
+            cwd=root,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    if result is None or result.returncode != 0:
         # Fallback: walk the tree
         tracked = [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.suffix in _SCAN_EXTS]
     else:

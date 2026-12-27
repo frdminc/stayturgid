@@ -71,6 +71,7 @@ def _adb(*args: str, timeout: float = 45) -> subprocess.CompletedProcess:
         text=True,
         timeout=timeout,
         env=_adb_env(),
+        check=False,
     )
 
 

@@ -214,6 +214,7 @@ def ssh_probe(host: str, *, refresh: bool = True) -> tuple[list[dict[str, str]],
             capture_output=True,
             text=True,
             timeout=SSH_TIMEOUT_SEC,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return [], [], f"{host}: ssh timed out after {SSH_TIMEOUT_SEC}s"

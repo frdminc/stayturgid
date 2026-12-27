@@ -7,6 +7,7 @@ script twins under device/termux/py/ and control/lib helpers.
 
 from __future__ import annotations
 
+import locale
 import os
 import sys
 from typing import Iterator
@@ -23,11 +24,42 @@ if REPO not in sys.path:
     sys.path.append(REPO)
 
 # device/termux/py/start_adb.py mutates os.environ at import time (Termux
-# PREFIX/TMPDIR/HOME). Pytest collection imports that module, which would
-# leave host `just` wrappers writing under a non-existent Termux path.
-# Snapshot the host values before collection and restore after every test.
-_HOST_ENV_KEYS = ("TMPDIR", "TEMP", "TMP", "HOME", "PREFIX", "LD_LIBRARY_PATH", "PATH")
+# PREFIX/TMPDIR/HOME), and AnsibleModule._check_locale() calls
+# locale.setlocale(locale.LC_ALL, "") (falling back to "C" when run_command is
+# mocked), which resets process LC_CTYPE to ASCII for every subsequent test.
+# Snapshot host values before collection and restore after every test.
+_HOST_ENV_KEYS = (
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "PREFIX",
+    "LD_LIBRARY_PATH",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+)
 _HOST_ENV_SNAPSHOT = {key: os.environ.get(key) for key in _HOST_ENV_KEYS}
+
+_HOST_LOCALE_CATEGORIES = (
+    "LC_CTYPE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_COLLATE",
+    "LC_MONETARY",
+    "LC_MESSAGES",
+)
+_HOST_LOCALE_SNAPSHOT: dict[int, str] = {}
+for _name in _HOST_LOCALE_CATEGORIES:
+    _cat = getattr(locale, _name, None)
+    if _cat is None:
+        continue
+    try:
+        _HOST_LOCALE_SNAPSHOT[_cat] = locale.setlocale(_cat, None)
+    except locale.Error:
+        pass
 
 
 def _restore_host_env() -> None:
@@ -36,6 +68,11 @@ def _restore_host_env() -> None:
             os.environ.pop(key, None)
         else:
             os.environ[key] = value
+    for cat, value in _HOST_LOCALE_SNAPSHOT.items():
+        try:
+            locale.setlocale(cat, value)
+        except locale.Error:
+            pass
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
