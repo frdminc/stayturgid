@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   wake-mac:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-auto-wake-mac-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 180
     steps:
       - name: Decide whether this Mac can be woken
