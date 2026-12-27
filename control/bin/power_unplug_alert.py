@@ -15,6 +15,7 @@ transition rings. Plugging in, a charge-level tick, or a duplicate notification 
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 import time
@@ -39,47 +40,74 @@ def parse_source(out: str) -> str | None:
 
 def power_source() -> str | None:
     try:
-        out = subprocess.run(["pmset", "-g", "ps"], capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
+        r = subprocess.run(
+            ["pmset", "-g", "ps"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return parse_source(out)
+    if getattr(r, "returncode", 0) != 0:
+        return None
+    return parse_source(getattr(r, "stdout", None) or "")
 
 
 def should_ring(prev: str | None, now: str | None, last_ring: float, t: float) -> bool:
+    if not math.isfinite(t) or math.isnan(last_ring):
+        return False
     return prev == "ac" and now == "battery" and (t - last_ring) >= MIN_GAP_SEC
 
 
 def ring(sound: Path = SOUND_FILE, secs: int = ALERT_SEC) -> bool:
+    if not (isinstance(secs, int) and not isinstance(secs, bool) and secs > 0):
+        print("power_unplug_alert: invalid duration %r; alert skipped" % (secs,), file=sys.stderr)
+        return False
     if not sound.exists():
         print("power_unplug_alert: no %s; alert skipped" % sound, file=sys.stderr)
         return False
     try:
-        _ = subprocess.run(["afplay", "-t", str(secs), str(sound)], timeout=secs + 10, check=False)
+        r = subprocess.run(["afplay", "-t", str(secs), str(sound)], timeout=secs + 10, check=False)
     except (OSError, subprocess.SubprocessError) as e:
         print("power_unplug_alert: afplay failed: %s" % e, file=sys.stderr)
+        return False
+    rc = getattr(r, "returncode", 0)
+    if rc != 0:
+        print("power_unplug_alert: afplay exited %d" % rc, file=sys.stderr)
         return False
     return True
 
 
 def wait_for_change() -> None:
     """Block until macOS posts a power-source change; an error just backs off."""
-    r = subprocess.run(["notifyutil", "-1", "-w", NOTIFY_KEY], capture_output=True, check=False)
-    if r.returncode != 0:
+    try:
+        r = subprocess.run(["notifyutil", "-1", "-w", NOTIFY_KEY], capture_output=True, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("power_unplug_alert: notifyutil failed: %s" % e, file=sys.stderr)
+        time.sleep(5)
+        return
+    if getattr(r, "returncode", 0) != 0:
         time.sleep(5)
 
 
 def watch() -> int:
-    prev = power_source()
-    last_ring = float("-inf")
-    while True:
-        wait_for_change()
-        now = power_source()
-        t = time.monotonic()
-        if should_ring(prev, now, last_ring, t):
-            _ = ring()
-            last_ring = t
-        if now is not None:
-            prev = now
+    try:
+        prev = power_source()
+        last_ring = float("-inf")
+        while True:
+            wait_for_change()
+            now = power_source()
+            t = time.monotonic()
+            if should_ring(prev, now, last_ring, t):
+                _ = ring()
+                last_ring = t
+            if now is not None:
+                prev = now
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
 
 
 def main(argv: list[str]) -> int:
@@ -92,4 +120,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
