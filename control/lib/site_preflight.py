@@ -119,6 +119,7 @@ def _run_recipe(
             text=True,
             capture_output=capture,
             timeout=PREFLIGHT_TIMEOUT_SECONDS,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return 124, f"{recipe} exceeded {PREFLIGHT_TIMEOUT_SECONDS}s"
@@ -137,6 +138,7 @@ def _git(cwd: Path, env: Mapping[str, str], *args: str) -> tuple[int, str]:
             text=True,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return 124, f"git {args[0]} exceeded {GIT_TIMEOUT_SECONDS}s"

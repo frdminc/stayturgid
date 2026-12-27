@@ -82,3 +82,19 @@ def test_run_with_mac_fallback_both_fail(monkeypatch):
         return 3
 
     assert remote.run_with_mac_fallback("stock-android-device", "script.py", [], mac) == 3
+
+
+def test_ssh_run_on_device_returns_124_on_timeout(monkeypatch, capsys):
+    monkeypatch.setattr(remote.dev, "resolve_ssh_host", lambda _a: "oneui-device")
+    seen = {}
+
+    def fake_timeout(cmd, **kwargs):
+        seen["check"] = kwargs.get("check")
+        seen["timeout"] = kwargs.get("timeout")
+        raise remote.subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(remote.subprocess, "run", fake_timeout)
+
+    assert remote.ssh_run_on_device("oneui-device", "script.py", ["--flag"], timeout=45) == 124
+    assert seen == {"check": False, "timeout": 45}
+    assert "timed out after 45s" in capsys.readouterr().err

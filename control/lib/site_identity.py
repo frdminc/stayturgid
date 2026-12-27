@@ -203,8 +203,8 @@ def _parse_inventory(data: dict) -> Site:
 
         try:
             port = int(hvars.get("ansible_port", 8022))
-        except (TypeError, ValueError):
-            raise ValueError(f"Host '{host}' has non-integer 'ansible_port': '{hvars.get('ansible_port')}'")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Host '{host}' has non-integer 'ansible_port': '{hvars.get('ansible_port')}'") from exc
 
         ansible_user = str(_require(host, "ansible_user", hvars))
         auto_mode: str = hvars.get("stayturgid_automation_mode", "none") or "none"
@@ -462,13 +462,17 @@ def load_site_identity(
     work_dir = listables[-1] if listables[-1].is_dir() else listables[-1].parent
 
     # Export inventory to JSON via ansible-inventory
-    result = subprocess.run(
-        ["ansible-inventory", *inv_args, "--list"],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=str(work_dir),
-    )
+    try:
+        result = subprocess.run(
+            ["ansible-inventory", *inv_args, "--list"],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=str(work_dir),
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ansible-inventory --list timed out after 30s") from exc
     if result.returncode != 0:
         raise RuntimeError(f"ansible-inventory failed:\nstdout: {result.stdout}\nstderr: {result.stderr}")
 
