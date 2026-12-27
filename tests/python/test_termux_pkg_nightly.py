@@ -1050,3 +1050,194 @@ def test_parse_log_and_notify_sanitize_ansi_and_secrets(monkeypatch: pytest.Monk
     assert demo_tok not in notices[0]
     assert "[REDACTED]" in notices[0]
     assert "\n" in notices[0]
+
+
+def test_subprocess_env_and_precheck_preserve_devices_conf(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    devices_conf = str(tmp_path / "custom-devices.conf")
+    env = nightly._build_subprocess_env(
+        {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "STAYTURGID_DEVICES_CONF": devices_conf,
+            "LD_PRELOAD": "/evil.so",
+            "AWS_SECRET_ACCESS_KEY": _join("fake", "aws", "val"),
+        }
+    )
+    assert env["STAYTURGID_DEVICES_CONF"] == devices_conf
+    assert "LD_PRELOAD" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+
+    bad_env = nightly._build_subprocess_env({"STAYTURGID_DEVICES_CONF": devices_conf + "\n"})
+    assert "STAYTURGID_DEVICES_CONF" not in bad_env
+
+    context = AnsibleContext(
+        config=tmp_path / "site" / "ansible.cfg",
+        inventory=tmp_path / "site" / "inventory" / "hosts.yml",
+        collections_path=tmp_path / "collections",
+        source="site overlay",
+    )
+    fake_check = tmp_path / "check_termux_pkg_updates.py"
+    fake_check.write_text("# stub\n", encoding="utf-8")
+    seen_envs: list[tuple[list[str], dict[str, str]]] = []
+
+    monkeypatch.setattr(nightly, "resolve_ansible_context", lambda repo: context)
+    monkeypatch.setattr(
+        nightly,
+        "resolved_env",
+        lambda repo: {
+            "ANSIBLE_CONFIG": str(context.config),
+            "STAYTURGID_ROOT": str(repo),
+            "STAYTURGID_DEVICES_CONF": devices_conf,
+            "PATH": "/usr/bin:/bin",
+            "LD_PRELOAD": "/evil.so",
+        },
+    )
+    monkeypatch.setattr(nightly, "require_inventory", lambda selected: None)
+    monkeypatch.setattr(nightly, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(nightly, "LOG", tmp_path / "logs" / "nightly.log")
+    monkeypatch.setattr(nightly, "trim_log", lambda: None)
+    monkeypatch.setattr(nightly, "CHECK_UPDATES", fake_check)
+
+    def fake_popen(command: list[str], **kwargs: Any) -> _FakePopen:
+        seen_envs.append((list(command), dict(kwargs["env"])))
+        return _FakePopen(0, stdout=_CLEAN)
+
+    _patch_popen(monkeypatch, fake_popen)
+
+    assert nightly.main(["--limit", "s24"]) == 0
+    pre_envs = [call_env for cmd, call_env in seen_envs if any("check_termux_pkg_updates.py" in a for a in cmd)]
+    assert len(pre_envs) == 1
+    assert pre_envs[0]["STAYTURGID_DEVICES_CONF"] == devices_conf
+    assert "LD_PRELOAD" not in pre_envs[0]
+
+
+def test_bounded_capture_retains_tail_when_truncated(tmp_path: Path) -> None:
+    res = nightly._run_command_bounded(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('HEAD' + 'A' * 4000 + 'TAIL_END'); "
+            "sys.stderr.write('ERR_HEAD' + 'B' * 4000 + 'ERR_TAIL')",
+        ],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)},
+        timeout=5,
+        max_stdout_bytes=128,
+        max_stderr_bytes=64,
+    )
+    assert res.returncode == 0
+    assert res.stdout_truncated is True
+    assert res.stderr_truncated is True
+    assert len(res.stdout) == 128
+    assert res.stdout.endswith("TAIL_END")
+    assert "HEAD" not in res.stdout
+    assert len(res.stderr) == 64
+    assert res.stderr.endswith("ERR_TAIL")
+    assert "ERR_HEAD" not in res.stderr
+
+
+def test_truncated_stdout_marks_incomplete_and_never_announces_false_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Seed state with a previously failing host.
+    code, records, notices = _run_nightly(monkeypatch, tmp_path, _HD8_DOWN, rc=0)
+    assert code == 0
+    assert len(notices) == 1 and "hd8 unreachable" in notices[0]
+    assert _state(tmp_path)["failing"] == ["hd8:unreachable"]
+
+    monkeypatch.setattr(nightly, "_MAX_STDOUT_BYTES", 256)
+
+    # Case 1: Late unreachable host after > limit prefix, with Ansible rc=0.
+    # Bounded tail preserves the late fatal line AND truncation marks the run incomplete.
+    late_unreachable = (
+        ("ok: [p7a]\n" * 40) + _HD8_DOWN + "PLAY RECAP ***\nhd8 : ok=4 changed=0 unreachable=0 failed=0\n"
+    )
+    code, _, rows, notices = _run_with_results(monkeypatch, tmp_path, late_unreachable, {}, rc=0)
+    assert code == 1
+    assert any(k.get("host") == "hd8" and a[0] == "unreachable" for a, k in rows["error"])
+    assert any("host" not in k and "truncated" in a[1] for a, k in rows["error"])
+    assert rows["run"][0][1]["rc"] == 1
+    assert not any("OK again" in n for n in notices)
+    assert len(notices) == 1 and "did not complete" in notices[0] and "truncated" in notices[0]
+    assert _state(tmp_path)["failing"] == ["hd8:unreachable"]
+
+    # Case 2: Early unreachable host evicted before trailing clean output > limit, rc=0.
+    # Must NOT announce recovery, must preserve failing state, and must deduplicate the notice.
+    early_evicted = _HD8_DOWN + ("ok: [p7a] verbose package output\n" * 20) + _CLEAN
+    code, _, rows, notices = _run_with_results(monkeypatch, tmp_path, early_evicted, {"p7a": {"changed": False}}, rc=0)
+    assert code == 1
+    assert any("host" not in k and "truncated" in a[1] for a, k in rows["error"])
+    assert rows["run"][0][1]["rc"] == 1
+    assert not any("OK again" in n for n in notices)
+    assert notices == []  # deduplicated against the identical truncation notice
+    assert _state(tmp_path)["failing"] == ["hd8:unreachable"]
+
+    # Case 3: Subsequent complete, untruncated healthy run announces recovery again.
+    code, records, notices = _run_nightly(monkeypatch, tmp_path, _CLEAN, rc=0)
+    assert code == 0
+    assert records == []
+    assert len(notices) == 1 and "runs again" in notices[0] and "OK again" in notices[0]
+    assert _state(tmp_path)["failing"] == []
+
+
+def test_trim_log_handles_oversized_files_safely(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    log_path = log_dir / "nightly.log"
+    monkeypatch.setattr(nightly, "LOG_DIR", log_dir)
+    monkeypatch.setattr(nightly, "LOG", log_path)
+
+    # Oversized log (> _MAX_LOG_BYTES) with many lines must trim to the last MAX_LOG_LINES.
+    monkeypatch.setattr(nightly, "_MAX_LOG_BYTES", 256)
+    monkeypatch.setattr(nightly, "MAX_LOG_LINES", 5)
+    log_path.write_text("".join(f"line {i:02d} padding-payload\n" for i in range(40)), encoding="utf-8")
+    assert log_path.stat().st_size > 256
+    nightly.trim_log()
+    assert log_path.read_text(encoding="utf-8").splitlines() == [f"line {i:02d} padding-payload" for i in range(35, 40)]
+    assert log_path.stat().st_size <= 256
+    assert (log_path.stat().st_mode & 0o777) == 0o600
+
+    # Oversized log with fewer lines than MAX_LOG_LINES must still shrink below _MAX_LOG_BYTES.
+    monkeypatch.setattr(nightly, "_MAX_LOG_BYTES", 200)
+    monkeypatch.setattr(nightly, "MAX_LOG_LINES", 50)
+    log_path.write_text("".join(f"wide-{i:02d}-" + ("x" * 40) + "\n" for i in range(10)), encoding="utf-8")
+    assert log_path.stat().st_size > 200
+    nightly.trim_log()
+    kept_wide = log_path.read_text(encoding="utf-8").splitlines()
+    assert log_path.stat().st_size <= 200
+    assert kept_wide and kept_wide[-1].startswith("wide-09-")
+
+    # Multi-byte UTF-8 lines crossing the seek cut boundary must trim cleanly for all byte alignments.
+    monkeypatch.setattr(nightly, "_MAX_LOG_BYTES", 100)
+    monkeypatch.setattr(nightly, "MAX_LOG_LINES", 3)
+    for pad in range(4):
+        log_path.write_text(
+            ("p" * pad) + "".join(f"héllo — {i:02d}\n" for i in range(30)),
+            encoding="utf-8",
+        )
+        assert log_path.stat().st_size > 100
+        nightly.trim_log()
+        assert log_path.read_text(encoding="utf-8").splitlines() == [f"héllo — {i:02d}" for i in range(27, 30)]
+
+    # Single oversized line with no newline must still be bounded.
+    log_path.write_text("z" * 300, encoding="utf-8")
+    nightly.trim_log()
+    assert log_path.stat().st_size <= 100
+    assert log_path.read_text(encoding="utf-8") == ""
+
+    # O_NOFOLLOW and S_ISREG checks still protect oversized symlinks and FIFOs.
+    real_big = tmp_path / "real-big.log"
+    real_big.write_text("".join(f"secret {i:02d}\n" for i in range(40)), encoding="utf-8")
+    before_bytes = real_big.read_bytes()
+    link_log = log_dir / "symlink.log"
+    link_log.symlink_to(real_big)
+    monkeypatch.setattr(nightly, "LOG", link_log)
+    nightly.trim_log()
+    assert link_log.is_symlink()
+    assert real_big.read_bytes() == before_bytes
+
+    fifo_log = log_dir / "fifo.log"
+    os.mkfifo(fifo_log)
+    monkeypatch.setattr(nightly, "LOG", fifo_log)
+    nightly.trim_log()
+    assert fifo_log.is_fifo()

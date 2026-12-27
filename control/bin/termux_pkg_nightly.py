@@ -43,6 +43,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, NoReturn
@@ -126,6 +127,7 @@ _ALLOWED_ENV_KEYS = frozenset(
         "OBJC_DISABLE_INITIALIZE_FORK_SAFETY",
         "STAYTURGID_ROOT",
         "STAYTURGID_SITE_DIR",
+        "STAYTURGID_DEVICES_CONF",
         "STAYTURGID_FLEET_LOCK_PATH",
         "STAYTURGID_SKIP_FRESHNESS_CHECK",
         "STAYTURGID_SECRETSPEC_DIRECT",
@@ -412,6 +414,84 @@ def _safe_read_text(
     return data.decode("utf-8", errors="strict")
 
 
+class _BoundedTailBuffer:
+    """Keep the trailing ``max_bytes`` of a byte stream while tracking truncation."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max(0, max_bytes)
+        self._chunks: deque[bytes] = deque()
+        self._size = 0
+        self.truncated = False
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self._max_bytes <= 0:
+            self.truncated = True
+            return
+        if len(chunk) >= self._max_bytes:
+            if len(chunk) > self._max_bytes or self._size > 0:
+                self.truncated = True
+            self._chunks.clear()
+            self._chunks.append(chunk[-self._max_bytes :])
+            self._size = self._max_bytes
+            return
+        self._chunks.append(chunk)
+        self._size += len(chunk)
+        if self._size > self._max_bytes:
+            self.truncated = True
+            excess = self._size - self._max_bytes
+            while excess > 0 and self._chunks:
+                head = self._chunks[0]
+                if len(head) <= excess:
+                    self._chunks.popleft()
+                    excess -= len(head)
+                    self._size -= len(head)
+                else:
+                    self._chunks[0] = head[excess:]
+                    self._size -= excess
+                    excess = 0
+
+    def to_bytes(self) -> bytes:
+        return b"".join(self._chunks)
+
+
+def _safe_read_tail_bytes(path: Path, *, max_bytes: int) -> tuple[bytes, bool]:
+    """Read up to the trailing ``max_bytes`` of a regular file without following symlinks."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    _validate_path(path, "log path", require_abs=True)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        if st.st_size > max_bytes:
+            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            chunks: list[bytes] = []
+            remaining = max_bytes
+            while remaining > 0:
+                chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks), True
+        buf = _BoundedTailBuffer(max_bytes)
+        read_limit = max_bytes + 1
+        total_read = 0
+        while total_read < read_limit:
+            chunk = os.read(fd, min(_READ_CHUNK_BYTES, read_limit - total_read))
+            if not chunk:
+                break
+            buf.append(chunk)
+            total_read += len(chunk)
+        return buf.to_bytes(), buf.truncated
+    finally:
+        os.close(fd)
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     written = 0
@@ -657,13 +737,15 @@ def _run_command_bounded(
     cwd: Path,
     env: Mapping[str, str],
     timeout: float,
-    max_stdout_bytes: int = _MAX_STDOUT_BYTES,
-    max_stderr_bytes: int = _MAX_STDERR_BYTES,
+    max_stdout_bytes: int | None = None,
+    max_stderr_bytes: int | None = None,
 ) -> _CommandResult:
     argv = _validate_command(cmd)
     _validate_path(cwd, "cwd", require_abs=True)
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite number")
+    stdout_limit = _MAX_STDOUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
+    stderr_limit = _MAX_STDERR_BYTES if max_stderr_bytes is None else max_stderr_bytes
     safe_env = _build_subprocess_env(env)
     deadline = time.monotonic() + float(timeout)
     proc = subprocess.Popen(
@@ -677,12 +759,8 @@ def _run_command_bounded(
         start_new_session=True,
         close_fds=True,
     )
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    stdout_size = 0
-    stderr_size = 0
-    stdout_truncated = False
-    stderr_truncated = False
+    stdout_buf = _BoundedTailBuffer(stdout_limit)
+    stderr_buf = _BoundedTailBuffer(stderr_limit)
     sel = selectors.DefaultSelector()
     try:
         for stream, tag in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
@@ -698,8 +776,8 @@ def _run_command_bounded(
                 raise subprocess.TimeoutExpired(
                     cmd=argv,
                     timeout=timeout,
-                    output=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
-                    stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+                    output=stdout_buf.to_bytes().decode("utf-8", errors="replace"),
+                    stderr=stderr_buf.to_bytes().decode("utf-8", errors="replace"),
                 )
             events = sel.select(timeout=min(remaining, 0.25))
             for key, _ in events:
@@ -714,37 +792,17 @@ def _run_command_bounded(
                     sel.unregister(key.fd)
                     continue
                 if key.data == "stdout":
-                    if stdout_size < max_stdout_bytes:
-                        keep = max_stdout_bytes - stdout_size
-                        if len(chunk) > keep:
-                            stdout_chunks.append(chunk[:keep])
-                            stdout_size += keep
-                            stdout_truncated = True
-                        else:
-                            stdout_chunks.append(chunk)
-                            stdout_size += len(chunk)
-                    else:
-                        stdout_truncated = True
+                    stdout_buf.append(chunk)
                 else:
-                    if stderr_size < max_stderr_bytes:
-                        keep = max_stderr_bytes - stderr_size
-                        if len(chunk) > keep:
-                            stderr_chunks.append(chunk[:keep])
-                            stderr_size += keep
-                            stderr_truncated = True
-                        else:
-                            stderr_chunks.append(chunk)
-                            stderr_size += len(chunk)
-                    else:
-                        stderr_truncated = True
+                    stderr_buf.append(chunk)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _terminate_process_group(proc)
             raise subprocess.TimeoutExpired(
                 cmd=argv,
                 timeout=timeout,
-                output=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
-                stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+                output=stdout_buf.to_bytes().decode("utf-8", errors="replace"),
+                stderr=stderr_buf.to_bytes().decode("utf-8", errors="replace"),
             )
         try:
             rc = proc.wait(timeout=remaining)
@@ -765,10 +823,10 @@ def _run_command_bounded(
                     pass
     return _CommandResult(
         returncode=int(rc),
-        stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
-        stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
-        stdout_truncated=stdout_truncated,
-        stderr_truncated=stderr_truncated,
+        stdout=stdout_buf.to_bytes().decode("utf-8", errors="replace"),
+        stderr=stderr_buf.to_bytes().decode("utf-8", errors="replace"),
+        stdout_truncated=stdout_buf.truncated,
+        stderr_truncated=stderr_buf.truncated,
     )
 
 
@@ -789,10 +847,23 @@ def log(msg: str) -> None:
 
 def trim_log() -> None:
     try:
-        text = _safe_read_text(LOG, max_bytes=_MAX_LOG_BYTES)
+        data, truncated = _safe_read_tail_bytes(LOG, max_bytes=_MAX_LOG_BYTES)
+        if truncated:
+            nl = data.find(b"\n")
+            if nl != -1:
+                text = data[nl + 1 :].decode("utf-8", errors="strict")
+            else:
+                skip = 0
+                while skip < 3 and skip < len(data) and (data[skip] & 0xC0) == 0x80:
+                    skip += 1
+                data[skip:].decode("utf-8", errors="strict")
+                text = ""
+        else:
+            text = data.decode("utf-8", errors="strict")
         lines = text.splitlines(True)
-        if len(lines) > MAX_LOG_LINES:
-            _atomic_write_text(LOG, "".join(lines[-MAX_LOG_LINES:]), mode=0o600)
+        if truncated or len(lines) > MAX_LOG_LINES:
+            kept = lines[-MAX_LOG_LINES:] if MAX_LOG_LINES > 0 else []
+            _atomic_write_text(LOG, "".join(kept), mode=0o600)
     except (OSError, ValueError, UnicodeDecodeError):
         pass
 
@@ -1314,6 +1385,7 @@ def _run_and_report(
         phase = "unreachable" if info["status"] == "unreachable" else "upgrade"
         record_termux_pkg_error(phase, info["error"], host=host, rc=r.returncode)
 
+    effective_rc = r.returncode if r.returncode != 0 else (1 if r.stdout_truncated else 0)
     stale: dict[str, dict[str, str]] = {}
     if result_dir is not None:
         outcomes = host_outcomes(parse_recap_hosts(r.stdout), read_host_results(result_dir), failures)
@@ -1336,10 +1408,21 @@ def _run_and_report(
                 error=o.error,
                 rc=r.returncode,
             )
-        record_termux_pkg_run(run_id, rc=r.returncode, duration_s=duration, limit=limit, statuses=statuses)
+        record_termux_pkg_run(run_id, rc=effective_rc, duration_s=duration, limit=limit, statuses=statuses)
         log("results: run %s %s" % (run_id, " ".join("%s=%d" % kv for kv in sorted(statuses.items())) or "no hosts"))
 
-    if r.returncode != 0 and not failures:
+    if r.stdout_truncated:
+        observed = ", ".join(_failure_keys({**stale, **failures}))
+        trunc_error = (
+            "ansible-playbook stdout truncated at %d-byte capture limit (rc=%s%s); "
+            "host failure summary may be incomplete"
+        ) % (_MAX_STDOUT_BYTES, r.returncode, ("; observed: %s" % observed) if observed else "")
+        log("ERROR: %s" % trunc_error)
+        trunc_notice = (
+            "ansible-playbook stdout truncated at %d-byte capture limit; host failure summary is incomplete"
+        ) % _MAX_STDOUT_BYTES
+        _run_failed("upgrade", trunc_error, effective_rc, notify=notify, notice=trunc_notice)
+    elif r.returncode != 0 and not failures:
         # Nothing per-host to attribute it to. Last 20 lines carry the ansible
         # failure summary; the full run stays in the human log. Keep the record
         # small enough for one JSON line.
@@ -1351,8 +1434,9 @@ def _run_and_report(
     trim_log()
     # Unreachable-only runs stay rc=0: an offline phone is expected and is now
     # recorded per host, while a real upgrade failure keeps ansible's rc. A
-    # stale index stays rc=0 too: the upgrade itself ran.
-    return 0 if r.returncode == 0 else 1
+    # stale index stays rc=0 too: the upgrade itself ran. Truncated stdout
+    # means the capture is incomplete and cannot be treated as healthy.
+    return 0 if effective_rc == 0 else 1
 
 
 if __name__ == "__main__":
