@@ -190,8 +190,14 @@ def resolve_adb(alias, conf_path=None):
     Unknown aliases pass through unchanged (raw serial / host:port).
     Keep in sync with ansible_collections/.../adb_resolve.py.
     """
-    row = device_row(alias, conf_path)
-    if not row:
+    canonical_name = None
+    row = None
+    for name, usb, ts_ip, lan, *_label in iter_devices_conf(conf_path):
+        if name == alias:
+            canonical_name = name
+            row = (usb, ts_ip, lan)
+            break
+    if not row or canonical_name is None:
         return alias
 
     def run_command(cmd):
@@ -217,23 +223,24 @@ def resolve_adb(alias, conf_path=None):
         spec = importlib.util.spec_from_file_location("_adb_resolve", mod_path)
         _ar = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_ar)
-        return _ar.resolve_adb(alias, run_command, conf_path)
+        return _ar.resolve_adb(canonical_name, run_command, conf_path)
 
     # Minimal fallback when collection path is unavailable.
     usb, ts_ip, _lan = row
     if usb in ("", "-"):
         # No serial, no identity check: no wireless endpoint is guessed.
         sys.stderr.write(
-            "stayturgid_device: %s has no USB serial in devices.conf; its wireless endpoints are not used\n" % alias
+            "stayturgid_device: %s has no USB serial in devices.conf; its wireless endpoints are not used\n"
+            % canonical_name
         )
-        return alias
+        return canonical_name
     r = _run([adb_bin(), "devices"])
     if r and ("%s\tdevice" % usb) in (r.stdout or ""):
         return usb
     # A LAN address cannot be confirmed here and may now belong to another phone.
     if ts_ip not in ("", "-"):
         return "%s:5555" % ts_ip
-    return alias
+    return canonical_name
 
 
 def usb_serial_for(alias, conf_path=None):
@@ -273,7 +280,10 @@ def endpoint_identity_ok(endpoint, usb_serial, timeout=10, report=None):
 
 def resolve_ssh_host(alias, conf_path=None):
     """SSH alias for a known device, else '' (raw serial isn't SSH-addressable)."""
-    return alias if device_row(alias, conf_path) else ""
+    for name, *_rest in iter_devices_conf(conf_path):
+        if name == alias:
+            return name
+    return ""
 
 
 # Pure XML parsers live in control/lib/ui_parse.py (Mac + Termux).
@@ -326,9 +336,54 @@ def _parse_permission_granted(dumpsys_output, permission):
 # --------------------------------------------------------------------------
 # I/O
 # --------------------------------------------------------------------------
+_ALLOWED_EXECUTABLES = frozenset({"adb", "ssh", "timeout"})
+_TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+_UNSAFE_DEVICE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _is_allowed_executable(exe: str) -> bool:
+    if not exe or exe.startswith("-") or "\x00" in exe:
+        return False
+    return exe == adb_bin() or os.path.basename(exe) in _ALLOWED_EXECUTABLES
+
+
+def _validate_argv(args) -> list[str]:
+    if isinstance(args, (str, bytes, bytearray)):
+        raise ValueError("argv must be a sequence of strings, not a string or bytes")
+    argv = list(args)
+    if not argv:
+        raise ValueError("argv must not be empty")
+    for arg in argv:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise ValueError("argv entries must be strings without NUL bytes")
+    if not _is_allowed_executable(argv[0]):
+        raise ValueError(f"disallowed executable: {argv[0]!r}")
+    if os.path.basename(argv[0]) == "timeout":
+        if len(argv) < 3 or not _TIMEOUT_DURATION_RE.fullmatch(argv[1]):
+            raise ValueError(f"invalid timeout invocation: {argv!r}")
+        if not _is_allowed_executable(argv[2]) or os.path.basename(argv[2]) == "timeout":
+            raise ValueError(f"disallowed timeout target executable: {argv[2]!r}")
+    return argv
+
+
+def _validate_device_arg(value: str, label: str, *, allow_space: bool = False) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be a non-empty string")
+    if value.startswith("-") or _UNSAFE_DEVICE_CHARS_RE.search(value) is not None:
+        raise ValueError(f"invalid {label}: {value!r}")
+    if not allow_space and any(ch.isspace() for ch in value):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
 def _run(args, **kw):
+    if kw.pop("shell", False):
+        raise ValueError("shell=True is not permitted")
+    argv = _validate_argv(args)
+    check = kw.pop("check", False)
+    timeout = kw.pop("timeout", 30)
     try:
-        return subprocess.run(args, capture_output=True, text=True, **kw)
+        return subprocess.run(argv, capture_output=True, text=True, check=check, timeout=timeout, shell=False, **kw)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -372,16 +427,19 @@ class PrivShell:
         if self.ssh_host:
             import shlex
 
+            ssh_host = _validate_device_arg(self.ssh_host, "ssh_host")
             remote = "adb -s localhost:5555 shell %s\n" % shlex.quote(cmd)
-            r = _run(["ssh"] + SSH_OPTS + [self.ssh_host, "bash", "-s"], input=remote, timeout=timeout)
+            r = _run(["ssh"] + SSH_OPTS + [ssh_host, "bash", "-s"], input=remote, timeout=timeout)
         else:
-            r = _run([adb_bin(), "-s", self.target, "shell", cmd], timeout=timeout)
+            target = _validate_device_arg(self.target, "adb target", allow_space=True)
+            r = _run([adb_bin(), "-s", target, "shell", cmd], timeout=timeout)
         if r is None:
             return 127, ""
         return r.returncode, (r.stdout or "").replace("\r", "")
 
-    def push(self, local_path, remote_path):
-        r = _run([adb_bin(), "-s", self.target, "push", local_path, remote_path])
+    def push(self, local_path, remote_path, timeout=60):
+        target = _validate_device_arg(self.target, "adb target", allow_space=True)
+        r = _run([adb_bin(), "-s", target, "push", local_path, remote_path], timeout=timeout)
         return r is not None and r.returncode == 0
 
     def app_uid(self, pkg):

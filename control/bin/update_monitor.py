@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -223,7 +224,7 @@ def get_installed_version(bin_path: str, pattern: str) -> Optional[str]:
 def get_brew_outdated() -> List[Dict[str, str]]:
     """Runs brew outdated --json and returns a list of dicts with name, current_version, and latest_version."""
     try:
-        result = subprocess.run(["brew", "outdated", "--json"], capture_output=True, text=True, check=True)
+        result = subprocess.run(["brew", "outdated", "--json"], capture_output=True, text=True, check=True, timeout=60)
         data = json.loads(result.stdout)
         formulae = data.get("formulae", [])
 
@@ -236,6 +237,9 @@ def get_brew_outdated() -> List[Dict[str, str]]:
             latest = item.get("current_version", "")
             outdated.append({"name": name, "current": installed, "latest": latest})
         return outdated
+    except subprocess.TimeoutExpired:
+        logging.error("Timed out running brew outdated; aborting metric push")
+        raise
     except Exception as e:
         logging.error(f"Failed to run brew outdated: {e}")
         return []
@@ -250,6 +254,7 @@ def get_brew_installed_versions(formulae: List[str]) -> Dict[str, str]:
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         for line in result.stdout.splitlines():
             parts = line.split()
@@ -332,4 +337,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.TimeoutExpired:
+        sys.exit(124)

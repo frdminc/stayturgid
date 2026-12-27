@@ -36,7 +36,7 @@ import et_mac as em
 def _detect_tailscale_ip() -> str:
     for cmd in (["tailscale", "ip", "-4"], ["tailscale", "ip"]):
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
             if proc.returncode == 0:
                 for line in (proc.stdout or "").splitlines():
                     line = line.strip()

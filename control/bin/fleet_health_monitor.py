@@ -232,6 +232,7 @@ def maybe_heal_agent(name: str, issues: list[str], fails: int, adb_serial: str |
             capture_output=True,
             text=True,
             timeout=60,
+            check=False,
         )
         detail = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " | ")
         _fleet_log(INFO, "%s agent heal rc=%s %s" % (name, r.returncode, detail[:300]))
@@ -285,6 +286,7 @@ def _unstop_termux_boot(adb_serial: str | None) -> None:
             capture_output=True,
             text=True,
             timeout=15,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -319,6 +321,7 @@ def maybe_heal_repair_stale(name: str, issues: list[str], fails: int, adb_serial
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
         if r.returncode == 0 and "boot-scripts-started" in (r.stdout or ""):
             _touch_heal_repair(name)
@@ -342,7 +345,7 @@ def maybe_heal_hd8_google_stack(name: str) -> None:
         return
 
     def _run(cmd):
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
         return r.returncode, r.stdout or "", r.stderr or ""
 
     # Entire heal path must never abort soft-health scrape (adb/PATH issues).
@@ -476,6 +479,7 @@ def _scrape_device_errors(name: str, ts_ip: str) -> None:
             capture_output=True,
             text=True,
             timeout=20,
+            check=False,
         )
     except (subprocess.TimeoutExpired, OSError):
         return
@@ -976,7 +980,7 @@ def _try_cf_runagent_repair(name: str, ts_ip: str) -> None:
 
     cmd = _cf_runagent_cmd(cf_runagent, cf_config, ts_ip)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
         if r.returncode == 0:
             _fleet_log(INFO, "cf-runagent %s success: %s" % (name, r.stdout.strip()[:100]))
         else:
@@ -1041,6 +1045,7 @@ def maybe_ensure_et_mac() -> None:
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
             env={
                 **os.environ,
                 "PATH": "/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""),
