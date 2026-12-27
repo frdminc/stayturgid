@@ -23,8 +23,11 @@ uv tool install --python /opt/homebrew/bin/python3 cfbs
 CFEngine Core (for `cf-promises` policy validation) is homebrew-core's
 `cfengine`, never pinned: the control node's `control_node` role installs it and
 site-djbclark's nightly `brew-fast-upgrade` keeps it current, so it can run
-ahead of the Termux fleet's 3.27.1
+ahead of whatever CFEngine version an individual Termux device has installed
 ([cfengine-update-investigation.md](../../../docs/operations/cfengine-update-investigation.md)).
+(Previously the fleet was held at 3.27.1; as of 2026-12-19 both homebrew-core
+and `termux/termux-packages` source track 3.29.0, while fleet-wide installed
+versions remain pending live readback per `#351`.)
 Validate new policy syntax against the fleet before relying on it:
 
 ```bash
