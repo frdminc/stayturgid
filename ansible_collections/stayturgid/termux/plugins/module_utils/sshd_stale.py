@@ -16,32 +16,35 @@ The check is one shell script so the same logic runs over adb + run-as
 
 Output, two lines::
 
-    fresh | stale deleted-exe | stale older-than-binary | unknown <why>
+    fresh | stale deleted-exe | stale binary-replaced | unknown <why>
     supervised=yes | supervised=no
 
 `stale` means the listener must be restarted. `unknown` never triggers a restart:
 a missing pidfile or an unreadable /proc entry is not evidence of a stale
-listener. "Started" is the mtime of `$PREFIX/var/run/sshd.pid` (sshd writes it at start and
-again when a SIGHUP re-execs it): an app-context shell cannot read /proc/uptime on Android
-(`no-uptime` on t2e, p7a and m11, 2026-11-21), so a start time from /proc/PID/stat is not
-usable. The test hooks (STAYTURGID_PROC / _STAT) only redirect reads.
+listener. Staleness compares the listener's `/proc/PID/exe` link for ` (deleted)`
+and its `dev:inode` against `$PREFIX/bin/sshd` instead of ctime/mtime, so a
+`chmod` or `touch` never kills a healthy unsupervised listener.
+
+Residual gap: a running listener holds no open fd or mapping to
+`$PREFIX/libexec/sshd-session` (it forks/execs it per connection), so this
+read-only inode check cannot observe a split/partial rebuild that replaces only
+`sshd-session` while keeping `bin/sshd`'s inode. Checking `ctime`/`mtime` would
+false-positive on `chmod`/`touch`, and checking running `sshd-session` children's
+`/proc/*/exe` would false-positive on pre-upgrade sessions that survived a
+listener restart. Termux ships `sshd` and `sshd-session` in the same `openssh`
+package, so normal upgrades always replace `bin/sshd`'s inode.
 """
 
 from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import shlex
 
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
 
-# Seconds of slack between "pidfile written" and "binary changed" (a listener restarted
-# by the very install that replaced the binary writes its pidfile within moments).
-STALE_MARGIN_S = 5
-
 _CHECK_BODY = r"""
-P="${STAYTURGID_PROC:-/proc}"
-STATCMD="${STAYTURGID_STAT:-stat}"
 verdict() {
   echo "$*"
   sup=no
@@ -58,16 +61,18 @@ verdict() {
 }
 pid="$(cat "$PREFIX/var/run/sshd.pid" 2>/dev/null)"
 case "$pid" in ''|*[!0-9]*) verdict unknown no-pidfile;; esac
-[ -d "$P/$pid" ] || verdict unknown pid-gone
-argv0="$(tr '\0' '\n' < "$P/$pid/cmdline" 2>/dev/null | head -n 1)"
+[ -d "$PROC/$pid" ] || verdict unknown pid-gone
+argv0="$(tr '\0' '\n' < "$PROC/$pid/cmdline" 2>/dev/null | head -n 1)"
 case "${argv0##*/}" in sshd) ;; *) verdict unknown pid-not-sshd;; esac
-exe="$(readlink "$P/$pid/exe" 2>/dev/null)"
+exe="$(readlink "$PROC/$pid/exe" 2>/dev/null)"
 case "$exe" in *" (deleted)") verdict stale deleted-exe;; '') verdict unknown exe-unreadable;; esac
-started="$("$STATCMD" -c %Y "$PREFIX/var/run/sshd.pid" 2>/dev/null)"
-case "$started" in ''|*[!0-9]*) verdict unknown no-pidfile-mtime;; esac
-changed="$("$STATCMD" -c %Z "$PREFIX/bin/sshd" "$PREFIX/libexec/sshd-session" 2>/dev/null | sort -n | tail -n 1)"
-case "$changed" in ''|*[!0-9]*) verdict unknown no-binary-ctime;; esac
-if [ "$started" -lt $(( changed - __MARGIN__ )) ]; then verdict stale older-than-binary; fi
+exe_id="$("$STATCMD" -L -c '%d:%i' "$PROC/$pid/exe" 2>/dev/null)"
+case "$exe_id" in ''|*[!0-9:]*|*:*:*) verdict unknown exe-stat-unreadable;; ?*:?*) ;; *) verdict unknown exe-stat-unreadable;; esac
+bin_id="$("$STATCMD" -L -c '%d:%i' "$PREFIX/bin/sshd" 2>/dev/null)"
+case "$bin_id" in ''|*[!0-9:]*|*:*:*) verdict unknown no-binary-id;; ?*:?*) ;; *) verdict unknown no-binary-id;; esac
+if [ "$exe_id" != "$bin_id" ]; then verdict stale binary-replaced; fi
+# Note: libexec/sshd-session is not mapped into the listener process, so inode
+# comparison cannot detect an sshd-session-only replacement (see module docstring).
 verdict fresh
 """
 
@@ -80,25 +85,39 @@ SVDIR="$PREFIX/var/service" "$PREFIX/bin/sv" restart sshd
 _RETIRE_BODY = r"""
 pid="$(cat "$PREFIX/var/run/sshd.pid" 2>/dev/null)"
 case "$pid" in ''|*[!0-9]*) echo "no sshd pidfile; not killing anything" >&2; exit 3;; esac
-argv0="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 1)"
+argv0="$(tr '\0' '\n' < "$PROC/$pid/cmdline" 2>/dev/null | head -n 1)"
 case "${argv0##*/}" in sshd) ;; *) echo "pid $pid is not sshd; not killing it" >&2; exit 3;; esac
 kill "$pid"
 """
+
+
+def _ere_escape(text):
+    """Escape POSIX ERE metacharacters only (unlike re.escape, leaves '-'/' ' untouched)."""
+    return re.sub(r"([\\.^$*+?()[\]{}|])", r"\\\1", text)
+
+
+def sshd_listener_pattern(prefix=TERMUX_PREFIX):
+    """POSIX ERE matching the sshd listener cmdline (bare, re-exec'd, or setproctitle), not sshd-session or session children."""
+    return "^((%s/bin/)?sshd( |$)|sshd: (.* )?\\[listener\\]( |$))" % _ere_escape(prefix)
 
 
 def _prefix_line(prefix):
     return "PREFIX=%s\n" % shlex.quote(prefix)
 
 
-def stale_check_script(prefix=TERMUX_PREFIX, margin=STALE_MARGIN_S):
+def stale_check_script(prefix=TERMUX_PREFIX, proc="/proc", stat_cmd="stat"):
     """Read-only shell script printing the two-line verdict for ``prefix``."""
-    return _prefix_line(prefix) + _CHECK_BODY.replace("__MARGIN__", str(int(margin)))
+    return (
+        _prefix_line(prefix)
+        + "PROC=%s\nSTATCMD=%s\n" % (shlex.quote(proc), shlex.quote(stat_cmd))
+        + _CHECK_BODY
+    )
 
 
-def retire_bare_listener_script(prefix=TERMUX_PREFIX):
+def retire_bare_listener_script(prefix=TERMUX_PREFIX, proc="/proc"):
     """Shell script killing exactly the pidfile's listener (never `pkill -x sshd`: before OpenSSH
     9.8 the per-connection children are named sshd too, and killing them drops live sessions)."""
-    return _prefix_line(prefix) + _RETIRE_BODY
+    return _prefix_line(prefix) + "PROC=%s\n" % shlex.quote(proc) + _RETIRE_BODY
 
 
 def restart_script(prefix=TERMUX_PREFIX):

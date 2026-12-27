@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -139,6 +140,16 @@ def _shizuku_staleness_probe() -> str:
     return mod.staleness_probe()
 
 
+def _sshd_listener_pattern() -> str:
+    """Shared listener-only ERE from sshd_stale.py (excludes sshd-session children)."""
+    path = _REPO / "ansible_collections/stayturgid/termux/plugins/module_utils/sshd_stale.py"
+    spec = importlib.util.spec_from_file_location("_sshd_stale", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return str(mod.sshd_listener_pattern())
+
+
 # @heals: SHIZUKU-SERVER-CURRENT (detection only; deploy and Termux repair restart it)
 # A Shizuku server older than its installed APK keeps running the old code
 # (`adb install -r` does not kill the uid-shell server). The probe prints the
@@ -251,7 +262,9 @@ SD="${STAYTURGID_SD:-/sdcard/stayturgid}"
 FIRE=0
 case "$SD" in *termux/files/home*) FIRE=1; echo "localhost_shell=skip" ;; esac
 echo "ssh_echo=ok"
-pgrep sshd >/dev/null 2>&1 && echo "sshd=ok" || echo "sshd=down"
+pgrep -f """
+    + shlex.quote(_sshd_listener_pattern())
+    + r""" >/dev/null 2>&1 && echo "sshd=ok" || echo "sshd=down"
 pgrep -f 'start_adb\.py' >/dev/null 2>&1 && echo "bootloop=ok" || echo "bootloop=down"
 if [ "$FIRE" = 1 ]; then
   echo "shell5555=skip"

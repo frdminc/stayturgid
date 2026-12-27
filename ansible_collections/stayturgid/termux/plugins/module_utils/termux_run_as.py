@@ -17,6 +17,7 @@ try:
         parse_verdict,
         restart_script,
         retire_bare_listener_script,
+        sshd_listener_pattern,
         stale_check_script,
     )
 except ImportError:  # control/lib puts this directory itself on sys.path and imports us flat
@@ -24,6 +25,7 @@ except ImportError:  # control/lib puts this directory itself on sys.path and im
         parse_verdict,
         restart_script,
         retire_bare_listener_script,
+        sshd_listener_pattern,
         stale_check_script,
     )
 
@@ -124,7 +126,7 @@ def _ere_escape(text):
 
 def sshd_liveness_pattern(prefix=TERMUX_PREFIX):
     """POSIX ERE matching the sshd listener cmdline (bare or re-exec'd), not sshd-session."""
-    return "^(%s/bin/)?sshd( |$)" % _ere_escape(prefix)
+    return sshd_listener_pattern(prefix)
 
 
 def sshd_liveness_cmd(prefix=TERMUX_PREFIX):

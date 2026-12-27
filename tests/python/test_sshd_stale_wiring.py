@@ -117,3 +117,21 @@ def test_bootstrap_play_probes_after_the_bootstrap_module():
     assert names.index("Bootstrap Termux authorized_keys and sshd") < names.index(PROBE)
     # Only when the bootstrap itself ran (it is skipped when SSH already worked).
     assert probe["when"] == _task(tasks, "Bootstrap Termux authorized_keys and sshd")["when"]
+
+
+def test_reload_sshd_handler_validates_config_before_hup():
+    handlers = _load(ROLE / "handlers/main.yml")
+    reload_h = _task(handlers, "reload sshd")
+    shell = reload_h["ansible.builtin.shell"]
+    assert "set -e" in shell
+    assert "-t -f" in shell
+    assert shell.index("sshd") < shell.index("sv")
+    assert "hup" in shell
+
+
+def test_ca_sshd_config_lineinfile_validates_with_sshd_t():
+    tasks = _load(ROLE / "tasks/ca.yml")
+    task = _task(tasks, "Ensure HostCertificate line in sshd_config")
+    validate = task["ansible.builtin.lineinfile"]["validate"]
+    assert "bin/sshd" in validate
+    assert "-t -f %s" in validate
