@@ -114,6 +114,9 @@ _SHELL_META_RE = re.compile(r"[;&|`$<>\\(){}\[\]!#*?~'\"]")
 _PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
 _HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 _DEVICE_SAFE_RE = re.compile(r"^[A-Za-z0-9._: -]+$")
+_DEVICE_MDNS_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?: [A-Za-z0-9._-]+)*(?: \([1-9][0-9]*\))?\._adb-tls-(?:connect|pairing)\._tcp\.?$"
+)
 _BRACKET_HOSTPORT_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})$")
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 _HEX4_RE = re.compile(r"^[0-9A-Fa-f]{4}$")
@@ -211,6 +214,8 @@ def _validate_device(value: object) -> str:
         except ValueError:
             raise ValueError("device has invalid IPv6 address") from None
         _validate_port(bracket_match.group(2), "device")
+        return device
+    if _DEVICE_MDNS_RE.fullmatch(device) is not None:
         return device
     if _SHELL_META_RE.search(device) is not None or _DEVICE_SAFE_RE.match(device) is None:
         raise ValueError("device contains forbidden characters")
@@ -422,7 +427,7 @@ def _parse_json_number_end(text: str, pos: int) -> int:
         stripped = digits.lstrip("0")
         if len(stripped) > 3:
             return -1
-        if stripped and int(stripped) > _MAX_JSON_EXP:
+        if not exp_part.startswith("-") and stripped and int(stripped) > _MAX_JSON_EXP:
             return -1
     if frac_part is not None or exp_part is not None:
         try:

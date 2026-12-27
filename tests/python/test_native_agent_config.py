@@ -116,10 +116,13 @@ def _make_fake_module(tmpdir: str, run_command_fn=None):
         '{"a": NaN}',
         '{"a": Infinity}',
         '{"a": -Infinity}',
+        '{"a": 1e309}',
+        '{"a": 1e+309}',
         '{"a": 1e999}',
         '{"a": -1e999}',
         '{"a": 1.8e308}',
         '{"a": 1e999999999}',
+        '{"a": 1e-1000}',
         '{"a": ' + "9" * 65 + "}",
         '{"a": 0.' + "1" * 65 + "}",
         '{"a": "\\x41"}',
@@ -156,6 +159,7 @@ def test_parse_config_accepts_valid_objects():
         "nil": None,
         "emoji": "\U0001f600",
     }
+    assert mod.parse_config('{"small": 1e-309}') == {"small": 1e-309}
     cfg = {"shizuku_pkg": "moe.shizuku.privileged.api", "targets": ["100.0.0.3:5555"]}
     assert mod.parse_config(json.dumps(cfg, indent=2)) == cfg
 
@@ -194,6 +198,12 @@ def test_parse_config_accepts_valid_objects():
         "[notipv6]:5555",
         "[::1]:0",
         "[::1]:70000",
+        "adb-123 (0)._adb-tls-connect._tcp",
+        "adb-123 (2)",
+        "adb-123 (2);id._adb-tls-connect._tcp",
+        "-adb-123 (2)._adb-tls-connect._tcp",
+        "adb..123 (2)._adb-tls-connect._tcp",
+        "adb-123 (2)._adb-tls-other._tcp",
         "a" * 256,
         _StrSub("dev"),
     ],
@@ -212,6 +222,9 @@ def test_validate_device_rejects_unsafe_inputs(device):
         "[::1]:5555",
         "adb-1234-abc._adb-tls-connect._tcp",
         "Pixel 7a._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 7a (12)._adb-tls-connect._tcp",
     ],
 )
 def test_validate_device_accepts_valid_inputs(device):
