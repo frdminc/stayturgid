@@ -1,7 +1,7 @@
 #!/opt/homebrew/bin/bash
 export PATH="/opt/homebrew/bin:$PATH"
-# cf-run — SSH-based replacement for cf-runagent on fleet devices.
-# cf-serverd can't bind ports on Termux/Android (seccomp blocks).
+# cf-run — manual SSH fallback alongside cf-runagent on fleet devices.
+# cf-serverd -Ff runs on Termux :5308 (seccomp blocks fork(), mitigated by -F); cf-run is the manual SSH path for operator use when SSH is up.
 # Runs cf-agent on one or more devices via SSH, bypassing cf-serverd.
 #
 # Usage: cf-run [HOSTS=oneui-device,stock-android-device,fireos-device] [BUNDLE=check_sshd] [CLASSES=android,linux]
