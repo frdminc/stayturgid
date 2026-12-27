@@ -130,9 +130,22 @@ def test_deploy_termux_uses_resolved_context(tmp_path, monkeypatch) -> None:
         seen.append((cmd, kwargs))
         return type("R", (), {"returncode": 0})()
 
+    class FakeProc:
+        pid = 12345
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return (None, None)
+
+    def fake_popen(cmd, **kwargs):
+        seen.append((cmd, kwargs))
+        return FakeProc()
+
     monkeypatch.setattr(dt.subprocess, "run", fake_run)
+    monkeypatch.setattr(dt.boot.subprocess, "Popen", fake_popen)
     assert dt.main(["oneui-device"]) == 0
     playbook_calls = [(c, k) for c, k in seen if c and "ansible-playbook" in c]
     assert playbook_calls, "ansible-playbook was not invoked"
     _, kwargs = playbook_calls[0]
     assert kwargs["env"]["ANSIBLE_CONFIG"] == str(config)
+    assert kwargs["start_new_session"] is True

@@ -89,7 +89,7 @@ def trim_log(max_lines=MAX_LINES):
 
 def adb(args, timeout=15):
     try:
-        return subprocess.run([ADB] + args, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([ADB] + args, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -98,10 +98,10 @@ def device_row(alias, conf_path):
     """alias -> (usb, ts_ip, lan) via shared stayturgid_device parser."""
     try:
         from stayturgid_device import device_row as _device_row
-
+    except ImportError as exc:
+        log(alias, "stayturgid_device unavailable, falling back to inline parser: %s" % exc)
+    else:
         return _device_row(alias, conf_path)
-    except Exception:
-        pass
     try:
         with open(conf_path) as f:
             for line in f:
