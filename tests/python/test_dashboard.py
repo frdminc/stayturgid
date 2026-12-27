@@ -46,3 +46,60 @@ def test_shizuku_route_rejects_unknown_host(tmp_path, monkeypatch):
     monkeypatch.setattr(dashboard, "DEVICES_CONF", conf)
     response = dashboard.app.test_client().post("/api/shizuku/unknown")
     assert response.status_code == 404
+
+
+def _setup_pending_ui(tmp_path, monkeypatch):
+    import json
+
+    home = tmp_path / "home"
+    state_dir = home / ".config" / "stayturgid" / "state"
+    state_dir.mkdir(parents=True)
+    conf = tmp_path / "devices.conf"
+    conf.write_text("oneui-device - 1.2.3.4 - S24\n")
+    monkeypatch.setattr(dashboard, "DEVICES_CONF", conf)
+    monkeypatch.setattr(dashboard.os.path, "expanduser", lambda p: str(home) if p == "~" else p)
+    return json, state_dir, state_dir / "pending_ui.json"
+
+
+def test_pending_ui_done_writes_atomically(tmp_path, monkeypatch):
+    json, state_dir, mac_path = _setup_pending_ui(tmp_path, monkeypatch)
+    mac_path.write_text(json.dumps({"host": "oneui-device", "status": "waiting"}))
+
+    resp = dashboard.app.test_client().post("/api/pending_ui/done/oneui-device")
+
+    assert resp.status_code == 200
+    assert b"Done signal sent" in resp.data
+    assert json.loads(mac_path.read_text()) == {"host": "oneui-device", "status": "done"}
+    assert [p.name for p in state_dir.iterdir()] == ["pending_ui.json"]
+
+
+def test_pending_ui_done_logs_corrupt_json(tmp_path, monkeypatch, capsys):
+    _json, state_dir, mac_path = _setup_pending_ui(tmp_path, monkeypatch)
+    mac_path.write_text("{corrupt")
+
+    resp = dashboard.app.test_client().post("/api/pending_ui/done/oneui-device")
+
+    assert resp.status_code == 200
+    assert b"No pending UI request found" in resp.data
+    assert "warning" in capsys.readouterr().err.lower()
+    assert mac_path.read_text() == "{corrupt"
+    assert [p.name for p in state_dir.iterdir()] == ["pending_ui.json"]
+
+
+def test_pending_ui_done_write_failure_preserves_original_and_cleans_tmp(tmp_path, monkeypatch, capsys):
+    json, state_dir, mac_path = _setup_pending_ui(tmp_path, monkeypatch)
+    original = json.dumps({"host": "oneui-device", "status": "waiting"})
+    mac_path.write_text(original)
+
+    def fail_replace(_src, _dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dashboard.os, "replace", fail_replace)
+
+    resp = dashboard.app.test_client().post("/api/pending_ui/done/oneui-device")
+
+    assert resp.status_code == 200
+    assert b"No pending UI request found" in resp.data
+    assert "disk full" in capsys.readouterr().err
+    assert mac_path.read_text() == original
+    assert [p.name for p in state_dir.iterdir()] == ["pending_ui.json"]

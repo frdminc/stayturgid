@@ -41,26 +41,36 @@ class _FakeResponse:
 
 
 def test_latest_tag_for_uses_releases_latest(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cau.urllib.request, "urlopen", lambda req: _FakeResponse({"tag_name": "v2.0.0"}))
+    timeouts: list[float | None] = []
+
+    def fake_urlopen(req, *, timeout=None):
+        timeouts.append(timeout)
+        return _FakeResponse({"tag_name": "v2.0.0"})
+
+    monkeypatch.setattr(cau.urllib.request, "urlopen", fake_urlopen)
     assert cau.latest_tag_for("some/repo") == "v2.0.0"
+    assert timeouts == [cau.HTTP_TIMEOUT_SECONDS]
 
 
 def test_latest_tag_for_falls_back_to_tags_on_404(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
+    calls: list[tuple[str, float | None]] = []
 
-    def fake_urlopen(req):
-        calls.append(req.full_url)
+    def fake_urlopen(req, *, timeout=None):
+        calls.append((req.full_url, timeout))
         if "/releases/latest" in req.full_url:
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", None, None)
         return _FakeResponse([{"name": "v3.1.0"}])
 
     monkeypatch.setattr(cau.urllib.request, "urlopen", fake_urlopen)
     assert cau.latest_tag_for("some/repo") == "v3.1.0"
-    assert any("/tags" in c for c in calls)
+    assert any("/tags" in url for url, _timeout in calls)
+    assert len(calls) == 2
+    assert all(timeout == cau.HTTP_TIMEOUT_SECONDS for _url, timeout in calls)
 
 
 def test_latest_tag_for_returns_none_on_non_404_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_urlopen(req):
+    def fake_urlopen(req, *, timeout=None):
+        assert timeout == cau.HTTP_TIMEOUT_SECONDS
         raise urllib.error.HTTPError(req.full_url, 500, "Server Error", None, None)
 
     monkeypatch.setattr(cau.urllib.request, "urlopen", fake_urlopen)
@@ -68,7 +78,8 @@ def test_latest_tag_for_returns_none_on_non_404_http_error(monkeypatch: pytest.M
 
 
 def test_latest_tag_for_returns_none_on_network_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_urlopen(req):
+    def fake_urlopen(req, *, timeout=None):
+        assert timeout == cau.HTTP_TIMEOUT_SECONDS
         raise OSError("network unreachable")
 
     monkeypatch.setattr(cau.urllib.request, "urlopen", fake_urlopen)
