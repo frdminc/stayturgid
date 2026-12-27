@@ -363,7 +363,7 @@ def run_in_process_group(
     try:
         proc = subprocess.Popen(cmd, env=env, cwd=cwd, start_new_session=True)
     except FileNotFoundError:
-        print(f"ERROR: {label} command not found: {cmd[0] if cmd else ''}", file=sys.stderr)
+        print(f"ERROR: {label} command not found", file=sys.stderr)
         return 127
 
     try:

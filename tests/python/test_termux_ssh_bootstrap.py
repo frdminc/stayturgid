@@ -409,3 +409,25 @@ def test_run_bootstrap_playbook_timeout_kills_real_process_group_including_grand
                 pass
             if proc.returncode is None:
                 proc.wait(timeout=5)
+
+
+def test_run_in_process_group_file_not_found_omits_command_argv(tmp_path, monkeypatch, capsys):
+    def fake_popen(*args, **kwargs):
+        raise FileNotFoundError("no such file or directory")
+
+    monkeypatch.setattr(boot.subprocess, "Popen", fake_popen)
+    sentinel = "missing-wrapper-sentinel"
+    rc = boot.run_in_process_group(
+        [sentinel, "--opaque-arg"],
+        env={},
+        cwd=tmp_path,
+        timeout=5,
+        label="bootstrap ansible-playbook",
+    )
+
+    captured = capsys.readouterr()
+    assert rc == 127
+    assert captured.out == ""
+    assert captured.err.strip() == "ERROR: bootstrap ansible-playbook command not found"
+    assert sentinel not in captured.err
+    assert "--opaque-arg" not in captured.err
