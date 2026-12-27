@@ -35,6 +35,31 @@ def _assert_idem(raw: str) -> str:
     return once
 
 
+def _is_pid_terminated(pid: int) -> bool:
+    """Return True if pid is gone or a zombie/dead process on Linux."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        except OSError:
+            return False
+        rparen = stat.rfind(")")
+        if rparen != -1:
+            fields = stat[rparen + 1 :].split()
+            if fields and fields[0] in ("Z", "X"):
+                return True
+    return False
+
+
 def test_public_package_listing_and_helpers_preserve_contract():
     calls = []
 
@@ -344,9 +369,7 @@ def test_run_subprocess_new_session_killpg_reap_and_bounds(tmp_path):
     grandchild_pid = int(pid_file.read_text().strip())
     dead = False
     for _ in range(25):
-        try:
-            os.kill(grandchild_pid, 0)
-        except ProcessLookupError:
+        if _is_pid_terminated(grandchild_pid):
             dead = True
             break
         time.sleep(0.05)
