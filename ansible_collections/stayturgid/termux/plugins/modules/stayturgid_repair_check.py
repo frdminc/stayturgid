@@ -421,8 +421,15 @@ def main() -> None:
         raw_status_line = find_status_line(status_file) or status_file.strip()
 
     status_line = _format_diagnostic(raw_status_line) if raw_status_line else ""
-    parsed = parse_status_line(status_line) if status_line else None
-    healthy = is_healthy(parsed)
+    raw_parsed = (
+        parse_status_line(raw_status_line)
+        if raw_status_line and not _has_forbidden_control_chars(raw_status_line)
+        else None
+    )
+    parsed = parse_status_line(status_line) if raw_parsed is not None and status_line else None
+    if is_healthy(parsed) and not is_healthy(raw_parsed):
+        parsed = None
+    healthy = is_healthy(raw_parsed) and is_healthy(parsed)
 
     if rc not in (0, 1):
         detail = _format_diagnostic(stderr) or _format_diagnostic(stdout)

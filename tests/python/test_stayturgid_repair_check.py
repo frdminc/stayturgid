@@ -514,6 +514,164 @@ def test_status_helpers_exact_types_and_control_rejection() -> None:
     assert mod.is_healthy({"port": "skip"}) is True
 
 
+@pytest.mark.parametrize("source", ["stdout", "status_file"])
+@pytest.mark.parametrize("fail_on_unhealthy", [False, True])
+@pytest.mark.parametrize(
+    "raw_line",
+    [
+        "STATUS port=op\x00en shizuku=up sshd=up shell=yes",
+        "STATUS port=op\x1b[31men shizuku=up sshd=up shell=yes",
+        "STATUS port=open\tshizuku=up sshd=up shell=yes",
+        "STATUS port=op\x7fen shizuku=up sshd=up shell=yes",
+        "STATUS port=op\x9b0men shizuku=up sshd=up shell=yes",
+        "STATUS port=op\u200ben shizuku=up sshd=up shell=yes",
+        "STATUS port=op\u202een shizuku=up sshd=up shell=yes",
+        "STATUS port=op\u034fen shizuku=up sshd=up shell=yes",
+        "STATUS  port=open shizuku=up sshd=up shell=yes",
+    ],
+)
+def test_status_line_forbidden_controls_and_sanitizer_smuggling_reported_unhealthy(
+    mocker: Any,
+    tmp_path: Path,
+    source: str,
+    fail_on_unhealthy: bool,
+    raw_line: str,
+) -> None:
+    prefix = _make_prefix(tmp_path)
+    script = tmp_path / "repair.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    if source == "stdout":
+        stdout_text = raw_line + "\n"
+    else:
+        run_dir = tmp_path / ".stayturgid" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "repair.status").write_text(raw_line + "\n", encoding="utf-8")
+        stdout_text = "no status on stdout\n"
+
+    code, out, _ = _run_module(
+        mocker,
+        {
+            "repair_script": str(script),
+            "termux_prefix": str(prefix),
+            "fail_on_unhealthy": fail_on_unhealthy,
+        },
+        str(tmp_path),
+        run_command_side_effect=lambda _c, _k: (0, stdout_text, ""),
+    )
+
+    assert out["healthy"] is False
+    assert "port" not in out
+    assert not mod._has_forbidden_control_chars(out["status_line"])
+    if fail_on_unhealthy:
+        assert code == 1
+        assert out["failed"] is True
+        assert "repair STATUS unhealthy:" in out["msg"]
+        assert not mod._has_forbidden_control_chars(out["msg"])
+    else:
+        assert code == 0
+        assert out["failed"] is False
+
+
+@pytest.mark.parametrize("source", ["stdout", "status_file"])
+def test_status_line_nul_smuggling_redacts_secrets_and_strips_controls_in_diagnostics(
+    mocker: Any,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    prefix = _make_prefix(tmp_path)
+    script = tmp_path / "repair.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    secret = _join("pypi-", "AgEIcHlwaS5vcmc", "9876543210abcdef")
+    raw_line = _join("STATUS port=op\x00en shizuku=up sshd=up shell=yes tok", "en=", secret)
+
+    if source == "stdout":
+        stdout_text = raw_line + "\n"
+    else:
+        run_dir = tmp_path / ".stayturgid" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "repair.status").write_text(raw_line + "\n", encoding="utf-8")
+        stdout_text = ""
+
+    code, out, _ = _run_module(
+        mocker,
+        {
+            "repair_script": str(script),
+            "termux_prefix": str(prefix),
+            "fail_on_unhealthy": True,
+        },
+        str(tmp_path),
+        run_command_side_effect=lambda _c, _k: (0, stdout_text, ""),
+    )
+
+    assert code == 1
+    assert out["failed"] is True
+    assert out["healthy"] is False
+    assert "port" not in out
+    assert "\x00" not in out["status_line"]
+    assert "\x00" not in out["msg"]
+    assert "AgEIcHlwaS5vcmc" not in out["status_line"]
+    assert "AgEIcHlwaS5vcmc" not in out["msg"]
+    assert "[REDACTED]" in out["status_line"]
+    assert "[REDACTED]" in out["msg"]
+
+
+def test_status_file_leading_nul_fallback_rejected_as_unhealthy(mocker: Any, tmp_path: Path) -> None:
+    prefix = _make_prefix(tmp_path)
+    script = tmp_path / "repair.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    run_dir = tmp_path / ".stayturgid" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "repair.status").write_text("\x00STATUS port=open shizuku=up sshd=up shell=yes\n", encoding="utf-8")
+
+    code, out, _ = _run_module(
+        mocker,
+        {
+            "repair_script": str(script),
+            "termux_prefix": str(prefix),
+            "fail_on_unhealthy": True,
+        },
+        str(tmp_path),
+        run_command_side_effect=lambda _c, _k: (0, "", ""),
+    )
+
+    assert code == 1
+    assert out["failed"] is True
+    assert out["healthy"] is False
+    assert "port" not in out
+    assert "\x00" not in out["status_line"]
+    assert "\x00" not in out["msg"]
+
+
+def test_status_line_parsed_fields_remain_redacted(mocker: Any, tmp_path: Path) -> None:
+    prefix = _make_prefix(tmp_path)
+    script = tmp_path / "repair.sh"
+    script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    secret = _join("s3cr", "3tZ9xQ", "7mK2p")
+    raw_line = _join("STATUS port=CLOSED_NO_SHELL shizuku=down sshd=up shell=no wifi=tok", "en=", secret)
+
+    code, out, _ = _run_module(
+        mocker,
+        {
+            "repair_script": str(script),
+            "termux_prefix": str(prefix),
+            "fail_on_unhealthy": True,
+        },
+        str(tmp_path),
+        run_command_side_effect=lambda _c, _k: (1, raw_line + "\n", ""),
+    )
+
+    assert code == 1
+    assert out["failed"] is True
+    assert out["healthy"] is False
+    assert out["port"] == "CLOSED_NO_SHELL"
+    assert secret not in out["wifi"]
+    assert "[REDACTED]" in out["wifi"]
+    assert secret not in out["status_line"]
+    assert secret not in out["msg"]
+
+
 # ---------------------------------------------------------------------------
 # Diagnostic sanitizer delegation (engine tests live in test_collection_diag_redact.py)
 # ---------------------------------------------------------------------------
