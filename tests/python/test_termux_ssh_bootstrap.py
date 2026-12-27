@@ -346,6 +346,589 @@ def test_ensure_termux_userland_times_out(monkeypatch):
         )
 
 
+def _join(*parts):
+    return "".join(parts)
+
+
+def _load_ansible_module():
+    import importlib
+    import pathlib
+
+    repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    return importlib.import_module("ansible_collections.stayturgid.termux.plugins.modules.termux_ssh_bootstrap")
+
+
+class _StubModule:
+    def __init__(self, params):
+        self.params = params
+
+
+def _run_ansible_main(mocker, args, cmd_handler=None):
+    import json
+
+    mod = _load_ansible_module()
+    stdin = json.dumps({"ANSIBLE_MODULE_ARGS": dict(args)})
+    mocker.patch("ansible.module_utils.basic._ANSIBLE_ARGS", stdin.encode())
+    mocker.patch("ansible.module_utils.basic._ANSIBLE_PROFILE", "legacy", create=True)
+    outcome = {}
+
+    def fake_run(self, cmd, *a, **kw):
+        if cmd_handler is not None:
+            return cmd_handler(cmd, kw)
+        joined = " ".join(cmd)
+        if "pm path" in joined:
+            return (0, "package:com.termux\n", "")
+        if "authorized_keys" in joined and "cat" in joined:
+            return (1, "", "")
+        return (0, "", "")
+
+    def fake_exit(self, **kw):
+        outcome.update(kw, _failed=False)
+        raise SystemExit(0)
+
+    def fake_fail(self, **kw):
+        outcome.update(kw, _failed=True)
+        raise SystemExit(1)
+
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.run_command", fake_run)
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.exit_json", fake_exit)
+    mocker.patch("ansible.module_utils.basic.AnsibleModule.fail_json", fake_fail)
+
+    with pytest.raises(SystemExit):
+        mod.main()
+    return outcome
+
+
+class _StrSubclass(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "RFCX12345AB",
+        "EXAMPLE-SERIAL-ONEUI",
+        "emulator-5554",
+        "adb-RFCX123-abc._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
+        "192.168.1.10:5555",
+        "phone.tailnet.ts.net:37123",
+        "[::1]:5555",
+        "[fd7a:115c:a1e0::1]:8022",
+    ],
+)
+def test_module_validate_device_accepts_valid_targets(device):
+    mod = _load_ansible_module()
+    assert mod._validate_device(device) == device
+
+
+@pytest.mark.parametrize(
+    "bad_device",
+    [
+        "",
+        " RFCX12345AB",
+        "RFCX12345AB ",
+        "-s",
+        "--help",
+        "dev;id",
+        "dev$(id)",
+        "dev\nid",
+        "dev\rid",
+        "dev\tid",
+        "dev\x00id",
+        "dev\x1b[31m",
+        "dev\x7f",
+        "dev\x80",
+        "dev\x9b31m",
+        "dev\u202e",
+        "dev\ud800",
+        "dev\u2028",
+        "dev\u2029",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
+        "127.0.0.1:abc",
+        "bad..host:5555",
+        "dev..bad",
+        " adb-SERIAL (2)._adb-tls-connect._tcp",
+        "adb-SERIAL (2)._adb-tls-connect._tcp ",
+        "Pixel 8  (2)._adb-tls-connect._tcp",
+        "Pixel 8 (0)._adb-tls-connect._tcp",
+        "Pixel 8 (2)._adb-tls-connect._tcp;id",
+        "adb-serial..bad (2)._adb-tls-connect._tcp",
+        "-adb-SERIAL (2)._adb-tls-connect._tcp",
+        "a:b:c",
+        "[not-ipv6]:5555",
+        "[::1]:99999",
+        _StrSubclass("RFCX12345AB"),
+        123,
+        True,
+        None,
+        "a" * 256,
+    ],
+)
+def test_module_validate_device_rejects_invalid_targets(bad_device):
+    mod = _load_ansible_module()
+    with pytest.raises(ValueError):
+        mod._validate_device(bad_device)
+
+
+@pytest.mark.parametrize("pkg", ["com.termux", "com.termux.nix", "org.example_app.v2"])
+def test_module_validate_package_accepts_valid(pkg):
+    mod = _load_ansible_module()
+    assert mod._validate_package(pkg) == pkg
+
+
+@pytest.mark.parametrize(
+    "bad_pkg",
+    [
+        "",
+        "termux",
+        "-com.termux",
+        "com.termux;id",
+        "com.termux/evil",
+        "com.termux..evil",
+        "com.termux\nid",
+        "com.termux\tfoo",
+        "com.termux\rfoo",
+        "com.termux\x00",
+        "com.123bad",
+        123,
+        _StrSubclass("com.termux"),
+    ],
+)
+def test_module_validate_package_rejects_invalid(bad_pkg):
+    mod = _load_ansible_module()
+    with pytest.raises(ValueError):
+        mod._validate_package(bad_pkg)
+
+
+@pytest.mark.parametrize("host", [None, "m11", "s24", "phone.example.com", "10.0.0.2:5555", "::1", "[::1]:5555"])
+def test_module_validate_host_accepts_valid(host):
+    mod = _load_ansible_module()
+    assert mod._validate_host(host) == host
+
+
+@pytest.mark.parametrize("bad_host", ["", "-m11", "m11;id", "m11\n", "m11\t", "m11\r", "m11\x1b[31m", 42])
+def test_module_validate_host_rejects_invalid(bad_host):
+    mod = _load_ansible_module()
+    with pytest.raises(ValueError):
+        mod._validate_host(bad_host)
+
+
+def test_module_validate_bool_requires_exact_bool():
+    mod = _load_ansible_module()
+    assert mod._validate_bool(True, "flag") is True
+    assert mod._validate_bool(False, "flag") is False
+    for bad in (0, 1, "true", None):
+        with pytest.raises(ValueError):
+            mod._validate_bool(bad, "flag")
+
+
+def test_module_home_validation_and_tilde_expansion(tmp_path):
+    from unittest.mock import patch
+
+    mod = _load_ansible_module()
+    dotdot_name = tmp_path / "a..b"
+    keys = dotdot_name / ".ssh"
+    keys.mkdir(parents=True)
+    (keys / "termux_key.pub").write_text("ssh-ed25519 AAAAB3 test@host\n", encoding="utf-8")
+
+    with patch.dict(os.environ, {"HOME": str(dotdot_name)}):
+        stub = _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": "~/.ssh"})
+        assert mod.resolve_pubkey_lines(stub) == ["ssh-ed25519 AAAAB3 test@host"]
+
+    for bad_home in (
+        "relative/dir",
+        " " + str(tmp_path),
+        str(tmp_path) + " ",
+        str(tmp_path) + "/../escape",
+        str(tmp_path) + "\x1b[31m",
+        str(tmp_path) + "\t",
+        str(tmp_path) + "\n",
+        str(tmp_path) + "\r",
+        str(tmp_path) + "\u202e",
+    ):
+        with patch.dict(os.environ, {"HOME": bad_home}):
+            stub = _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": "~/.ssh"})
+            with pytest.raises(ValueError):
+                mod.resolve_pubkey_lines(stub)
+
+    for bad_virtual_home in (str(tmp_path) + "\ud800", 123):
+        with patch.object(mod.os, "environ", {"HOME": bad_virtual_home}):
+            stub = _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": "~/.ssh"})
+            with pytest.raises(ValueError):
+                mod.resolve_pubkey_lines(stub)
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HOME", None)
+        stub = _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": "~/.ssh"})
+        with pytest.raises(ValueError):
+            mod.resolve_pubkey_lines(stub)
+
+    with pytest.raises(ValueError):
+        mod._validate_and_expand_path("~otheruser/.ssh", "keys_dir")
+    with pytest.raises(ValueError):
+        mod._validate_and_expand_path("~//etc/passwd", "keys_dir")
+    with pytest.raises(ValueError):
+        mod._validate_and_expand_path(str(tmp_path) + "/../etc/passwd", "public_key_files[0]")
+
+
+def test_module_safe_file_io_rejects_symlinks_fifo_oversize_and_bad_utf8(tmp_path):
+    mod = _load_ansible_module()
+    real_pub = tmp_path / "real.pub"
+    real_pub.write_text("ssh-ed25519 AAAAB3 test@host\r\n# comment\r\n", encoding="utf-8")
+    assert mod.resolve_pubkey_lines(
+        _StubModule({"public_keys": [], "public_key_files": [str(real_pub)], "keys_dir": str(tmp_path)})
+    ) == ["ssh-ed25519 AAAAB3 test@host"]
+
+    # Explicit symlink target rejected.
+    sym_pub = tmp_path / "sym.pub"
+    sym_pub.symlink_to(real_pub)
+    with pytest.raises(OSError):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [str(sym_pub)], "keys_dir": str(tmp_path)})
+        )
+
+    # Symlink keys_dir rejected.
+    real_dir = tmp_path / "real_keys"
+    real_dir.mkdir()
+    (real_dir / "termux_key.pub").write_text("ssh-ed25519 AAAAB3 real@host\n", encoding="utf-8")
+    sym_dir = tmp_path / "sym_keys"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(OSError):
+        mod.resolve_pubkey_lines(_StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(sym_dir)}))
+
+    # Symlink termux_key.pub inside keys_dir must fail closed and NOT fall back to other *.pub.
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    (mixed_dir / "personal.pub").write_text("ssh-ed25519 AAAAB3 personal@host\n", encoding="utf-8")
+    (mixed_dir / "termux_key.pub").symlink_to(real_pub)
+    with pytest.raises(OSError):
+        mod.resolve_pubkey_lines(_StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(mixed_dir)}))
+
+    # Symlink fallback *.pub rejected.
+    fallback_dir = tmp_path / "fallback"
+    fallback_dir.mkdir()
+    (fallback_dir / "a.pub").symlink_to(real_pub)
+    with pytest.raises(OSError):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(fallback_dir)})
+        )
+
+    # FIFO rejected without blocking.
+    fifo = tmp_path / "pipe.pub"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [str(fifo)], "keys_dir": str(tmp_path)})
+        )
+
+    # Directory passed as public_key_files rejected.
+    with pytest.raises(ValueError, match="regular file"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [str(real_dir)], "keys_dir": str(tmp_path)})
+        )
+
+    # Invalid UTF-8 rejected strictly.
+    bad_utf8 = tmp_path / "bad_utf8.pub"
+    bad_utf8.write_bytes(b"ssh-ed25519 AAAAB3 \xff\xfe\n")
+    with pytest.raises(ValueError, match="UTF-8"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [str(bad_utf8)], "keys_dir": str(tmp_path)})
+        )
+
+    # NUL byte rejected.
+    nul_pub = tmp_path / "nul.pub"
+    nul_pub.write_bytes(b"ssh-ed25519 AAAAB3 x\x00y\n")
+    with pytest.raises(ValueError, match="NUL"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [str(nul_pub)], "keys_dir": str(tmp_path)})
+        )
+
+    # Oversize file rejected.
+    big_pub = tmp_path / "big.pub"
+    big_pub.write_bytes(b"#" + b"a" * (mod._MAX_PUBKEY_FILE_BYTES + 16) + b"\n")
+    with pytest.raises(ValueError, match="maximum size"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [str(big_pub)], "keys_dir": str(tmp_path)})
+        )
+
+    # Missing keys_dir returns empty list.
+    missing = tmp_path / "does-not-exist"
+    assert (
+        mod.resolve_pubkey_lines(_StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(missing)}))
+        == []
+    )
+
+
+def test_module_safe_file_io_rejects_hardlinks(tmp_path):
+    mod = _load_ansible_module()
+    source_pub = tmp_path / "source.pub"
+    source_pub.write_text("ssh-ed25519 AAAAB3 source@host\n", encoding="utf-8")
+    hard_pub = tmp_path / "hard.pub"
+    os.link(source_pub, hard_pub)
+
+    # Hardlinked explicit public_key_files rejected (both link and original have st_nlink == 2).
+    for candidate in (hard_pub, source_pub):
+        with pytest.raises(ValueError, match="hardlink"):
+            mod.resolve_pubkey_lines(
+                _StubModule({"public_keys": [], "public_key_files": [str(candidate)], "keys_dir": str(tmp_path)})
+            )
+
+    # Hardlinked fleet termux_key.pub inside keys_dir fails closed without falling back to other *.pub.
+    fleet_dir = tmp_path / "fleet_hard"
+    fleet_dir.mkdir()
+    (fleet_dir / "personal.pub").write_text("ssh-ed25519 AAAAB3 personal@host\n", encoding="utf-8")
+    os.link(source_pub, fleet_dir / "termux_key.pub")
+    with pytest.raises(ValueError, match="hardlink"):
+        mod.resolve_pubkey_lines(_StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(fleet_dir)}))
+
+    # Hardlinked fallback *.pub inside keys_dir rejected.
+    fallback_dir = tmp_path / "fallback_hard"
+    fallback_dir.mkdir()
+    os.link(source_pub, fallback_dir / "linked.pub")
+    with pytest.raises(ValueError, match="hardlink"):
+        mod.resolve_pubkey_lines(
+            _StubModule({"public_keys": [], "public_key_files": [], "keys_dir": str(fallback_dir)})
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "ssh-ed25519 AAAAB3\nSTAYTURGID_KEYS_EOF\nid",
+        "ssh-ed25519 AAAAB3 STAYTURGID_KEYS_EOF",
+        "ssh-ed25519 AAAAB3\rcomment",
+        "ssh-ed25519\tAAAAB3 comment",
+        "ssh-ed25519 AAAAB3\x1b[31m",
+        "ssh-ed25519 AAAAB3 \u202ecomment",
+        "# comment\ninjected",
+        'command="id" ssh-ed25519 AAAAB3 comment',
+        _join("-----BEGIN ", "OPENSSH PRI", "VATE KEY-----"),
+        "ssh-ed25519 $(id) comment",
+        "ssh-ed25519",
+        "unknown-type AAAAB3 comment",
+        123,
+    ],
+)
+def test_module_rejects_malicious_public_keys(bad_key):
+    mod = _load_ansible_module()
+    with pytest.raises(ValueError):
+        mod.resolve_pubkey_lines(_StubModule({"public_keys": [bad_key], "public_key_files": [], "keys_dir": "/tmp"}))
+
+
+def test_module_accepts_standard_public_key_types():
+    mod = _load_ansible_module()
+    keys = [
+        "# comment line",
+        "",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyValueForUnitTestOnly user@host",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC123== rsa@host",
+        "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY= ec@host",
+        "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t sk@host",
+    ]
+    out = mod.resolve_pubkey_lines(_StubModule({"public_keys": keys, "public_key_files": [], "keys_dir": "/tmp"}))
+    assert len(out) == 4
+
+
+def test_module_guarded_run_command_contracts():
+    mod = _load_ansible_module()
+    seen = []
+
+    def raw_run(cmd, *a, **kw):
+        seen.append((cmd, kw))
+        return (0, "ok\nwith\nlines", "")
+
+    guarded = mod._guarded_run_command(raw_run)
+    assert guarded(["adb", "shell", "echo a\nb"]) == (0, "ok\nwith\nlines", "")
+    assert seen[-1][1]["expand_user_and_vars"] is False
+
+    for bad_cmd in ("adb devices", [], ["adb", 1], ["adb", "x\x00y"], ["adb", "x\ud800y"]):
+        with pytest.raises(ValueError):
+            guarded(bad_cmd)
+    with pytest.raises(ValueError):
+        guarded(["adb"], use_unsafe_shell=True)
+    with pytest.raises(ValueError):
+        guarded(["adb"], expand_user_and_vars=True)
+
+    bad_shape = mod._guarded_run_command(lambda cmd, **kw: (0, "only-two"))
+    with pytest.raises(RuntimeError):
+        bad_shape(["adb"])
+
+    bad_rc = mod._guarded_run_command(lambda cmd, **kw: (True, "", ""))
+    with pytest.raises(RuntimeError):
+        bad_rc(["adb"])
+
+    huge_err = mod._guarded_run_command(lambda cmd, **kw: (1, "o" * 300000, "e" * 300000))
+    rc, out, err = huge_err(["adb"])
+    assert rc == 1 and len(out) == mod._MAX_CMD_ERR_CHARS and len(err) == mod._MAX_CMD_ERR_CHARS
+
+
+# --- Sanitizer delegation (engine tests live in test_collection_diag_redact.py) ---
+
+
+def test_module_error_msg_delegates_to_shared_diag_redact(monkeypatch):
+    from ansible_collections.stayturgid.android_common.plugins.module_utils import diag_redact
+
+    mod = _load_ansible_module()
+    assert mod._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+
+    calls = []
+
+    def fake_sanitize(value, *, max_len=None, single_line=True):
+        calls.append((value, max_len, single_line))
+        return "delegated-ok"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", fake_sanitize)
+    assert mod._format_error_msg("prefix: ", RuntimeError("boom")) == "delegated-ok"
+    assert calls == [("prefix: boom", mod._MAX_ERROR_MSG_CHARS, True)]
+
+
+def test_module_error_msg_survives_unprintable_exception():
+    mod = _load_ansible_module()
+
+    class _BadExc(Exception):
+        def __str__(self):
+            raise RuntimeError("no str")
+
+    assert mod._format_error_msg("failed: ", _BadExc()) == "failed: _BadExc"
+
+
+def test_module_error_msg_smoke_redacts_and_preserves_benign_text():
+    mod = _load_ansible_module()
+    secret = _join("aaaa", "1111", "bbbb", "2222")
+
+    cleaned = mod._format_error_msg(
+        "", RuntimeError("\x1b[31mfailed\x1b[0m Authorization: Bearer " + secret + "\nnext")
+    )
+    assert secret not in cleaned
+    assert "Bearer [REDACTED]" in cleaned
+    assert "failed" in cleaned and "\x1b" not in cleaned and "\n" not in cleaned
+
+    benign = "invalid parameter: device must be a non-empty trimmed string (ssh-ed25519 key, port 8022)"
+    assert mod._format_error_msg("", ValueError(benign)) == benign
+
+    long_msg = mod._format_error_msg("", RuntimeError("x" * 100_000))
+    assert len(long_msg) <= mod._MAX_ERROR_MSG_CHARS
+
+
+def test_module_main_sanitizes_failure_and_preserves_check_mode(mocker, tmp_path):
+    pub = tmp_path / "termux_key.pub"
+    pub.write_text("ssh-ed25519 AAAAB3 test@host\n", encoding="utf-8")
+
+    # Invalid device fails before run_command executes.
+    called = []
+    out_bad = _run_ansible_main(
+        mocker,
+        dict(device="-s;id", connect=False, public_key_files=[str(pub)]),
+        cmd_handler=lambda cmd, kw: called.append(cmd) or (0, "", ""),
+    )
+    assert out_bad["_failed"] is True
+    assert not called
+
+    # Secret inside stderr is redacted before fail_json.
+    secret = _join("S3cr3t", "Stderr", "Token")
+    out_err = _run_ansible_main(
+        mocker,
+        dict(
+            device="EXAMPLE-SERIAL",
+            connect=False,
+            public_key_files=[str(pub)],
+            install_openssh=True,
+            start_sshd=False,
+        ),
+        cmd_handler=lambda cmd, kw: (
+            (0, "package:com.termux\n", "")
+            if "pm path" in " ".join(cmd)
+            else (0, "", "")
+            if "run-as com.termux true" in " ".join(cmd)
+            else (1, "", "Authorization: Bearer " + secret + "\n")
+            if "pkg install" in " ".join(cmd)
+            else (1, "", "")
+            if "test -x" in " ".join(cmd) and "sshd" in " ".join(cmd)
+            else (0, "", "")
+        ),
+    )
+    assert out_err["_failed"] is True
+    assert secret not in out_err["msg"]
+    assert "Bearer [REDACTED]" in out_err["msg"]
+
+    # Check mode succeeds without invoking install or start commands.
+    check_cmds = []
+    out_check = _run_ansible_main(
+        mocker,
+        dict(
+            device="EXAMPLE-SERIAL",
+            connect=False,
+            public_key_files=[str(pub)],
+            install_openssh=True,
+            start_sshd=True,
+            _ansible_check_mode=True,
+        ),
+        cmd_handler=lambda cmd, kw: (
+            check_cmds.append(" ".join(cmd)),
+            (0, "package:com.termux\n", "")
+            if "pm path" in " ".join(cmd)
+            else (0, "", "")
+            if "run-as com.termux true" in " ".join(cmd)
+            else (1, "", "")
+            if "test -x" in " ".join(cmd) and "sshd" in " ".join(cmd)
+            else (1, "", "")
+            if "authorized_keys" in " ".join(cmd)
+            else (0, "", ""),
+        )[1],
+    )
+    assert out_check["_failed"] is False
+    assert out_check["changed"] is True
+    assert out_check["openssh_changed"] is True
+    assert out_check["keys_changed"] is True
+    assert out_check["sshd_changed"] is True
+    assert out_check["run_as_available"] is True
+    assert out_check["public_key_count"] == 1
+    assert not any("pkg install" in c for c in check_cmds)
+    assert not any("input text sshd" in c for c in check_cmds)
+
+
+def test_module_main_accepts_mdns_collision_suffix_device_with_host_none(mocker, tmp_path):
+    pub = tmp_path / "termux_key.pub"
+    pub_line = "ssh-ed25519 AAAAB3 test@host"
+    pub.write_text(pub_line + "\n", encoding="utf-8")
+    mdns_dev = "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp"
+
+    seen_cmds = []
+    out = _run_ansible_main(
+        mocker,
+        dict(
+            device=mdns_dev,
+            connect=True,
+            host=None,
+            public_key_files=[str(pub)],
+            install_openssh=False,
+            start_sshd=False,
+        ),
+        cmd_handler=lambda cmd, kw: (
+            seen_cmds.append(list(cmd)),
+            (0, "package:com.termux\n", "")
+            if "pm path" in " ".join(cmd)
+            else (0, "isKeyguardShowing=false\nmWakefulness=Awake\n", "")
+            if "dumpsys window" in " ".join(cmd)
+            else (0, pub_line + "\n", "")
+            if "authorized_keys" in " ".join(cmd)
+            else (0, "", ""),
+        )[1],
+    )
+    assert out["_failed"] is False
+    assert out["changed"] is False
+    assert out["run_as_available"] is True
+    assert out["public_key_count"] == 1
+    assert not any(cmd[:2] == ["adb", "connect"] for cmd in seen_cmds)
+    assert all(cmd[:3] == ["adb", "-s", mdns_dev] for cmd in seen_cmds)
+
+
 def test_run_bootstrap_playbook_timeout_kills_real_process_group_including_grandchild(tmp_path, monkeypatch, capsys):
     import os
     import select
