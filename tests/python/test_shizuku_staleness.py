@@ -242,3 +242,99 @@ def test_sanitize_diag_delegates_to_diag_redact(monkeypatch):
     with pytest.raises(ValueError, match="delegated"):
         mod.staleness_probe(pkg="com.bad;id")
     assert calls == [("probe-msg", 42), ("com.bad;id", 256)]
+
+
+def test_staleness_probe_redacts_x_amz_signature_standalone_and_query():
+    sig_standalone = "a" * 64
+    with pytest.raises(ValueError) as exc_standalone:
+        mod.staleness_probe(pkg=_join("X-Amz-Signature=", sig_standalone))
+    msg_standalone = str(exc_standalone.value)
+    assert sig_standalone not in msg_standalone
+    assert _join("X-Amz-Signature=", _RED) in msg_standalone
+
+    sig_query = "b" * 64
+    query_pkg = _join(
+        "https://example.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=",
+        sig_query,
+        "&foo=bar",
+    )
+    with pytest.raises(ValueError) as exc_query:
+        mod.staleness_probe(pkg=query_pkg)
+    msg_query = str(exc_query.value)
+    assert sig_query not in msg_query
+    assert _join("X-Amz-Signature=", _RED, "&foo=bar") in msg_query
+
+    sig_ansi = "c" * 64
+    with pytest.raises(ValueError) as exc_ansi:
+        mod.staleness_probe(pkg=_join("X-Amz\x1b[31m-Signature=", sig_ansi))
+    msg_ansi = str(exc_ansi.value)
+    assert sig_ansi not in msg_ansi
+    assert _join("X-Amz-Signature=", _RED) in msg_ansi
+
+    sig_quoted = "d" * 32
+    assert mod._sanitize_diag(_join('x-amz-signature="', sig_quoted, '"')) == _join('x-amz-signature="', _RED, '"')
+    assert mod._sanitize_diag(_join(r"\"X-Amz-Signature\": \"", sig_quoted, r"\"")) == _join(
+        r"\"X-Amz-Signature\": \"",
+        _RED,
+        r"\"",
+    )
+    assert mod._sanitize_diag(_join("X-Amz-Signature=", _RED)) == _join("X-Amz-Signature=", _RED)
+    assert mod._sanitize_diag("X-Amz-Signature=${SIG}") == "X-Amz-Signature=${SIG}"
+    assert mod._sanitize_diag("X-Amz-Signature=") == "X-Amz-Signature="
+    assert mod._sanitize_diag(_join("fooX-Amz-Signature=", "e" * 16)) == _join("fooX-Amz-Signature=", "e" * 16)
+    assert mod._sanitize_diag(_join("X-Amz-Signature=", "f" * 64).encode("ascii")) == _join(
+        "X-Amz-Signature=",
+        _RED,
+    )
+    # Oversized value spanning _MAX_PRE_SCAN_CHARS must not leak tail bytes.
+    oversized = _join("X-Amz-Signature=", "g" * 70000)
+    assert mod._sanitize_diag(oversized, max_len=512) == _join("X-Amz-Signature=", _RED)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Bearer\nsamplecredential", _join("Bearer ", _RED)),
+        ("Bearer\r\nsamplecredential", _join("Bearer ", _RED)),
+        ("Bearer\rsamplecredential", _join("Bearer ", _RED)),
+        ("Bearer\u2028samplecredential", _join("Bearer ", _RED)),
+        ("Bearer\u2029samplecredential", _join("Bearer ", _RED)),
+        ("Bearer\ntoken\nsamplecredential", _join("Bearer token ", _RED)),
+        ("Bearer\ttoken\nsamplecredential", _join("Bearer token ", _RED)),
+        ("Bearer\x1b[31m\nsamplecredential", _join("Bearer ", _RED)),
+        ('Bearer\n"samplecredential"', _join('Bearer "', _RED, '"')),
+        ("Authorization: Bearer\nsamplecredential", _join("Authorization: Bearer ", _RED)),
+        ("Basic\ndGVzdDpkZW1v", _join("Basic ", _RED)),
+        ("Basic\r\ndGVzdDpkZW1v", _join("Basic ", _RED)),
+        ("Basic\rhelloWorld123", _join("Basic ", _RED)),
+        ("Basic\u2028helloWorld123", _join("Basic ", _RED)),
+        ("Basic\x1b[31m\nhelloWorld123", _join("Basic ", _RED)),
+        (b"Bearer\nsamplecredential", _join("Bearer ", _RED)),
+        (b"Basic\nhelloWorld123", _join("Basic ", _RED)),
+        ("Bearer\ntoken", "Bearer token"),
+        ("Bearer\n" + _RED, _join("Bearer ", _RED)),
+        ("Basic\njustword", "Basic justword"),
+        ("Basic\noverview", "Basic overview"),
+    ],
+)
+def test_sanitize_diag_auth_newline_first_pass_and_idempotent(raw, expected):
+    first = mod._sanitize_diag(raw)
+    second = mod._sanitize_diag(first)
+    assert first == expected
+    assert second == first
+
+
+def test_staleness_probe_redacts_newline_separated_bearer_and_basic():
+    bearer_cred = "samplecredential"
+    with pytest.raises(ValueError) as exc_bearer:
+        mod.staleness_probe(pkg=_join("Bearer\n", bearer_cred))
+    msg_bearer = str(exc_bearer.value)
+    assert bearer_cred not in msg_bearer
+    assert _join("Bearer ", _RED) in msg_bearer
+
+    basic_cred = "helloWorld123"
+    with pytest.raises(ValueError) as exc_basic:
+        mod.staleness_probe(pkg=_join("Basic\n", basic_cred))
+    msg_basic = str(exc_basic.value)
+    assert basic_cred not in msg_basic
+    assert _join("Basic ", _RED) in msg_basic

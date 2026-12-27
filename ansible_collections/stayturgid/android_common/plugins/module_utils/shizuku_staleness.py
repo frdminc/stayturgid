@@ -40,7 +40,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import re
-from typing import Dict, Optional
+from typing import Dict, Match, Optional, Tuple
 
 try:
     from ansible_collections.stayturgid.android_common.plugins.module_utils.diag_redact import (
@@ -167,6 +167,160 @@ def _has_forbidden_control(text: str, allow_tabs: bool = False, allow_newlines: 
     return False
 
 
+_REDACTED = "[REDACTED]"
+_MAX_PRE_SCAN_CHARS = 65536 + 4096
+_AMZ_SIG_RE = re.compile(r"""(?i)(?<![A-Za-z0-9])x-amz-signature(?P<trail>\\"|["']?)(?P<sep>[ \t]*[:=][ \t]*)""")
+_AUTH_NL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:"
+    r"(?P<bearer>Bearer)[ \t\r\n\u2028\u2029]+(?:(?P<tok>token)[ \t\r\n\u2028\u2029]+)?"
+    r"|(?P<basic>Basic)[ \t\r\n\u2028\u2029]+"
+    r")"
+)
+_AMZ_UNQUOTED_STOP = frozenset(" \t\r\n&;,}])\"'")
+_AMZ_PLACEHOLDERS = frozenset(("", "[redacted]", "[redacted]...", "<redacted>", "***", "none", "null", "true", "false"))
+_AMZ_ENV_PLACEHOLDER_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_.-]*\}")
+
+
+def _is_amz_placeholder(raw: str) -> bool:
+    s = raw.strip()
+    return s.lower() in _AMZ_PLACEHOLDERS or _AMZ_ENV_PLACEHOLDER_RE.fullmatch(s) is not None
+
+
+def _match_amz_open_quote(text: str, pos: int) -> Tuple[str, int]:
+    if pos < len(text) and text[pos] in "\"'":
+        return text[pos], pos + 1
+    if pos + 1 < len(text) and text[pos : pos + 2] == r"\"":
+        return r"\"", pos + 2
+    return "", pos
+
+
+def _scan_amz_quoted_end(text: str, start: int, quote: str) -> Tuple[int, bool]:
+    i = start
+    n = len(text)
+    first_nl = -1
+    if quote == r"\"":
+        while i < n:
+            ch = text[i]
+            if ch in ("\r", "\n"):
+                if first_nl == -1:
+                    first_nl = i
+                i += 1
+                continue
+            if ch == "\\":
+                j = i
+                while j < n and text[j] == "\\":
+                    j += 1
+                if j < n and text[j] == '"':
+                    bs = j - i
+                    if bs % 4 == 1:
+                        return j - 1, True
+                    if bs % 2 == 0:
+                        return j, False
+                    i = j + 1
+                    continue
+                i = j
+                continue
+            if ch == '"':
+                return i, False
+            i += 1
+        return (first_nl if first_nl != -1 else i), False
+    while i < n:
+        ch = text[i]
+        if ch in ("\r", "\n"):
+            if first_nl == -1:
+                first_nl = i
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == quote:
+            return i, True
+        i += 1
+    return (first_nl if first_nl != -1 else i), False
+
+
+def _scan_amz_unquoted_end(text: str, start: int) -> int:
+    rlen = len(_REDACTED)
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "[" and text[i : i + rlen].lower() == "[redacted]":
+            i += rlen
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            m_env = _AMZ_ENV_PLACEHOLDER_RE.match(text, i)
+            if m_env is not None:
+                i = m_env.end()
+                continue
+        if ch in _AMZ_UNQUOTED_STOP:
+            break
+        i += 1
+    return i
+
+
+def _redact_amz_signature(text: str) -> str:
+    out = []
+    emit_pos = 0
+    search_pos = 0
+    n = len(text)
+    while (m := _AMZ_SIG_RE.search(text, search_pos)) is not None:
+        trail = m.group("trail")
+        val_start = m.end()
+        if val_start >= n:
+            break
+        if trail:
+            j = m.start()
+            while j > emit_pos and (text[j - 1].isalnum() or text[j - 1] in "_-"):
+                j -= 1
+            tlen = len(trail)
+            if j - tlen < emit_pos or text[j - tlen : j] != trail:
+                search_pos = val_start
+                continue
+        val_end_ws = val_start
+        while val_end_ws < n and text[val_end_ws] in " \t":
+            val_end_ws += 1
+        if val_end_ws >= n:
+            break
+        out.append(text[emit_pos:val_end_ws])
+        quote, q_start = _match_amz_open_quote(text, val_end_ws)
+        if quote:
+            val_end, closed = _scan_amz_quoted_end(text, q_start, quote)
+            raw = text[q_start:val_end]
+            repl = raw if _is_amz_placeholder(raw) else _REDACTED
+            out.append(quote + repl + quote)
+            emit_pos = val_end + (len(quote) if closed else 0)
+            search_pos = emit_pos
+            continue
+        val_end = _scan_amz_unquoted_end(text, val_end_ws)
+        raw = text[val_end_ws:val_end]
+        out.append(raw if _is_amz_placeholder(raw) else _REDACTED)
+        emit_pos = val_end
+        search_pos = emit_pos
+    if emit_pos == 0:
+        return text
+    out.append(text[emit_pos:])
+    return "".join(out)
+
+
+def _collapse_auth_ws_match(m: Match[str]) -> str:
+    bearer = m.group("bearer")
+    if bearer is not None:
+        tok = m.group("tok")
+        return ("%s %s " % (bearer, tok)) if tok is not None else ("%s " % bearer)
+    return "%s " % m.group("basic")
+
+
+def _pre_redact_diag(text: str) -> str:
+    lower = text.lower()
+    if "bearer" in lower or "basic" in lower:
+        text = _AUTH_NL_RE.sub(_collapse_auth_ws_match, text)
+    if "x-amz-signature" in lower:
+        text = _redact_amz_signature(text)
+    return text
+
+
 def _sanitize_diag(text: object, max_len: Optional[int] = _MAX_DIAG_LEN) -> str:
     """Delegate diagnostic sanitization and secret redaction to diag_redact."""
     if max_len is not None:
@@ -174,7 +328,28 @@ def _sanitize_diag(text: object, max_len: Optional[int] = _MAX_DIAG_LEN) -> str:
             raise ValueError("Invalid max_len: expected non-negative non-bool int")
         if max_len == 0:
             return ""
-    return _sanitize_diagnostic(text, max_len=max_len)
+    if isinstance(text, str):
+        if max_len is not None and len(text) > _MAX_PRE_SCAN_CHARS:
+            raw_prefix = text[:_MAX_PRE_SCAN_CHARS]
+            prepared = _pre_redact_diag(raw_prefix)
+            sanitized_in: object = prepared if prepared != raw_prefix else text
+        else:
+            sanitized_in = _pre_redact_diag(text)
+    else:
+        sanitized_in = text
+    result = _sanitize_diagnostic(sanitized_in, max_len=max_len)
+    res_lower = result.lower()
+    if "x-amz-signature" in res_lower:
+        redacted = _redact_amz_signature(result)
+        if redacted != result:
+            return _sanitize_diagnostic(redacted, max_len=max_len)
+    if "bearer" in res_lower or "basic" in res_lower:
+        if not isinstance(text, str):
+            return _sanitize_diagnostic(result, max_len=max_len)
+        scan_text = text[:_MAX_PRE_SCAN_CHARS] if max_len is not None and len(text) > _MAX_PRE_SCAN_CHARS else text
+        if _has_forbidden_control(scan_text, allow_tabs=True, allow_newlines=True) or _has_bidi(scan_text):
+            return _sanitize_diagnostic(result, max_len=max_len)
+    return result
 
 
 def _validate_pkg(pkg: object) -> str:
