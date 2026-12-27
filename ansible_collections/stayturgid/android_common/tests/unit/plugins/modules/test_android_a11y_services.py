@@ -339,6 +339,55 @@ def test_bytes_stdout_and_service_component_filtering(mocker: Any) -> None:
     assert out["services_count"] == 2
 
 
+@pytest.mark.parametrize(
+    "svc",
+    [
+        "com.example/.accessibility.AccessibilityService",
+        "com.example/.a.b.c.Svc",
+        "com.example/.sub.Inner$Svc",
+        "com.example/.Svc",
+    ],
+)
+def test_relative_class_accepts_dotted_subpackages(svc: str) -> None:
+    assert mod._is_valid_service_component(svc) is True
+
+
+@pytest.mark.parametrize(
+    "svc",
+    [
+        "com.example/.accessibility.",
+        "com.example/.accessibility..Svc",
+        "com.example/..accessibility.Svc",
+        "com.example/.",
+        "com.example/.a.b;id",
+        "com.example/.a." + "b." * 20 + "!",
+    ],
+)
+def test_relative_class_rejects_malformed_dots(svc: str) -> None:
+    assert mod._is_valid_service_component(svc) is False
+
+
+def test_dotted_relative_class_is_kept_in_services_list(mocker: Any) -> None:
+    raw = "com.example/.accessibility.AccessibilityService:com.foo/.Bar:com.bad/.a..B"
+    out = run_module(
+        mocker,
+        dict(device="dev", connect=False),
+        cmd_results=[("settings get", (0, raw, ""))],
+    )
+    assert out["failed"] is False
+    assert out["services_list"] == ["com.example/.accessibility.AccessibilityService", "com.foo/.Bar"]
+    assert out["services_count"] == 2
+
+
+def test_service_component_regex_is_linear_on_pathological_input() -> None:
+    import time
+
+    svc = "com.example/." + "a." * 20000 + "!"
+    start = time.perf_counter()
+    assert mod._SERVICE_COMPONENT_RE.fullmatch(svc) is None
+    assert time.perf_counter() - start < 1.0
+
+
 def test_settings_get_helper_contract() -> None:
     assert mod.settings_get(lambda cmd: (1, "com.foo/.Bar", "err"), "dev") == ""
     assert mod.settings_get(lambda cmd: (0, "com.foo/.Bar\n", ""), "dev") == "com.foo/.Bar"

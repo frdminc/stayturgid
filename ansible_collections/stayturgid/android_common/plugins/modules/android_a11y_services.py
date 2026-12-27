@@ -71,7 +71,7 @@ _DEVICE_HOST_PORT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*):([1-9][0-9]{0,
 _DEVICE_IPV6_PORT_RE = re.compile(r"^\[([0-9A-Fa-f:.]+)\]:([1-9][0-9]{0,4})$")
 _IPV4_LIKE_RE = re.compile(r"^[0-9.]+$")
 _SERVICE_COMPONENT_RE = re.compile(
-    r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+/(?:\.[A-Za-z0-9_$]+|[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_$]+)+)$"
+    r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+/(?:\.[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*|[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_$]+)+)$"
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]+")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
