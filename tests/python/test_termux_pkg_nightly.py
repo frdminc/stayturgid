@@ -7,7 +7,6 @@ import json
 import os
 import subprocess as sp
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -926,193 +925,128 @@ def test_validation_rejects_injection_traversal_and_bad_chars(monkeypatch, tmp_p
     monkeypatch.delenv("STAYTURGID_TERMUX_PKG_TIMEOUT")
 
 
-def test_sanitizer_covers_all_required_patterns_and_idempotency():
-    pw = _join("s3cr", "3tP", "ass!")
-    tok = _join("t0k", "9x8", "z7q", "5w3")
-    key = _join("k9y", "4m2", "p6r", "8v1")
-    hook = _join("https://", "hooks.", "slack", ".com/", "services/", "T000", "AAA", "/B000", "BBB/", "f00", "b4r")
+def test_sanitize_text_delegates_to_shared_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    from control.lib import diag_redact
+
+    assert nightly._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def spy(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "delegated"
+
+    monkeypatch.setattr(nightly, "_shared_sanitize_diagnostic", spy)
+    assert nightly._sanitize_text("hello") == "delegated"
+    assert nightly._sanitize_text("world", preserve_newlines=False) == "delegated"
+    assert nightly._sanitize_text("bounded", preserve_newlines=False, max_len=200) == "delegated"
+    assert calls == [
+        ("hello", None, False),
+        ("world", None, True),
+        ("bounded", 200, True),
+    ]
+
+
+def test_sanitize_text_redacts_secrets_strips_controls_and_preserves_benign() -> None:
+    from control.lib import diag_redact
+
+    red = diag_redact.REDACTED
+    demo_pw = _join("demo_", "pass_", "0000")
+    demo_tok = _join("demo_", "tok_", "0000")
+    pat_tok = _join("gh", "p_", "a" * 24)
+    api_tok = _join("sk-", "proj-", "a" * 24)
+    hook = _join("https://", "hooks.", "slack", ".com/", "services/", "T000AAA", "/B000BBB/", "aaaa0000")
     pem = _join(
         "-----BEG",
         "IN RSA PRI",
-        "VATE KEY-----\nMI",
-        "IE",
-        "fakeBody123\n-----E",
+        "VATE KEY-----\n",
+        "AAAA",
+        "0000\n-----E",
         "ND RSA PRI",
         "VATE KEY-----",
     )
-    pem_trunc = _join("-----BEG", "IN PRIVATE", " KEY-----\n", "truncated", "SecretBody")
-    gh_tok = _join("gh", "p_", "a1b2c3d4e5f6g7h8i9j0k1l2")
-    gh_pat = _join("github_", "pat_", "11AA22BB33CC44DD55EE66FF")
-    aws_ak = _join("AK", "IA", "IOSFODNN7EXAMPLE")
-    aws_as = _join("AS", "IA", "IOSFODNN7EXAMPLE")
-    jwt = _join("eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiIxMjM0NTYifQ.", "sig", "nature123456")
-    sk_proj = _join("sk-", "proj-", "AbCdEfGhIjKlMnOpQrStUvWx")
-    sk_ant = _join("sk-", "ant-", "api03-AbCdEfGhIjKlMnOpQrSt")
-    xai_tok = _join("xa", "i-", "AbCdEfGhIjKlMnOpQrStUvWx")
-    glpat = _join("gl", "pat-", "AbCdEfGhIjKlMnOp.01.xyz123")
-    ya29 = _join("ya", "29.", "a0AfH6SMB_xyz-123456.7890")
-    hf_tok = _join("hf", "_", "AbCdEfGhIjKlMnOpQrStUvWx")
-    npm_tok = _join("np", "m_", "AbCdEfGhIjKlMnOpQrStUvWx")
-    discord_tok = _join("MTAw", "MTIzNDU2Nzg5MDEyMzQ1Ng", ".", "GhIjKl", ".", "AbCdEfGhIjKlMnOpQrStUvWxYz01234")
-    discord_mfa = _join("mf", "a.", "A" * 45, "B" * 20)
-    st_live = _join("sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUv")
-    sigv4_cred = _join("AK", "IA", "IOSFODNN7EXAMPLE/20261221/us-east-1/s3/aws4_request")
-    sigv4_sig = _join("0123456789abcdef", "0123456789abcdef", "0123456789abcdef", "0123456789abcdef")
+    auth_hdr = _join("Author", "ization")
+    bearer = _join("Bea", "rer")
+    curl_u = _join("cu", "rl ", "-", "u ")
 
-    ansi_out = nightly._sanitize_text("\x1b[31merr\x1b[0m\x1b]0;title\x07\x9b32m\x85\u202eok", preserve_newlines=True)
-    assert "\x1b" not in ansi_out
-    assert "\x9b" not in ansi_out
-    assert "\x85" not in ansi_out
-    assert "\u202e" not in ansi_out
-    assert "err" in ansi_out and "ok" in ansi_out
-    assert nightly._sanitize_text(ansi_out, preserve_newlines=True) == ansi_out
+    dirty = _join("\x1b[31merr\x1b[0m\x1b]0;title\x07\x9b32m\x85\u202e\u200b\ud800ok\r\nnext")
+    multi = nightly._sanitize_text(dirty, preserve_newlines=True)
+    for bad in ("\x1b", "\x07", "title", "\x9b", "\x85", "\u202e", "\u200b", "\ud800", "\r"):
+        assert bad not in multi
+    assert multi == "errok\nnext"
+    assert nightly._sanitize_text(multi, preserve_newlines=True) == multi
+    assert nightly._sanitize_text(dirty, preserve_newlines=False) == "errok next"
 
     cases = [
-        (pem, ("fakeBody123",)),
-        (pem_trunc, ("truncated", "SecretBody")),
-        (f"Authorization: Bearer {tok}", (tok,)),
-        (f"Authorization: Basic {tok}", (tok,)),
-        (f'Authorization: Digest username="u", response="{tok}"', (tok,)),
-        (f'Authorization: Hawk id="id1", mac="{tok}"', (tok,)),
-        (f'Hawk id="id1", ts="123", nonce="n1", mac="{tok}"', (tok,)),
-        (f"Authorization: CustomScheme {tok}", (tok,)),
-        (f'{{"Authorization": "Bearer {tok}", "ok": 1}}', (tok,)),
-        (f"{{'Authorization': 'Basic {tok}'}}", (tok,)),
-        (f'Authorization: "Bearer {tok}"', (tok,)),
-        (f'{{\\"Authorization\\": \\"Bearer {tok}\\"}}', (tok,)),
-        (f"Cookie: sid={tok}; csrf={key}", (tok, key)),
-        (f"Set-Cookie: sid={tok}; HttpOnly", (tok,)),
-        (f"X-API-Key: {key}", (key,)),
-        (f"X-Auth-Token: {tok}", (tok,)),
-        (f"PRIVATE-TOKEN: {tok}", (tok,)),
-        (f"X-Amz-Security-Token: {tok}", (tok,)),
-        (_join("https://s3.example.com/obj?X-Amz-Security-Token=", tok), (tok,)),
-        (_join("https://s3.example.com/obj?X-Amz-Signature=", sigv4_sig), (sigv4_sig,)),
-        (_join("https://storage.example.com/obj?X-Goog-Signature=", sigv4_sig), (sigv4_sig,)),
-        (_join("https://bucket.example.com/obj?x%2damz%2dsignature=", sigv4_sig), (sigv4_sig,)),
-        (_join("https://bucket.example.com/obj?sig=", tok), (tok,)),
-        (_join("https://app.example.com/callback?code=", tok, "&state=xyz"), (tok,)),
-        (_join("https%3A%2F%2Fapp.example.com%2Fcb%3Fcode%3D", tok, "%26state%3Dxyz"), (tok,)),
-        (
-            _join(
-                "AWS4-HMAC-SHA256 ",
-                "Creden",
-                "tial=",
-                sigv4_cred,
-                ", SignedHeaders=host;x-amz-date, ",
-                "Signa",
-                "ture=",
-                sigv4_sig,
-            ),
-            (sigv4_cred, sigv4_sig),
-        ),
-        (f"https://api.example.com/v1?key={key}&ok=1", (key,)),
-        (f"https://{tok}/@host/path", (tok,)),
-        (_join("connect failed: ", "ali", "ce", ":", pw, "@db.example.com:5432/app"), (pw, "alice:")),
-        (_join("ali", "ce", ":p@", "ss", "@api.example.com/v1"), ("p@ss", "alice:")),
-        (_join("ali", "ce", ":", pw, "@[::1]:8080/x"), (pw,)),
-        (_join("https%3A%2F%2F", "ali", "ce", "%3A", pw, "%40api.example.com%2Fv1"), (pw, "alice")),
-        (_join("https%3a%2f%2f", "ali", "ce", "%3a", pw, "%40api.example.com%2fv1"), (pw, "alice")),
-        (_join("https%253A%252F%252F", "ali", "ce", "%253A", pw, "%2540api.example.com%252Fv1"), (pw, "alice")),
-        (_join("https%253a%252f%252f", "ali", "ce", "%253a", pw, "%2540api.example.com%252fv1"), (pw, "alice")),
-        (_join("https://", "ali", "ce", ":", pw, "%40api.example.com/v1"), (pw, "alice")),
-        ("https://user:/@host/path", ("user:/@",)),
-        ("https://:/@host/path", (":/@",)),
-        (f"https://example.com/?api%5fkey={key}&access%255ftoken={tok}", (key, tok)),
-        (f"https://example.com/app/page;jsessionid={tok}/next", (tok,)),
-        (f"foo%23token={tok} bar%2523api_key={key}", (tok, key)),
-        (f"?access%5ftoken={tok} access%255ftoken%3d{key}", (tok, key)),
-        (f"token=//{tok} api_key=//{key} next=//u:{pw}@host/", (tok, key, pw)),
-        (f"Authorization: [REDACTED] {tok}", (tok,)),
-        (f'Authorization: "[REDACTED]" "{tok}"', (tok,)),
-        (f'{{"Authorization": "[REDACTED]\\" {tok}"}}', (tok,)),
-        (f'{{\\"Authorization\\": \\"[REDACTED]\\\\\\" {tok}\\"}}', (tok,)),
-        (f"https://[REDACTED]//{pw}@host/", (pw,)),
-        (f"https://[REDACTED] {tok}@host/", (tok,)),
-        (f"https://[REDACTED] {tok} @host/", (tok,)),
-        (f"https://[REDACTED]// {tok}@host/", (tok,)),
-        (f"https://[REDACTED] // {tok}@host/", (tok,)),
-        (f"//[REDACTED] {tok}@host/", (tok,)),
-        (f"// [REDACTED] {tok}@host/", (tok,)),
-        (f"token=//[REDACTED] {tok}", (tok,)),
-        (f"token=// [REDACTED] {tok}", (tok,)),
-        (f"https%3A%2F%2F[REDACTED]%20{tok}%40host/", (tok,)),
-        (f"https://[REDACTED]@first@{pw}@host/", (pw,)),
-        (f"https://[REDACTED]/{tok}@host/", (tok,)),
-        (f"https://[REDACTED]]{pw}@host/", (pw,)),
-        (f"token=[REDACTED]]{tok}", (tok,)),
-        (f"token=[[{tok}]]", (tok,)),
-        (f"Authorization: Bearer [[{tok}]]", (tok,)),
-        (f"cmd --token {tok}", (tok,)),
-        (f'cmd --token "{tok}"', (tok,)),
-        (f"cmd --token={tok}", (tok,)),
-        (f"cmd --api-key {key}", (key,)),
-        (f"cmd --api_key {key}", (key,)),
-        (f"cmd --api-key={key}", (key,)),
-        (f"cmd --password {pw}", (pw,)),
-        (f"cmd --password={pw}", (pw,)),
-        (_join("cu", "rl", " -u ", "ali", "ce", ":", pw, " https://api.example.com"), (pw, "alice:")),
-        (_join("cu", "rl", ' -u "', "ali", "ce", ":", pw, '" https://api.example.com'), (pw,)),
-        (_join("cu", "rl", ' -u"', "ali", "ce", ":", pw, '" https://api.example.com'), (pw,)),
-        (_join("cu", "rl", " --us", "er ", "ali", "ce", ":", pw, " https://api.example.com"), (pw,)),
-        (_join("cu", "rl", " --us", "er=", "ali", "ce", ":", pw, " https://api.example.com"), (pw,)),
-        (_join("cu", "rl", " -U ", "ali", "ce", ":", pw, " https://api.example.com"), (pw,)),
-        (hook, ("f00b4r",)),
-        (f"Authorization: Bearer {tok}\n  continuation_{key}\nX-Ok: 1", (tok, key)),
-        (f"Authorization: Bearer {tok}\r\n  continuation_{key}\r\nX-Ok: 1", (tok, key)),
-        (f"a={gh_tok} b={gh_pat} c={aws_ak} d={aws_as} e={jwt}", (gh_tok, gh_pat, aws_ak, aws_as, jwt)),
-        (
-            f"p1={sk_proj} p2={sk_ant} p3={xai_tok} p4={glpat}. p5={ya29}. p6={hf_tok} p7={npm_tok}",
-            (sk_proj, sk_ant, xai_tok, glpat, ya29, hf_tok, npm_tok),
-        ),
-        (f"d1={discord_tok} d2={discord_mfa} s1={st_live}", (discord_tok, discord_mfa, st_live)),
+        (pem, "AAAA0000"),
+        (_join(auth_hdr, ": ", bearer, " ", demo_tok), demo_tok),
+        (_join("https://", "alice:", demo_pw, "@example.com/v1"), demo_pw),
+        (_join(curl_u, "alice:", demo_pw, " https://example.com"), demo_pw),
+        (_join("pass", "word=", demo_pw), demo_pw),
+        (_join("tok=", pat_tok), pat_tok),
+        (_join("err ", api_tok), api_tok),
+        (hook, "aaaa0000"),
     ]
-    for raw, secrets in cases:
+    for raw, secret in cases:
         once = nightly._sanitize_text(raw, preserve_newlines=True)
-        twice = nightly._sanitize_text(once, preserve_newlines=True)
-        for secret in secrets:
-            assert secret not in once, f"leaked {secret!r} in: {once!r}"
-        assert once == twice, f"not idempotent: {once!r} != {twice!r}"
+        assert once == diag_redact.sanitize_diagnostic(raw, max_len=None, single_line=False)
+        assert secret not in once
+        assert red in once
+        assert nightly._sanitize_text(once, preserve_newlines=True) == once
 
-    # Ensure ordinary diagnostics remain intact.
-    for clean in (
+    trunc = nightly._sanitize_text("ab " + red + " cd", preserve_newlines=False, max_len=7)
+    assert trunc == "ab ..."
+    assert "[RE" not in trunc
+
+    for benign in (
         "apt-get full-upgrade failed: E: Could not get lock",
         "https://packages-cf.termux.dev/apt/termux-main",
         "git@github.com:org/repo.git",
         "contact: alice@example.com",
-        "mailto:alice@example.com",
         "exit code=100 failed",
-        "ssh -u deploy host.example.com",
-        "python3 -u /opt/app/main.py:12",
         "https://[REDACTED]@api.example.com/v1",
         "basic auth failed after 3 retries",
     ):
-        assert nightly._sanitize_text(clean) == clean
+        assert nightly._sanitize_text(benign) == benign
 
 
-def test_sanitizer_strict_linear_time_on_stress_inputs():
-    stress_inputs = {
-        "https_bare_at_50k": "https://" + ("a" * 50_000) + "@",
-        "https_ats_up_8k": "https://" + ("a@" * 4_000),
-        "enc_https_bare_at_50k": "https%3A%2F%2F" + ("a" * 50_000) + "%40",
-        "enc2_https_bare_at_50k": "https%253A%252F%252F" + ("a" * 50_000) + "%2540",
-        "auth_red_2700": "Authorization: " + ("[REDACTED] " * 2_700),
-        "token_eq_x5000": "token=" * 5_000,
-        "50k_pem_hdr": _join("-----BEG", "IN ") + ("A" * 50_000),
-        "50k_query": "https://example.com/?" + ("a=1&" * 12_500),
-        "50k_eq": "a=" * 25_000,
-        "50k_colon": "a:" * 25_000,
-        "50k_auth_nl": "Authorization: " + ("\n " * 25_000),
-        "50k_cookie": "Cookie: " + ("a=1; " * 10_000),
-        "50k_red_sp": "https://" + ("[REDACTED] " * 4_500),
-        "50k_bare_at": "a:b@c " * 8_333,
-        "50k_dash": "-a " * 16_666,
-        "50k_dot_M": ("M" * 24 + ".") * 2_000,
-    }
-    for name, payload in stress_inputs.items():
-        t0 = time.monotonic()
-        out = nightly._sanitize_text(payload, preserve_newlines=True)
-        elapsed = time.monotonic() - t0
-        limit = 0.06 if name in ("50k_eq", "50k_colon") else 0.08
-        assert elapsed < limit, f"{name} took {elapsed:.4f}s (limit {limit:.2f}s)"
-        assert isinstance(out, str)
+def test_parse_log_and_notify_sanitize_ansi_and_secrets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    demo_tok = _join("demo_", "tok_", "0000")
+    auth_hdr = _join("Author", "ization")
+    bearer = _join("Bea", "rer")
+    ansi_output = (
+        f'\x1b[0;31mfatal: [s24]: FAILED! => {{"msg": "auth failed: {auth_hdr}: {bearer} {demo_tok}"}}\x1b[0m\n'
+        "\x1b[0;32mp7a\x1b[0m : ok=5 changed=1 unreachable=0 failed=0\n"
+    )
+    failures = nightly.parse_host_failures(ansi_output)
+    assert set(failures) == {"s24"}
+    assert failures["s24"]["status"] == "failed"
+    assert demo_tok not in failures["s24"]["error"]
+    assert "\x1b" not in failures["s24"]["error"]
+    assert "[REDACTED]" in failures["s24"]["error"]
+    assert nightly.parse_recap_hosts(ansi_output) == ["p7a"]
+
+    log_dir = tmp_path / "logs"
+    log_path = log_dir / "nightly.log"
+    monkeypatch.setattr(nightly, "LOG_DIR", log_dir)
+    monkeypatch.setattr(nightly, "LOG", log_path)
+    nightly.log(_join("line1\n\x1b[31m", "tok", "en=", demo_tok, "\x1b[0m"))
+    logged = log_path.read_text(encoding="utf-8")
+    assert demo_tok not in logged
+    assert "\x1b" not in logged
+    assert "[REDACTED]" in logged
+    assert len(logged.splitlines()) == 1
+
+    notices: list[str] = []
+
+    def _capture_notice(title: str, msg: str) -> bool:
+        notices.append(msg)
+        return True
+
+    monkeypatch.setattr(nightly, "STATE_PATH", tmp_path / "state" / "state.json")
+    monkeypatch.setattr(nightly.hermes_notify, "notify", _capture_notice)
+    assert nightly.notify_failure_change({"s24": {"status": "failed", "error": _join("tok", "en=", demo_tok)}}) is True
+    assert len(notices) == 1
+    assert demo_tok not in notices[0]
+    assert "[REDACTED]" in notices[0]
+    assert "\n" in notices[0]
