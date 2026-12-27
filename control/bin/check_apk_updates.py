@@ -47,33 +47,42 @@ NO_UPDATES_MESSAGE = "No pinned APK updates available."
 CLEARED_MESSAGE = "Stayturgid pinned APK updates cleared: all pinned APKs match their latest GitHub tags."
 
 
-def latest_tag_for(gh_repo):
+HTTP_TIMEOUT_SECONDS = 30
+
+
+def lookup_latest_tag(gh_repo):
+    """Return (tag_name, ok); ok is False when the HTTP/network/JSON lookup fails."""
     url = f"https://api.github.com/repos/{gh_repo}/releases/latest"
     req = urllib.request.Request(url)
     req.add_header("User-Agent", "stayturgid-updater")
 
     try:
-        with urllib.request.urlopen(req) as response:  # nosec B310  # fixed-scheme https URL, ansible-pinned repos
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as response:  # nosec B310  # fixed-scheme https URL, ansible-pinned repos
             release_data = json.loads(response.read().decode())
-            return release_data.get("tag_name")
+            return release_data.get("tag_name"), True
     except urllib.error.HTTPError as e:
         if e.code != 404:
             print(f"Error checking {gh_repo}: {e}")
-            return None
+            return None, False
         # Some repos might not use releases, check tags instead.
         url = f"https://api.github.com/repos/{gh_repo}/tags"
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "stayturgid-updater")
         try:
-            with urllib.request.urlopen(req) as response:  # nosec B310  # same fixed-scheme GitHub API URL
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as response:  # nosec B310  # same fixed-scheme GitHub API URL
                 tags_data = json.loads(response.read().decode())
-                return tags_data[0].get("name") if tags_data else None
+                return (tags_data[0].get("name") if tags_data else None), True
         except Exception as ex:
             print(f"Error checking tags for {gh_repo}: {ex}")
-            return None
+            return None, False
     except Exception as e:
         print(f"Error checking {gh_repo}: {e}")
-        return None
+        return None, False
+
+
+def latest_tag_for(gh_repo):
+    tag, _ok = lookup_latest_tag(gh_repo)
+    return tag
 
 
 def normalize_updates(updates):
@@ -138,6 +147,7 @@ def main():
 
     apks = data.get("stayturgid_bootstrap_apks", [])
     updates = []
+    lookup_failed = False
 
     for apk in apks:
         if apk.get("id") in SKIP_IDS:
@@ -150,9 +160,16 @@ def main():
         if apk.get("gh_latest") or not gh_repo or not gh_tag:
             continue
 
-        latest_tag = latest_tag_for(gh_repo)
+        latest_tag, ok = lookup_latest_tag(gh_repo)
+        if not ok:
+            lookup_failed = True
+            continue
         if latest_tag and latest_tag != gh_tag:
             updates.append(f"{gh_repo}: {gh_tag} -> {latest_tag}")
+
+    if lookup_failed:
+        print("WARN: skipping state update/clear notification because at least one GitHub lookup failed.", file=sys.stderr)
+        return 0
 
     updates = normalize_updates(updates)
     last_updates = load_last_updates(STATE_PATH)
