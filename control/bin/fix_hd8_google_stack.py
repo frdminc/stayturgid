@@ -27,13 +27,32 @@ sys.path.insert(0, str(REPO / "control" / "lib"))
 import hd8_google_stack as hgs
 import stayturgid_device as dev
 
+ADB_CONNECT_TIMEOUT_SEC = 15
+ADB_RUN_TIMEOUT_SEC = 120
+
+
+def _as_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
 
 def run_command(cmd, *args, **kwargs):
-    if isinstance(cmd, str):
-        cmd = cmd.split()
-    if cmd and cmd[0] == "adb":
-        cmd[0] = dev.adb_bin()
-    r = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    argv = cmd.split() if isinstance(cmd, str) else list(cmd)
+    if argv and argv[0] == "adb":
+        argv[0] = dev.adb_bin()
+    kwargs.setdefault("timeout", ADB_RUN_TIMEOUT_SEC)
+    kwargs.setdefault("check", False)
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        stdout_str = _as_text(exc.stdout)
+        stderr_str = _as_text(exc.stderr)
+        return 124, stdout_str, stderr_str or f"command timed out after {exc.timeout}s"
+    except OSError as exc:
+        return 1, "", str(exc)
     return r.returncode, r.stdout or "", r.stderr or ""
 
 
@@ -50,8 +69,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.host != "fireos-device":
         sys.stderr.write("warning: this repair targets Fire OS; continuing for %s\n" % args.host)
 
-    serial = dev.resolve_adb(args.host)
-    subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True)
+    try:
+        serial = dev.resolve_adb(args.host)
+    except (RuntimeError, ValueError, OSError) as exc:
+        sys.stderr.write("ERROR: %s\n" % exc)
+        return 1
+
+    try:
+        subprocess.run(
+            [dev.adb_bin(), "connect", serial],
+            capture_output=True,
+            text=True,
+            timeout=ADB_CONNECT_TIMEOUT_SEC,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        sys.stderr.write(f"WARNING: adb connect {serial} failed: {exc}\n")
 
     print("fireos-device Google stack repair on %s (%s)..." % (args.host, serial))
     result = hgs.repair_if_needed(run_command, serial, force=args.force)
