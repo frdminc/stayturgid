@@ -87,6 +87,9 @@ _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _SHELL_META_CHARS = frozenset(";|&$`()<>\\'\"!*?{}[]~#%^=\t\n\r")
 
 _DEVICE_STANDARD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$")
+_DEVICE_MDNS_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?: [A-Za-z0-9._-]+)*(?: \([1-9][0-9]*\))?\._adb-tls-(?:connect|pairing)\._tcp\.?$"
+)
 _DEVICE_IPV6_ENDPOINT_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\]:([1-9][0-9]{0,4})$")
 _PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 _TIMEOUT_ARG_RE = re.compile(r"^[1-9][0-9]{0,5}(?:\.[0-9]+)?$")
@@ -124,12 +127,18 @@ def _validate_device_spec(value: Any, *, name: str = "device") -> str:
         raise ValueError("%s exceeds maximum length (%d)" % (name, _MAX_DEVICE_LEN))
     if _has_unsafe_control_or_format(raw):
         raise ValueError("%s contains unsafe control or format characters" % name)
-    if raw != raw.strip() or any(ch.isspace() for ch in raw):
+    if raw != raw.strip():
         raise ValueError("%s must not contain whitespace" % name)
     if raw.startswith("-"):
         raise ValueError("%s must not start with '-'" % name)
     if ".." in raw:
         raise ValueError("%s must not contain '..'" % name)
+
+    if _DEVICE_MDNS_RE.fullmatch(raw) is not None:
+        return raw
+
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("%s must not contain whitespace" % name)
 
     ipv6_match = _DEVICE_IPV6_ENDPOINT_RE.fullmatch(raw)
     if ipv6_match is not None:

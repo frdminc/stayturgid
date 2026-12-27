@@ -342,6 +342,28 @@ def test_lookup_module_validates_terms_variables_and_hostvars(monkeypatch: pytes
         lm_no_templar.run(["fleet-host"])
 
 
+def test_lookup_module_allows_mdns_collision_suffix_with_spaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raw ADB mDNS service IDs with collision suffixes (spaces + parens) must pass through."""
+    seen_aliases: list[str] = []
+
+    def fake_resolve(alias: str, run_command: Any = None) -> str:
+        seen_aliases.append(alias)
+        return alias
+
+    monkeypatch.setattr(mod, "device_row", lambda alias: None)
+    monkeypatch.setattr(mod, "resolve_adb", fake_resolve)
+
+    lm = mod.LookupModule(loader=None, templar=SimpleNamespace(template=lambda x: x))
+    mdns_specs = [
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (12)._adb-tls-connect._tcp.",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
+    ]
+    assert lm.run(mdns_specs) == mdns_specs
+    assert seen_aliases == mdns_specs
+
+
 @pytest.mark.parametrize(
     "bad_term",
     [
@@ -376,6 +398,19 @@ def test_lookup_module_validates_terms_variables_and_hostvars(monkeypatch: pytes
         "[::1]:0",
         "[::1]:70000",
         "[::1%eth0]:5555",
+        " adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp ",
+        "-adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg  (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg\u00a0(2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2);id._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg $(id)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (0)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (abc)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2) (3)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp\x00",
+        "adb-EXAMPLE-SERIAL..STOCK (2)._adb-tls-connect._tcp",
         123,
         True,
         None,
