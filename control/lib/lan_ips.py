@@ -76,6 +76,7 @@ def adb_wlan_ip(serial: str, adb: str = "adb", timeout: float = 8) -> str | None
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -88,7 +89,9 @@ def adb_wlan_ip(serial: str, adb: str = "adb", timeout: float = 8) -> str | None
 def tailscale_lan_endpoints(tailscale: str = "tailscale", timeout: float = 10) -> dict[str, str]:
     """Map each peer's Tailscale IP to its direct LAN endpoint, when it has one."""
     try:
-        r = subprocess.run([tailscale, "status", "--json"], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(
+            [tailscale, "status", "--json"], capture_output=True, text=True, timeout=timeout, check=False
+        )
         peers = json.loads(r.stdout or "{}").get("Peer") or {}
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return {}
@@ -234,11 +237,11 @@ def rewrite_ssh_config(text: str, ips: dict[str, str]) -> str:
                 continue
         body = block
         if ip:
-            new_ip = ip
-            body = [
-                re.sub(r"^(\s*HostName(?:\s+|\s*=\s*))\S+", lambda mm: mm.group(1) + new_ip, b, flags=re.I)
-                for b in block
-            ]
+
+            def _sub_hostname(mm: re.Match[str], replacement: str = ip) -> str:
+                return mm.group(1) + replacement
+
+            body = [re.sub(r"^(\s*HostName(?:\s+|\s*=\s*))\S+", _sub_hostname, b, flags=re.I) for b in block]
         has_alias = any(re.match(r"^\s*HostKeyAlias(\s|=)", b, re.I) for b in body)
         if not has_alias:
             body = [*body, "  HostKeyAlias %s" % name]

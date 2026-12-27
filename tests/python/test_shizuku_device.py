@@ -248,3 +248,51 @@ def test_restart_shizuku_if_running_ignores_unanswered_marker():
     assert any("libshizuku.so" in c for c in calls)
     assert not any("lib/arm64" in c or "start.sh" in c for c in calls)
     assert any("getprop ro.product.cpu.abi" in c for c in calls)
+
+
+def test_run_rejects_disallowed_executable_and_shell_true(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(dev.subprocess, "run", lambda *a, **k: pytest.fail("must not execute disallowed argv"))
+    with pytest.raises(ValueError, match="disallowed executable"):
+        dev._run(["sh", "-c", "id"])
+    with pytest.raises(ValueError, match="shell=True"):
+        dev._run(["adb", "devices"], shell=True)
+    with pytest.raises(ValueError, match="NUL"):
+        dev._run(["adb", "devices\x00"])
+    with pytest.raises(ValueError, match="timeout"):
+        dev._run(["/usr/bin/timeout", "30", "sh", "-c", "id"])
+    with pytest.raises(ValueError, match="invalid timeout"):
+        dev._run(["/usr/bin/timeout", "--signal=KILL", "adb", "devices"])
+
+
+def test_run_allows_adb_ssh_and_timeout_wrapped_adb(monkeypatch):
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append((argv, kw.get("shell")))
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(dev.subprocess, "run", fake_run)
+    assert dev._run(["adb", "devices"]) is not None
+    assert dev._run(["ssh", "-o", "BatchMode=yes", "oneui-device", "bash", "-s"]) is not None
+    assert dev._run(["/usr/bin/timeout", "30", "adb", "devices"]) is not None
+    assert all(shell is False for _argv, shell in seen)
+
+
+def test_priv_shell_rejects_option_injected_host_or_target(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(dev.subprocess, "run", lambda *a, **k: pytest.fail("must not execute option-injected target"))
+    shell = dev.PrivShell.__new__(dev.PrivShell)
+    shell.alias = "-oProxyCommand=evil"
+    shell.ssh_host = "-oProxyCommand=evil"
+    shell.target = "-evil"
+    with pytest.raises(ValueError, match="invalid ssh_host"):
+        shell.sh("true")
+
+    shell.ssh_host = None
+    with pytest.raises(ValueError, match="invalid adb target"):
+        shell.sh("true")
+    with pytest.raises(ValueError, match="invalid adb target"):
+        shell.push("/tmp/a", "/sdcard/a")

@@ -591,6 +591,7 @@ def ssh_health(host: str, *, timeout: int = 30) -> dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return {"ssh_echo": "fail"}
@@ -685,6 +686,7 @@ grep -ah '\[agent\]' /sdcard/stayturgid/logs/agent.log 2>/dev/null | grep -v ' S
             capture_output=True,
             text=True,
             timeout=timeout,
+            check=False,
         )
         text, devlog = extract_devlog_lines(r.stdout or "")
         report.update(parse_kv(text))
@@ -722,7 +724,7 @@ def adb_reachable(addrs: list[str], usb_serial: str = "-") -> str | None:
     known ``usb_serial`` must match the endpoint's ro.serialno or it is skipped.
     """
     try:
-        listed = subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=15).stdout
+        listed = subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=15, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         listed = ""
     for addr in addrs:
@@ -731,7 +733,7 @@ def adb_reachable(addrs: list[str], usb_serial: str = "-") -> str | None:
                 return "adb:%s" % addr
             continue
         try:
-            out = subprocess.run([ADB, "connect", addr], capture_output=True, text=True, timeout=15).stdout
+            out = subprocess.run([ADB, "connect", addr], capture_output=True, text=True, timeout=15, check=False).stdout
             if "connected to" in out and _identity_ok(addr, usb_serial):
                 return "adb:%s" % addr
         except (OSError, subprocess.TimeoutExpired):

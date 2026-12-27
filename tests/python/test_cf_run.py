@@ -32,3 +32,21 @@ def test_explicit_host_is_passed_as_override(monkeypatch, capsys) -> None:
     assert cf_run.main(["p7a", "--dry-run"]) == 0
     assert calls == [["p7a"]]
     assert capsys.readouterr().out.strip() == "cf-run targets: p7a"
+
+
+def test_timeout_marks_host_failed_and_continues(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(cf_run, "resolve_hosts", lambda hosts, **_kwargs: ["s24", "hd8"])
+    seen: list[tuple[list[str], bool | None, int | None]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((cmd, kwargs.get("check"), kwargs.get("timeout")))
+        if "s24" in cmd:
+            raise cf_run.subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return cf_run.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cf_run.subprocess, "run", fake_run)
+
+    assert cf_run.main([]) == 1
+    assert len(seen) == 2
+    assert all(check is False and timeout == cf_run.CF_RUN_TIMEOUT_SECONDS for _cmd, check, timeout in seen)
+    assert "timed out" in capsys.readouterr().err

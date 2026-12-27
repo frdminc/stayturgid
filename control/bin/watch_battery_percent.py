@@ -117,6 +117,7 @@ def _adb(serial, *args, timeout=20):
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
 
 
