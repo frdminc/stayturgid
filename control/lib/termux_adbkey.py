@@ -30,6 +30,14 @@ if str(_COLLECTION_UTILS) not in sys.path:
 import secretspec_exec as se
 import termux_run_as as tr
 
+_ANDROID_COMMON_UTILS = (
+    REPO_ROOT / "ansible_collections" / "stayturgid" / "android_common" / "plugins" / "module_utils"
+)
+if str(_ANDROID_COMMON_UTILS) not in sys.path:
+    sys.path.insert(0, str(_ANDROID_COMMON_UTILS))
+
+import adb_resolve as ar
+
 VALUE_PREFIX = "adbkey1"
 VAULT_TIMEOUT_S = 60
 ADB_TIMEOUT_S = 30
@@ -106,6 +114,21 @@ def adb_run_with_input(cmd: list[str], data: str) -> tuple[int, str, str]:
     return done.returncode, done.stdout or "", done.stderr or ""
 
 
+def _check_device_identity(host: str, serial: str, run) -> str | None:
+    """Return a skip reason when ``serial`` cannot be confirmed as ``host``, else None."""
+    row = ar.device_row(host)
+    if not row or not ar.usb_serial_known(row[0]):
+        return "no USB serial for %s in devices.conf" % host
+    reasons: list[str] = []
+    try:
+        ok = ar.endpoint_identity_ok(run, serial, row[0], report=reasons.append)
+    except subprocess.TimeoutExpired:
+        return "timed out reading ro.serialno from %s" % serial
+    if ok:
+        return None
+    return reasons[0] if reasons else "ro.serialno check failed for %s" % serial
+
+
 def read_device_key(serial: str, run=adb_run) -> tuple[str, str] | None:
     """(private, public) text of Termux's adb key over run-as, or None when it has none."""
     private = tr.read_termux_file(run, serial, tr.ADBKEY_PRIVATE)
@@ -117,6 +140,9 @@ def read_device_key(serial: str, run=adb_run) -> tuple[str, str] | None:
 
 def capture(host: str, serial: str, *, run=adb_run) -> str:
     """Store the phone's adb key in the vault once adbd authorises it; one status line."""
+    mismatch = _check_device_identity(host, serial, run)
+    if mismatch is not None:
+        return "capture: skipped (wrong or unidentified device) for %s (%s)" % (host, mismatch)
     name = se.adbkey_secret_name(host)
     state = tr.adbkey_state(run, serial)
     if state != "authorized":
@@ -171,7 +197,13 @@ def restore(host: str, serial: str, *, run=adb_run, run_with_input=adb_run_with_
     Only when the phone has no ``adbkey`` yet: a live key is never replaced. The public
     half is written first and the private half last, atomically, so a private key on the
     phone always comes with its public key.
+
+    Note: ``ro.serialno`` checks guard against accidental DHCP IP reuse / misrouting to
+    the wrong phone, not against a hostile rooted peer spoofing ``ro.serialno``.
     """
+    mismatch = _check_device_identity(host, serial, run)
+    if mismatch is not None:
+        return "restore: skipped (wrong or unidentified device) for %s (%s)" % (host, mismatch)
     name = se.adbkey_secret_name(host)
     stored = vault_get(name)
     if stored is None:
@@ -181,6 +213,11 @@ def restore(host: str, serial: str, *, run=adb_run, run_with_input=adb_run_with_
         return "restore: skipped for %s (run-as com.termux is not available yet)" % host
     if tr.read_termux_file(run, serial, tr.ADBKEY_PRIVATE):
         return "restore: skipped for %s (it already has an adb key; left alone)" % host
+    # Re-check immediately before writing: a slow vault fetch (up to VAULT_TIMEOUT_S)
+    # or wireless reconnect can swap the device answering at serial.
+    mismatch = _check_device_identity(host, serial, run)
+    if mismatch is not None:
+        return "restore: skipped (wrong or unidentified device) for %s (%s)" % (host, mismatch)
     _write_through_run_as(serial, tr.ADBKEY_PUBLIC, "0644", public, run_with_input)
     _write_through_run_as(serial, tr.ADBKEY_PRIVATE, "0600", private, run_with_input)
     written = tr.read_termux_file(run, serial, tr.ADBKEY_PUBLIC)

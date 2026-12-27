@@ -21,7 +21,9 @@
     # old key, so put this phone's own stored key back first (only when it has none;
     # the key lives in the secret vault, see control/lib/termux_adbkey.py). The script
     # reads and writes the key itself: no key passes through Ansible variables or
-    # output, so there is nothing to no_log. A missing vault or backup only warns.
+    # output, so there is nothing to no_log. A missing vault (rc 3), missing backup,
+    # unready run-as, or unidentified device (rc 0) only warns; a hard failure (rc 1,
+    # e.g. mid-write failure) fails the play.
     - name: Restore Termux's own adb key from the vault when the phone has none
       ansible.builtin.command:
         argv:
@@ -34,15 +36,19 @@
       delegate_to: localhost
       register: _termux_adbkey_restore
       changed_when: "'restore: restored' in _termux_adbkey_restore.stdout"
-      failed_when: false
+      failed_when: (_termux_adbkey_restore.rc | default(-1)) not in [0, 3]
       when: not (_ssh_preflight_ok | default(false) | bool)
 
     - name: Report an adb key restore that could not run
       ansible.builtin.debug:
-        msg: "adb key restore skipped on {{ inventory_hostname }}: {{ (_termux_adbkey_restore.stderr | default('', true)) | trim }}"
+        msg: >-
+          adb key restore skipped on {{ inventory_hostname }}:
+          {{ ((_termux_adbkey_restore.stderr | default('', true) | trim) or (_termux_adbkey_restore.stdout | default('', true) | trim)) if (_termux_adbkey_restore.rc | default(-1) != 0) else (_termux_adbkey_restore.stdout | default('', true) | trim) }}
       when:
         - _termux_adbkey_restore is not skipped
-        - _termux_adbkey_restore.rc | default(0) != 0
+        - >-
+          (_termux_adbkey_restore.rc | default(-1) != 0) or
+          ('skipped (wrong or unidentified device)' in (_termux_adbkey_restore.stdout | default('', true)))
 
     - name: Bootstrap Termux authorized_keys and sshd
       stayturgid.termux.termux_ssh_bootstrap:
