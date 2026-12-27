@@ -17,11 +17,11 @@ ROLE = REPO / "ansible_collections/stayturgid/termux/roles/termux_userland"
 
 
 def _defaults() -> dict:
-    return yaml.safe_load((ROLE / "defaults/main.yml").read_text())
+    return yaml.safe_load((ROLE / "defaults/main.yml").read_text(encoding="utf-8"))
 
 
 def _tasks() -> list[dict]:
-    return yaml.safe_load((ROLE / "tasks/ssh_keys.yml").read_text())
+    return yaml.safe_load((ROLE / "tasks/ssh_keys.yml").read_text(encoding="utf-8"))
 
 
 def _by_name(name: str) -> dict:
@@ -58,7 +58,7 @@ def test_personal_keys_are_retired_and_the_fleet_key_is_not():
 
 
 def test_no_glob_of_the_control_node_ssh_directory_remains():
-    text = (ROLE / "tasks/ssh_keys.yml").read_text()
+    text = (ROLE / "tasks/ssh_keys.yml").read_text(encoding="utf-8")
     assert "fileglob" not in text
     assert "/*.pub" not in text
 
