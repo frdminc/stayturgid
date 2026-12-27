@@ -4,7 +4,7 @@ galaxy_info:
   author: stayturgid
   description: Control-node workstation setup (Mac launchd agents, SSH fragment).
   license: MIT
-  min_ansible_version: "2.14"
+  min_ansible_version: "2.16"
   platforms:
     - name: macOS
       versions:
