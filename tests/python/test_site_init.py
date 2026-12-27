@@ -661,3 +661,436 @@ def test_two_isolated_applies_are_byte_identical(tmp_path: Path) -> None:
     assert not comparison.left_only
     assert not comparison.right_only
     assert not comparison.diff_files
+
+
+# --- Hardening: bounded reader, symlink/FIFO/TOCTOU guards, atomic writes ---
+
+
+def test_read_regular_bytes_rejects_symlink_fifo_dir_and_oversize(tmp_path: Path) -> None:
+    real = tmp_path / "real.txt"
+    real.write_bytes(b"ok")
+    assert si._read_regular_bytes(real) == b"ok"
+
+    live_link = tmp_path / "live-link"
+    live_link.symlink_to(real)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si._read_regular_bytes(live_link)
+
+    dangling = tmp_path / "dangling-link"
+    dangling.symlink_to(tmp_path / "missing")
+    with pytest.raises(si.SiteInitError, match="cannot read|symlink"):
+        si._read_regular_bytes(dangling)
+
+    directory = tmp_path / "subdir"
+    directory.mkdir()
+    with pytest.raises(si.SiteInitError, match="directory|regular"):
+        si._read_regular_bytes(directory)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe"
+        os.mkfifo(fifo)
+        with pytest.raises(si.SiteInitError, match="regular"):
+            si._read_regular_bytes(fifo)
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"x" * 16)
+    with pytest.raises(si.SiteInitError, match="exceeds"):
+        si._read_regular_bytes(big, max_bytes=8)
+
+
+def test_read_regular_bytes_closes_fd_when_fstat_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "data.txt"
+    target.write_bytes(b"hello")
+    target_fds: list[int] = []
+    closed_target_fds: list[int] = []
+    real_open = os.open
+    real_fstat = os.fstat
+    real_close = os.close
+
+    def tracking_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if Path(os.fsdecode(path)) == target:
+            target_fds.append(fd)
+        return fd
+
+    def tracking_close(fd: int) -> None:
+        if fd in target_fds:
+            closed_target_fds.append(fd)
+        real_close(fd)
+
+    def boom_fstat(fd: int) -> os.stat_result:
+        if fd in target_fds:
+            raise OSError("fstat boom")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(si.os, "open", tracking_open)
+    monkeypatch.setattr(si.os, "fstat", boom_fstat)
+    monkeypatch.setattr(si.os, "close", tracking_close)
+    with pytest.raises(si.SiteInitError, match="fstat boom"):
+        si._read_regular_bytes(target)
+    assert len(target_fds) == 1
+    assert closed_target_fds == target_fds
+
+
+def test_render_template_and_load_payload_refuse_symlinks(tmp_path: Path) -> None:
+    real_j2 = tmp_path / "sample.j2"
+    real_j2.write_text("{{ site_name }}\n", encoding="utf-8")
+    link_j2 = tmp_path / "link.j2"
+    link_j2.symlink_to(real_j2)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si._render_template(link_j2, {"site_name": "example"})
+
+    real_raw = tmp_path / "raw.yml"
+    real_raw.write_bytes(b"a: 1\n")
+    link_raw = tmp_path / "link.yml"
+    link_raw.symlink_to(real_raw)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si._load_payload(link_raw, {})
+
+
+def test_docs_markdown_refuses_symlink_and_invalid_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    contract_real = tmp_path / "real.md"
+    contract_real.write_text("# Contract\n", encoding="utf-8")
+    contract_link = tmp_path / "SITE-CONTRACT.md"
+    contract_link.symlink_to(contract_real)
+    monkeypatch.setattr(si, "REPO_ROOT", tmp_path)
+    with pytest.raises(si.SiteInitError, match="regular non-symlink"):
+        si._docs_markdown()
+
+    contract_link.unlink()
+    contract_link.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(si.SiteInitError, match="valid UTF-8"):
+        si._docs_markdown()
+
+
+def test_build_plan_refuses_symlink_fifo_oversize_and_symlinked_subdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+
+    # Live symlink target
+    dest_live = tmp_path / "dest-live"
+    dest_live.mkdir()
+    (dest_live / "README.md").symlink_to(outside)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.build_plan("example", dir_path=str(dest_live), product_root=ROOT, env={})
+
+    # Dangling symlink target
+    dest_dangling = tmp_path / "dest-dangling"
+    dest_dangling.mkdir()
+    (dest_dangling / "README.md").symlink_to(tmp_path / "missing-target")
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.build_plan("example", dir_path=str(dest_dangling), product_root=ROOT, env={})
+
+    # Symlinked intermediate directory inside destination (non-mapped docs/ hits build_plan directly)
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    dest_sub = tmp_path / "dest-sub"
+    dest_sub.mkdir()
+    (dest_sub / "docs").symlink_to(outside_dir)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.build_plan("example", dir_path=str(dest_sub), product_root=ROOT, env={})
+
+    # Symlinked mapped inventory/ directory is also rejected (site-map escape check)
+    dest_inv = tmp_path / "dest-inv"
+    dest_inv.mkdir()
+    (dest_inv / "inventory").symlink_to(outside_dir)
+    with pytest.raises(si.SiteInitError, match="escapes|symlink"):
+        si.build_plan("example", dir_path=str(dest_inv), product_root=ROOT, env={})
+
+    # FIFO existing target
+    if hasattr(os, "mkfifo"):
+        dest_fifo = tmp_path / "dest-fifo"
+        dest_fifo.mkdir()
+        os.mkfifo(dest_fifo / "README.md")
+        with pytest.raises(si.SiteInitError, match="regular"):
+            si.build_plan("example", dir_path=str(dest_fifo), product_root=ROOT, env={})
+
+    # Oversize existing target (via small cap)
+    dest_big = tmp_path / "dest-big"
+    dest_big.mkdir()
+    (dest_big / "README.md").write_bytes(b"x" * 64)
+    real_reader = si._read_regular_bytes
+
+    def capped_reader(
+        path: Path | str,
+        *,
+        max_bytes: int = 16,
+        label: str = "file",
+        dir_fd: int | None = None,
+        display_path: Path | None = None,
+    ) -> bytes:
+        effective = 16 if label == "destination file" else max_bytes
+        return real_reader(path, max_bytes=effective, label=label, dir_fd=dir_fd, display_path=display_path)
+
+    monkeypatch.setattr(si, "_read_regular_bytes", capped_reader)
+    with pytest.raises(si.SiteInitError, match="exceeds"):
+        si.build_plan("example", dir_path=str(dest_big), product_root=ROOT, env={})
+
+
+def test_apply_plan_refuses_symlinked_ancestors_and_parent_before_mkdir(tmp_path: Path) -> None:
+    real_root = tmp_path / "real-root"
+    real_root.mkdir()
+    link_root = tmp_path / "link-root"
+    link_root.symlink_to(real_root)
+
+    # Symlinked ancestor on plan.destination
+    dest_under_link = link_root / "new-site"
+    plan = si.InitPlan(
+        site_name="example",
+        destination=dest_under_link,
+        product_root=ROOT,
+        files=(si.PlannedFile(relative_path="docs/.gitkeep", content=b"\n", action="create"),),
+    )
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.apply_plan(plan)
+    assert not (real_root / "new-site").exists()
+
+    # Symlinked destination leaf
+    link_dest = tmp_path / "link-dest"
+    link_dest.symlink_to(real_root)
+    plan_leaf = si.InitPlan(
+        site_name="example",
+        destination=link_dest,
+        product_root=ROOT,
+        files=(si.PlannedFile(relative_path="README.md", content=b"hi\n", action="create"),),
+    )
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.apply_plan(plan_leaf)
+    assert not (real_root / "README.md").exists()
+
+    # Symlinked intermediate parent directory
+    dest = tmp_path / "site-parent-link"
+    dest.mkdir()
+    (dest / "inventory").symlink_to(real_root)
+    plan_parent = si.InitPlan(
+        site_name="example",
+        destination=dest,
+        product_root=ROOT,
+        files=(si.PlannedFile(relative_path="inventory/group_vars/.gitkeep", content=b"\n", action="create"),),
+    )
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.apply_plan(plan_parent)
+    assert not (real_root / "group_vars").exists()
+
+
+def test_apply_plan_toctou_guards(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched\n", encoding="utf-8")
+
+    # Target turned into symlink after build_plan()
+    dest_sym = tmp_path / "toctou-sym"
+    plan_sym = si.build_plan("example", dir_path=str(dest_sym), product_root=ROOT, env={})
+    dest_sym.mkdir()
+    (dest_sym / "README.md").symlink_to(outside)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.apply_plan(plan_sym)
+    assert outside.read_text(encoding="utf-8") == "untouched\n"
+    assert not (dest_sym / "ansible.cfg").exists()
+
+    # Target turned into directory after build_plan()
+    dest_dir = tmp_path / "toctou-dir"
+    plan_dir = si.build_plan("example", dir_path=str(dest_dir), product_root=ROOT, env={})
+    (dest_dir / "README.md").mkdir(parents=True)
+    with pytest.raises(si.SiteInitError, match="directory"):
+        si.apply_plan(plan_dir)
+    assert not (dest_dir / "ansible.cfg").exists()
+
+    # Create target materialized with user content after build_plan()
+    dest_user = tmp_path / "toctou-user"
+    plan_user = si.build_plan("example", dir_path=str(dest_user), product_root=ROOT, env={})
+    dest_user.mkdir()
+    (dest_user / "README.md").write_text("operator-owned\n", encoding="utf-8")
+    with pytest.raises(si.SiteInitError) as exc_info:
+        si.apply_plan(plan_user)
+    assert exc_info.value.exit_code == si.EXIT_WOULD_OVERWRITE
+    assert (dest_user / "README.md").read_text(encoding="utf-8") == "operator-owned\n"
+    assert not (dest_user / "ansible.cfg").exists()
+
+    # Skip target modified after build_plan()
+    dest_skip = tmp_path / "toctou-skip"
+    assert _run_api(sitename="example", dir_path=str(dest_skip), mode="apply")[0] == si.EXIT_OK
+    plan_skip = si.build_plan("example", dir_path=str(dest_skip), product_root=ROOT, env={})
+    (dest_skip / "README.md").write_text("modified-after-plan\n", encoding="utf-8")
+    with pytest.raises(si.SiteInitError) as skip_exc:
+        si.apply_plan(plan_skip)
+    assert skip_exc.value.exit_code == si.EXIT_WOULD_OVERWRITE
+    assert (dest_skip / "README.md").read_text(encoding="utf-8") == "modified-after-plan\n"
+
+
+def test_apply_plan_atomic_write_fsync_replace_and_base_exception_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dest = tmp_path / "atomic-dest"
+    dest.mkdir()
+    fsync_calls: list[int] = []
+    replace_calls: list[tuple[int | None, int | None]] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def tracking_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    def tracking_replace(
+        src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        replace_calls.append((src_dir_fd, dst_dir_fd))
+        real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(si.os, "fsync", tracking_fsync)
+    monkeypatch.setattr(si.os, "replace", tracking_replace)
+
+    plan = si.InitPlan(
+        site_name="example",
+        destination=dest,
+        product_root=ROOT,
+        files=(si.PlannedFile(relative_path="README.md", content=b"atomic\n", action="create"),),
+    )
+    si.apply_plan(plan)
+    assert (dest / "README.md").read_bytes() == b"atomic\n"
+    assert len(fsync_calls) == 2
+    assert len(replace_calls) == 1
+    assert replace_calls[0][0] is not None
+    assert replace_calls[0][0] == replace_calls[0][1]
+    assert list(dest.iterdir()) == [dest / "README.md"]
+
+    # BaseException during os.replace cleans up temp file via dir_fd
+    def interrupt_replace(
+        _src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        _dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        raise KeyboardInterrupt("boom")
+
+    monkeypatch.setattr(si.os, "replace", interrupt_replace)
+    plan2 = si.InitPlan(
+        site_name="example",
+        destination=dest,
+        product_root=ROOT,
+        files=(si.PlannedFile(relative_path="second.txt", content=b"data\n", action="create"),),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        si.apply_plan(plan2)
+    assert not (dest / "second.txt").exists()
+    assert list(dest.iterdir()) == [dest / "README.md"]
+
+    # Concurrent user file materializing between fsync and replace leaves user file and cleans temp
+    user_target = dest / "third.txt"
+
+    def race_fsync(fd: int) -> None:
+        real_fsync(fd)
+        if not user_target.exists():
+            user_target.write_text("concurrent-user\n", encoding="utf-8")
+
+    monkeypatch.setattr(si.os, "fsync", race_fsync)
+    monkeypatch.setattr(si.os, "replace", real_replace)
+    plan3 = si.InitPlan(
+        site_name="example",
+        destination=dest,
+        product_root=ROOT,
+        files=(si.PlannedFile(relative_path="third.txt", content=b"scaffold\n", action="create"),),
+    )
+    with pytest.raises(si.SiteInitError) as race_exc:
+        si.apply_plan(plan3)
+    assert race_exc.value.exit_code == si.EXIT_WOULD_OVERWRITE
+    assert user_target.read_text(encoding="utf-8") == "concurrent-user\n"
+    assert sorted(p.name for p in dest.iterdir()) == ["README.md", "third.txt"]
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["example\x00", "example\n", "example\x1b[31m", "example\u200b", "example\ud800", "example\u2028", "example\u2029"],
+)
+def test_input_validation_rejects_nul_and_unsafe_unicode(bad_value: str, tmp_path: Path) -> None:
+    with pytest.raises(si.SiteInitError):
+        si.validate_site_name(bad_value)
+    with pytest.raises(si.SiteInitError):
+        si.resolve_destination("example", dir_path=bad_value, product_root=ROOT, env={})
+    with pytest.raises(si.SiteInitError):
+        si.build_plan("example", dir_path=str(tmp_path / "dest"), map_path=bad_value, product_root=ROOT, env={})
+    with pytest.raises(si.SiteInitError):
+        si._validate_relative_path(bad_value)
+    with pytest.raises(si.SiteInitError):
+        si._merge_assignments(sitename="example", dir_path="", map_path="", mode="dry-run", assignments=[bad_value])
+
+
+@pytest.mark.parametrize("bad_rel", ["", ".", "./a", "a//b", "a/", "/abs/path", "../escape", "a/../b", "a\\b"])
+def test_validate_relative_path_rejects_traversal_and_absolute(bad_rel: str) -> None:
+    with pytest.raises(si.SiteInitError):
+        si._validate_relative_path(bad_rel)
+
+
+def test_traversal_symlink_dir_and_symlink_loop_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(si.SiteInitError, match="traversal|\\.\\."):
+        si.resolve_destination("example", dir_path="relative/../escape", product_root=ROOT, env={})
+    with pytest.raises(si.SiteInitError, match="traversal|\\.\\."):
+        si.build_plan("example", dir_path=str(tmp_path / "dest"), map_path="dir/../map.yml", product_root=ROOT, env={})
+    with pytest.raises(si.SiteInitError, match="traversal|\\.\\."):
+        si._merge_assignments(
+            sitename="example",
+            dir_path="",
+            map_path="",
+            mode="dry-run",
+            assignments=["dir=a/../b"],
+        )
+
+    real_dir = tmp_path / "real-site"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link-site"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(si.SiteInitError, match="symlink"):
+        si.resolve_destination("example", dir_path=str(link_dir), product_root=ROOT, env={})
+
+    def loop_resolve(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError("Symlink loop from test")
+
+    monkeypatch.setattr(Path, "resolve", loop_resolve)
+    with pytest.raises(si.SiteInitError, match="Symlink loop"):
+        si.resolve_destination("example", dir_path=str(tmp_path / "loop"), product_root=ROOT, env={})
+
+
+def test_main_sanitizes_ansi_and_handles_interrupt_and_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def ansi_error(**_kwargs: object) -> int:
+        raise si.SiteInitError("\x1b]0;title\x07\x1b]1;st\x1b\\\x1b[31mboom\x1b[0m\u202e\ud800\u2028\u2029\x00\n")
+
+    monkeypatch.setattr(si, "run_site_init", ansi_error)
+    assert si.main(["--sitename", "example", "--mode", "dry-run"]) == si.EXIT_PRECONDITION
+    captured = capsys.readouterr()
+    assert captured.err == "error: boom\n"
+
+    def interrupt(**_kwargs: object) -> int:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(si, "run_site_init", interrupt)
+    assert si.main(["--sitename", "example", "--mode", "dry-run"]) == 130
+    assert "interrupted" in capsys.readouterr().err
+
+    for exc in (OSError("\x1b[33mio\x1b[0m"), ValueError("bad"), OverflowError("huge"), RecursionError("deep")):
+
+        def raise_exc(error: BaseException = exc, **_kwargs: object) -> int:
+            raise error
+
+        monkeypatch.setattr(si, "run_site_init", raise_exc)
+        assert si.main(["--sitename", "example", "--mode", "dry-run"]) == si.EXIT_PRECONDITION
+        err_out = capsys.readouterr().err
+        assert "\x1b" not in err_out
+        assert err_out.startswith("error: ")
