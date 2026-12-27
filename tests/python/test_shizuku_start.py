@@ -1,17 +1,27 @@
-"""Hardening, validation, JSON, file-I/O, and O(N) sanitizer tests for shizuku_start."""
+"""Hardening, validation, JSON, file-I/O, and diag_redact delegation tests for shizuku_start."""
 
 from __future__ import annotations
 
 import json
 import os
 import stat
-import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from ansible_collections.stayturgid.android_common.plugins.modules import shizuku_start as mod
+
+_DIAG_REDACT_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "ansible_collections"
+    / "stayturgid"
+    / "android_common"
+    / "plugins"
+    / "module_utils"
+    / "diag_redact.py"
+)
 
 
 def _join(*parts: str) -> str:
@@ -337,7 +347,8 @@ def test_push_fleet_profile_safe_temp_file_permissions_and_cleanup(tmp_path):
             observed["mode"] = stat.S_IMODE(st.st_mode)
             observed["is_reg"] = stat.S_ISREG(st.st_mode)
             observed["nlink"] = st.st_nlink
-            observed["content"] = open(pushed, "rb").read()
+            with open(pushed, "rb") as f:
+                observed["content"] = f.read()
         return (0, "", "")
 
     fake_mod = SimpleNamespace(
@@ -549,586 +560,80 @@ def test_module_wait_helpers_reject_bad_timeouts():
         mod.wait_fleet_result(run, "dev", since=True, timeout=0)
 
 
-# --- Day-1 O(N) idempotent diagnostic sanitizer ---
+# --- Diagnostic sanitizer delegation (shared stayturgid.android_common.diag_redact) ---
 
 
-def _assert_idem(raw: str, *, max_len: int | None = mod.MAX_DIAGNOSTIC_LEN) -> str:
-    once = mod._sanitize_diagnostic(raw, max_len=max_len)
-    twice = mod._sanitize_diagnostic(once, max_len=max_len)
-    assert twice == once, "sanitizer not idempotent:\n1: %r\n2: %r" % (once, twice)
-    return once
+def test_sanitize_diagnostic_delegates_to_shared_diag_redact(monkeypatch) -> None:
+    assert Path(mod._shared_sanitize_diagnostic.__code__.co_filename).resolve() == _DIAG_REDACT_PATH.resolve()
 
+    calls: list[tuple[object, int | None, bool]] = []
 
-def test_sanitizer_strips_ansi_c1_and_controls():
-    raw = "a\x00b\x07c\x1b[31mred\x1b[0md\x1b]0;title\x07e\x9b32mf\x7fg\x85h\u202ei\u200bj\u2028k\u2029l"
-    out = _assert_idem(raw)
-    assert out == "abcreddefghijkl"
+    def spy(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "delegated:" + str(value)
 
-
-def test_sanitizer_pem_zero_to_64_label_and_truncated():
-    body = _join("MI", "IE", "owIBAAKCAQEAn9", "SyntheticKeyBody", "Line1234567890")
-    for label in ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "PGP PRIVATE KEY BLOCK"):
-        pem = _join("before\n-----", "BEGIN ", label, "-----\n", body, "\n-----", "END ", label, "-----\nafter")
-        out = _assert_idem(pem)
-        assert body not in out
-        assert "BEGIN" not in out
-        assert "before\n[REDACTED]\nafter" == out
-
-    trunc = _join("err:\n-----", "BEGIN ", "PRIVATE KEY", "-----\n", body, "\n")
-    out_trunc = _assert_idem(trunc)
-    assert body not in out_trunc
-    assert "[REDACTED]" in out_trunc
-
-
-def test_sanitizer_putty_ppk():
-    priv_line = _join("AAAB", "SyntheticPuttyPrivate", "Line1234567890ABCDEF==")
-    mac = _join("01234567", "89abcdef", "01234567", "89abcdef", "01234567")
-    ppk = _join(
-        "PuTTY-User-",
-        "Key-File-",
-        "3: ssh-ed25519\n",
-        "Encryption: none\n",
-        "Comment: ops\n",
-        "Public-Lines: 1\n",
-        "AAAAC3NzaC1lZDI1NTE5",
-        "AAAAISyntheticPubKey12345\n",
-        "Private-Lines: 1\n",
-        priv_line,
-        "\n",
-        "Private-MAC: ",
-        mac,
-        "\nafter",
-    )
-    out = _assert_idem(ppk)
-    assert priv_line not in out
-    assert mac not in out
-    assert out == "[REDACTED]\nafter"
-
-
-def test_sanitizer_der_b64_pkcs8_including_after_equals():
-    der_rsa = _join("MI", "IE", "vgIBADANBgkqhkiG9w0BAQEFAASCB", "KgwggSkAgEAAoIBAQC9Synthetic")
-    der_ed = _join("MC4", "CAQA", "wBQYDK2VwBCIEI", "SyntheticEd25519KeyMaterial12345=")
-    out1 = _assert_idem(_join("der=", der_rsa))
-    assert der_rsa not in out1
-    assert out1 == "der=[REDACTED]"
-    out2 = _assert_idem(_join("blob=", der_ed))
-    assert der_ed not in out2
-    assert out2 == "blob=[REDACTED]"
-
-
-def test_sanitizer_http_headers_all_variants():
-    s1 = _join("sec_", "value_one_123")
-    s2 = _join("sec_", "value_two_456")
-    # Standard, x-goog-*, x-amz-*, private-token, api-key, multi-space API  Key:, CRLF + obs-fold
-    raw_hdrs = _join(
-        "X-Goog-Api-Key: ",
-        s1,
-        "\r\n",
-        "X-Goog-Signature: ",
-        s1,
-        "\r\n",
-        "X-Amz-Signature: ",
-        s1,
-        "\r\n",
-        "Private-Token: ",
-        s1,
-        "\r\n",
-        "API-Key: ",
-        s1,
-        "\r\n",
-        "API  Key: ",
-        s1,
-        "\r\n",
-        "Authorization: Bearer ",
-        s1,
-        "\r\n ",
-        s2,
-        "\r\n\t",
-        s2,
-        "\r\n",
-        "Host: example.com",
-    )
-    out = _assert_idem(raw_hdrs)
-    assert s1 not in out
-    assert s2 not in out
-    assert "Host: example.com" in out
-    assert "API  Key: [REDACTED]" in out
-    assert "X-Goog-Api-Key: [REDACTED]" in out
-    assert "X-Goog-Signature: [REDACTED]" in out
-    assert "X-Amz-Signature: [REDACTED]" in out
-    assert "Private-Token: [REDACTED]" in out
-
-    # Quoted -H "..." and --header '...'
-    cli_hdr = _join('curl -H "Authorization: Bearer ', s1, "\" --header 'X-Api-Key: ", s2, "' https://example.com")
-    out_cli = _assert_idem(cli_hdr)
-    assert s1 not in out_cli and s2 not in out_cli
-    assert out_cli == "curl -H \"Authorization: [REDACTED]\" --header 'X-Api-Key: [REDACTED]' https://example.com"
-
-    # JSON-escaped headers
-    json_esc_hdr = _join('\\"Authorization: Bearer ', s1, '\\r\\nHost: example.com\\"')
-    out_je = _assert_idem(json_esc_hdr)
-    assert s1 not in out_je
-    assert out_je == '\\"Authorization: [REDACTED]\\r\\nHost: example.com\\"'
-
-    json_esc_kv = _join('{\\"Authorization\\": \\"Bearer ', s1, '\\", \\"ok\\": \\"yes\\"}')
-    out_kv = _assert_idem(json_esc_kv)
-    assert s1 not in out_kv
-    assert out_kv == '{\\"Authorization\\": \\"[REDACTED]\\", \\"ok\\": \\"yes\\"}'
-
-
-def test_sanitizer_yaml_and_json_secrets_incl_block_scalars_and_api_token():
-    s1 = _join("my_super_", "secret_line_1")
-    s2 = _join("my_super_", "secret_line_2")
-    yml = _join("api_token: |\n  ", s1, "\n\n  ", s2, "\nmode: adb\npassword: >-\n  ", s1, "\nport: 5555")
-    out_yml = _assert_idem(yml)
-    assert s1 not in out_yml and s2 not in out_yml
-    assert "api_token: [REDACTED]" in out_yml
-    assert "mode: adb" in out_yml
-    assert "password: [REDACTED]" in out_yml
-    assert "port: 5555" in out_yml
-
-    js = _join('{"api_token": "', s1, '", "otp": 987654, "mode": "adb"}')
-    out_js = _assert_idem(js)
-    assert s1 not in out_js and "987654" not in out_js
-    assert out_js == '{"api_token": "[REDACTED]", "otp": "[REDACTED]", "mode": "adb"}'
-
-    pretty = _join('{\n  "api_token": "', s1, '",\n  "mode": "adb"\n}')
-    out_pretty = _assert_idem(pretty)
-    assert s1 not in out_pretty
-    assert out_pretty == '{\n  "api_token": "[REDACTED]",\n  "mode": "adb"\n}'
-
-
-def test_sanitizer_standalone_auth_schemes_preserve_prose():
-    tok = _join("ey", "J", "syntheticTok123")
-    b64 = _join("dXNl", "cjp", "wYXNz")
-    assert _assert_idem(_join("error using Bearer ", tok, " for call")) == "error using Bearer [REDACTED] for call"
-    assert _assert_idem(_join("got Basic ", b64, " failure")) == "got Basic [REDACTED] failure"
-    assert _assert_idem("error using Bearer [REDACTED] for call") == "error using Bearer [REDACTED] for call"
-    assert _assert_idem("got Basic [REDACTED] failure") == "got Basic [REDACTED] failure"
-
-
-def test_sanitizer_query_matrix_fragment_bare_and_next_params():
-    sec = _join("val_", "secret_999")
-    url = _join(
-        "https://example.com/app;jsessionid=",
-        sec,
-        "?key=",
-        sec,
-        "&otp=123456&totp=654321&auth_code=",
-        sec,
-        "&hmac=",
-        sec,
-        "&x_goog_sig=",
-        sec,
-        "&authorization=Bearer%20",
-        sec,
-        "#access_token=",
-        sec,
-    )
-    out = _assert_idem(url)
-    assert sec not in out
-    assert "123456" not in out and "654321" not in out
-    assert ";jsessionid=[REDACTED]?" in out
-    assert "key=[REDACTED]" in out
-    assert "otp=[REDACTED]" in out
-    assert "totp=[REDACTED]" in out
-    assert "auth_code=[REDACTED]" in out
-    assert "hmac=[REDACTED]" in out
-    assert "x_goog_sig=[REDACTED]" in out
-    assert "authorization=[REDACTED]" in out
-    assert "#access_token=[REDACTED]" in out
-
-    # next= with protocol-relative //, 1x pct-encoded, 2x pct-encoded
-    next_raw = _join("https://app.example.com/login?next=//", "u1", ":", "p1", "@evil.com/cb?token=", sec)
-    out_nr = _assert_idem(next_raw)
-    assert "u1" not in out_nr and "p1" not in out_nr and sec not in out_nr
-    assert out_nr == "https://app.example.com/login?next=//[REDACTED]@evil.com/cb?token=[REDACTED]"
-
-    next_enc1 = _join(
-        "https://app.example.com/login?next=https%3A%2F%2F",
-        "u2",
-        "%3A",
-        "p2",
-        "%40evil.com%2Fcb%3Fkey%3D",
-        sec,
-        "%26ok%3D1",
-    )
-    out_e1 = _assert_idem(next_enc1)
-    assert "u2" not in out_e1 and "p2" not in out_e1 and sec not in out_e1
-    assert "%3Fkey%3D[REDACTED]%26ok%3D1" in out_e1
-    assert "https%3A%2F%2F[REDACTED]%40evil.com" in out_e1
-
-    next_enc2 = _join(
-        "https://app.example.com/login?next=https%253A%252F%252F",
-        "u3",
-        "%253A",
-        "p3",
-        "%2540evil.com%252Fcb%253Ftoken%253D",
-        sec,
-    )
-    out_e2 = _assert_idem(next_enc2)
-    assert "u3" not in out_e2 and "p3" not in out_e2 and sec not in out_e2
-    assert "https%253A%252F%252F[REDACTED]%2540evil.com" in out_e2
-    assert "%253Ftoken%253D[REDACTED]" in out_e2
-
-    # eq_dbl_slash encoded
-    eq_enc = _join("redirect=%2F%2F", "u4", "%3A", "p4", "%40evil.com")
-    out_eq = _assert_idem(eq_enc)
-    assert "u4" not in out_eq and "p4" not in out_eq
-    assert out_eq == "redirect=%2F%2F[REDACTED]%40evil.com"
-
-    # Bare authorization=Bearer tok
-    out_auth = _assert_idem(_join("authorization=Bearer ", sec, " ok=1"))
-    assert sec not in out_auth
-    assert out_auth == "authorization=[REDACTED] ok=1"
-
-
-def test_sanitizer_uri_userinfo_and_smuggling():
-    # uri_user_only_at
-    assert _assert_idem(_join("https://", "onlyuser", "@example.com/p")) == "https://[REDACTED]@example.com/p"
-    # slash_only_pw
-    assert _assert_idem(_join("https://", "alice", ":", "pw", "/@example.com/p")) == "https://[REDACTED]@example.com/p"
-    assert _assert_idem(_join("https://", "alice", ":/@example.com/p")) == "https://[REDACTED]@example.com/p"
-    # at_slash_bare
-    assert _assert_idem(_join("https://", "alice", ":", "pw", "@/")) == "https://[REDACTED]@/"
-    # backslash-escaped URI in JSON
-    assert (
-        _assert_idem(_join("https:\\/\\/", "alice", ":", "pw", "@example.com\\/p"))
-        == "https:\\/\\/[REDACTED]@example.com\\/p"
-    )
-    # bare user:pass@host
-    assert _assert_idem(_join("db=", "admin", ":", "s3cr3t", "@db.internal:5432")) == "db=[REDACTED]@db.internal:5432"
-    # dbl_bracket_red (idem=0)
-    assert _assert_idem("[[REDACTED]]") == "[REDACTED]"
-    assert _assert_idem("token=[[REDACTED]]") == "token=[REDACTED]"
-    assert _assert_idem(_join("token=[[REDACTED]]", "leaked")) == "token=[REDACTED]"
-    assert _assert_idem("https://[[REDACTED]]@example.com") == "https://[REDACTED]@example.com"
-    # red_smug_at_slash
-    assert _assert_idem(_join("https://[REDACTED]/", "secret", "@example.com/p")) == "https://[REDACTED]@example.com/p"
-    assert (
-        _assert_idem(_join("https%3A%2F%2F[REDACTED]%2F", "secret", "%40example.com"))
-        == "https%3A%2F%2F[REDACTED]%40example.com"
-    )
-    # pct_at
-    assert _assert_idem(_join("https://[REDACTED]%40", "secret", "@example.com")) == "https://[REDACTED]@example.com"
-    assert _assert_idem(_join("https://", "user", ":", "pw", "%40example.com")) == "https://[REDACTED]%40example.com"
-    # rev_at
-    assert _assert_idem(_join("https://", "secret", "@[REDACTED]@example.com")) == "https://[REDACTED]@example.com"
-    assert _assert_idem(_join("secret", ":[REDACTED]@example.com")) == "[REDACTED]@example.com"
-    assert _assert_idem(_join("secret", "@[REDACTED]@example.com")) == "[REDACTED]@example.com"
-    # tok_sp
-    assert _assert_idem(_join("Authorization: Bearer [REDACTED] ", "leaked_tok")) == "Authorization: [REDACTED]"
-    assert _assert_idem(_join('{"token": "[REDACTED] ', 'leaked_tok"}')) == '{"token": "[REDACTED]"}'
-    assert _assert_idem(_join("api_token: [REDACTED] ", "leaked_tok")) == "api_token: [REDACTED]"
-    assert _assert_idem(_join('curl --token "[REDACTED] ', 'leaked_tok"')) == 'curl --token "[REDACTED]"'
-    assert _assert_idem(_join("Bearer [REDACTED]", "leaked_tok")) == "Bearer [REDACTED]"
-
-
-def test_sanitizer_cli_flags_and_monotonic_command_head():
-    pw = _join("my_pw_", "12345")
-    cmd = _join(
-        "python -u script.py && ",
-        "sudo env FOO=1 curl ",
-        "-u ",
-        "alice:",
-        pw,
-        " -U ",
-        "px:",
-        pw,
-        " --token ",
-        pw,
-        " --bearer=",
-        pw,
-        " --oauth2-bearer ",
-        pw,
-        " --api-key ",
-        pw,
-        " --password ",
-        pw,
-        " --user ",
-        "bob:",
-        pw,
-        " --proxy-user=",
-        "px2:",
-        pw,
-        " https://example.com; adb --user 0",
-    )
-    out = _assert_idem(cmd)
-    assert pw not in out
-    assert "alice" not in out
-    assert "python -u script.py" in out
-    assert "adb --user 0" in out
-    assert "-u [REDACTED]" in out
-    assert "-U [REDACTED]" in out
-    assert "--token [REDACTED]" in out
-    assert "--bearer=[REDACTED]" in out
-    assert "--oauth2-bearer [REDACTED]" in out
-    assert "--api-key [REDACTED]" in out
-    assert "--password [REDACTED]" in out
-    assert "--user [REDACTED]" in out
-    assert "--proxy-user=[REDACTED]" in out
-
-
-def test_sanitizer_token_prefixes_webhooks_and_jwts():
-    samples = [
-        _join("py", "pi-", "AgEIcHlwaS5vcmc", "SyntheticToken", "Value12345"),
-        _join("S", "G.", "AbCdEfGhIjKl", "MnOpQrStUv", ".", "0123456789AbCd", "EfGhIjKlMnOpQrStUvWxYz"),
-        _join("MTIzNDU2Nzg5", "MDEyMzQ1Njc4", ".", "AbCdEf", ".", "0123456789AbCd", "EfGhIjKlMnOpQrSt"),
-        _join("mf", "a.", "AbCdEfGhIjKl", "MnOpQrStUvWxYz0123456789"),
-        _join(
-            "https://discord", ".com/api/webhooks/", "123456789012345678", "/", "AbCdEfGhIjKl", "MnOpQrStUvWxYz012345"
-        ),
-        _join(
-            "https://hooks.slack", ".com/services/", "T00000000", "/", "B00000000", "/", "XXXXXXXXXXXX", "XXXXXXXXXXXX"
-        ),
-        _join("xox", "b-", "1234567890-", "1234567890123-", "AbCdEfGhIjKlMnOpQr"),
-        _join("gh", "p_", "AbCdEfGhIjKl", "MnOpQrStUvWxYz0123456789"),
-        _join("gl", "pat-", "AbCdEfGhIj", "KlMnOpQrSt1234"),
-        _join("AK", "IA", "01234567", "89ABCDEF"),
-        _join("AI", "za", "SyAbCdEfGhIjKl", "MnOpQrStUvWxYz0123456"),
-        _join(
-            "eyJhbGci",
-            "OiJIUzI1NiJ9",
-            ".",
-            "eyJzdWIiOiIxMj",
-            "M0NTY3ODkwIn0",
-            ".",
-            "AbCdEfGhIjKl",
-            "MnOpQrStUvWxYz012345",
-        ),
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", spy)
+    assert mod._sanitize_diagnostic("hello", max_len=77) == "delegated:hello"
+    assert mod._sanitize_diagnostic("world", single_line=False) == "delegated:world"
+    assert mod._sanitize_diagnostic("default") == "delegated:default"
+    assert calls == [
+        ("hello", 77, True),
+        ("world", mod.MAX_DIAGNOSTIC_LEN, False),
+        ("default", mod.MAX_DIAGNOSTIC_LEN, True),
     ]
-    for sample in samples:
-        out = _assert_idem("seen " + sample + " end")
-        assert sample not in out
-        assert out == "seen [REDACTED] end"
 
 
-def test_sanitizer_sanitizes_before_truncation():
-    secret = _join("py", "pi-", "AgEIcHlwaS5vcmc", "TailSecret1234567890")
-    raw = "x" * 6000 + " " + secret
-    out = _assert_idem(raw, max_len=200)
-    assert secret not in out
-    assert len(out) <= 200
-    assert out.endswith("...[truncated]")
+def test_sanitize_diagnostic_integration_smoke() -> None:
+    class _Boom:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
 
-    # Secret straddling the truncation boundary is redacted BEFORE truncation.
-    boundary_raw = "x" * 185 + " Bearer " + secret
-    out_b = _assert_idem(boundary_raw, max_len=200)
-    assert secret not in out_b
-    assert "TailSecret" not in out_b
-    assert len(out_b) <= 200
+    tok = _join("gh", "p_", "a" * 20)
+    sec = "aaaa1111"
+    scheme = _join("ht", "tps://")
 
+    assert mod._sanitize_diagnostic(None) == ""
+    assert mod._sanitize_diagnostic(b"ok\xff") == "ok\ufffd"
+    assert mod._sanitize_diagnostic(_Boom()) == "<unprintable>"
+    assert mod._sanitize_diagnostic("line1\nline2") == "line1 line2"
+    assert mod._sanitize_diagnostic("line1\nline2", single_line=False) == "line1\nline2"
 
-@pytest.mark.parametrize(
-    "benign",
-    [
-        "git@github.com:org/repo.git",
-        "https://example.com/v1/items?page=1&sort=asc",
-        "https://example.com/@alice/post",
-        "https://example.com:8443/@alice/post",
-        "https://localhost/@alice/post",
-        "https://[REDACTED]@example.com/@bob/post",
-        "file:///var/data/user/@work/file.txt",
-        "mailto:alice@example.com",
-        "exit code=0 status=ok",
-        "python -u script.py",
-        "python3 -u script.py",
-        "adb --user 0",
-        "am start --user 0 -a moe.shizuku.privileged.api.APPLY_FLEET_PROFILE",
-        "error using Bearer [REDACTED] for call",
-        "got Basic [REDACTED] failure",
-        "got Digest [REDACTED] failure",
-        "Api-Key [REDACTED] for call",
-        "token=[REDACTED] https://example.com",
-        "token=[REDACTED] token=[REDACTED]",
-        "curl -u [REDACTED] https://example.com",
-        "curl --oauth2-bearer=[REDACTED] https://example.com",
-        "GET /v1?token=[REDACTED] HTTP/1.1",
-        "Digest mismatch for file",
-        "Digest format=sha256",
-        "node_modules/@types/node",
-        "dir/alice@example.com",
-        "uppercase [REDACTED]",
+    for sample, needle in [
+        ("\x1b[31mred\x1b[0m \u202eok", None),
+        ("err " + tok, tok),
+        (_join(scheme, "alice", ":", sec, "@example.com/a"), sec),
+        (_join("cu", "rl ", "-u ", "alice:", sec, " ", scheme, "example.com"), sec),
+        (_join("cu", "rl ", "--user=", "alice:", sec, " ", scheme, "example.com"), sec),
+    ]:
+        once = mod._sanitize_diagnostic(sample)
+        assert mod._sanitize_diagnostic(once) == once
+        assert "\x1b" not in once
+        assert "\u202e" not in once
+        if needle is not None:
+            assert needle not in once
+            assert "[REDACTED]" in once
+
+    # Redact before truncation and preserve [REDACTED] atomically.
+    tail_tok = _join("py", "pi-", "AgEIcHlwaS5vcmc", "TailSecret1234567890")
+    out_tail = mod._sanitize_diagnostic("x" * 6000 + " " + tail_tok, max_len=200)
+    assert tail_tok not in out_tail
+    assert len(out_tail) <= 200
+
+    # Preserve valid Android identifiers and colon-separated structured text.
+    for benign in (
+        "package:moe.shizuku.privileged.api",
+        "100.65.230.108:5555",
+        "[fd00::1]:5555",
+        "aa:bb:cc:dd:ee:ff",
+        "2026-12-27 13:25:01 failed: status=4",
+        "fleet-apply-report.v1",
+        "13.6.0.r1234.abcdef",
         "ab" * 32,
-    ],
-)
-def test_sanitizer_preserves_benign_strings(benign):
-    assert _assert_idem(benign) == benign
-
-
-def test_sanitizer_auth_digest_and_nocolon_api_key_headers() -> None:
-    sec = _join("s3cr3t", "Z9xQ7mK2p")
-
-    # Core HTTP Digest auth (comma-sep, full params, space-sep, lowercase, param, smuggled tail)
-    out_d1 = _assert_idem(_join("Digest ", 'username="bob", ', 'response="', sec, '"'))
-    assert sec not in out_d1 and "bob" not in out_d1
-    assert out_d1 == "Digest [REDACTED]"
-
-    out_d2 = _assert_idem(
-        _join(
-            "error: ",
-            "Digest ",
-            'username="bob", ',
-            'realm="api, v1", ',
-            'nonce="n123", ',
-            'uri="/v1", ',
-            'response="',
-            sec,
-            '", ',
-            'opaque="op9" failed',
-        )
-    )
-    assert sec not in out_d2 and "bob" not in out_d2
-    assert out_d2 == "error: Digest [REDACTED] failed"
-
-    out_d3 = _assert_idem(_join("Digest ", 'username="bob" ', 'response="', sec, '"'))
-    assert sec not in out_d3
-    assert out_d3 == "Digest [REDACTED]"
-
-    out_d4 = _assert_idem(_join("digest ", 'username="bob", ', 'response="', sec, '"'))
-    assert sec not in out_d4
-    assert out_d4 == "digest [REDACTED]"
-
-    out_d5 = _assert_idem(_join("authorization=", "Digest ", 'username="bob", ', 'response="', sec, '" ok=1'))
-    assert sec not in out_d5
-    assert out_d5 == "authorization=[REDACTED] ok=1"
-
-    assert _assert_idem(_join("Digest ", "[REDACTED] ", sec)) == "Digest [REDACTED]"
-    assert _assert_idem(_join("Digest ", "[[REDACTED]] ", sec)) == "Digest [REDACTED]"
-
-    # No-colon API key header variants (Api-Key, ApiKey, X-API-Key) + smuggled tails
-    for hdr in ("Api-Key", "ApiKey", "X-API-Key"):
-        out_h = _assert_idem(_join(hdr, " ", sec))
-        assert sec not in out_h
-        assert out_h == _join(hdr, " [REDACTED]")
-
-        out_h_prose = _assert_idem(_join("err ", hdr, " ", sec, " for call"))
-        assert sec not in out_h_prose
-        assert out_h_prose == _join("err ", hdr, " [REDACTED] for call")
-
-        out_h_smug = _assert_idem(_join(hdr, " ", "[REDACTED] ", sec))
-        assert sec not in out_h_smug
-        assert out_h_smug == _join(hdr, " [REDACTED]")
-
-        out_h_dbl = _assert_idem(_join(hdr, " ", "[[REDACTED]] ", sec))
-        assert sec not in out_h_dbl
-        assert out_h_dbl == _join(hdr, " [REDACTED]")
-
-
-def test_sanitizer_extra_smuggling_and_slash_bypasses() -> None:
-    sec = _join("s3cr3t", "Z9xQ7mK2p")
-
-    # red_smug_at_slash (raw, pct-encoded, bare)
-    for raw, exp in [
-        (_join("https://", "[REDACTED]@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "[REDACTED]%40/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (
-            _join("https%3A%2F%2F", "[REDACTED]%40%2F", sec, "%40example.com/a"),
-            "https%3A%2F%2F[REDACTED]%40example.com/a",
-        ),
-        (
-            _join("https%3A%2F%2F", "%5BREDACTED%5D%40%2F", sec, "%40example.com/a"),
-            "https%3A%2F%2F[REDACTED]%40example.com/a",
-        ),
-        (_join("[REDACTED]@/", sec, "@example.com"), "[REDACTED]@example.com"),
-    ]:
-        out = _assert_idem(raw)
-        assert sec not in out
-        assert out == exp
-
-    # red_smug_tok_sp & red_smug_tok_sp_uri
-    for raw, exp in [
-        (_join("token=", "[REDACTED] ", sec), "token=[REDACTED]"),
-        (_join("token=", "[[REDACTED]] ", sec), "token=[REDACTED]"),
-        (_join("token=", "[REDACTED] ", "[REDACTED] ", sec), "token=[REDACTED]"),
-        (_join("token%3D", "[REDACTED]%20", sec, "%26ok%3D1"), "token%3D[REDACTED]%26ok%3D1"),
-        (_join("token%253D", "[REDACTED]%2520", sec, "%2526ok%253D1"), "token%253D[REDACTED]%2526ok%253D1"),
-        (_join("token=", "[REDACTED] ", sec, " https://example.com"), "token=[REDACTED] https://example.com"),
-        (
-            _join("https://example.com/p?token=", "[REDACTED] ", sec, "&ok=1"),
-            "https://example.com/p?token=[REDACTED]&ok=1",
-        ),
-        (_join("https://", "[REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "user:", "[REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "user:", "[REDACTED] ", sec, "%40example.com/a"), "https://[REDACTED]%40example.com/a"),
-        (_join("https://", "[REDACTED] ", sec), "https://[REDACTED]"),
-    ]:
-        out = _assert_idem(raw)
-        assert sec not in out
-        assert out == exp
-
-    # dbl_bracket_bearer & bearer_red_smug_tok
-    for raw, exp in [
-        (_join("Bearer ", "[[REDACTED]] ", sec), "Bearer [REDACTED]"),
-        (_join("Basic ", "[[[REDACTED]]] ", sec), "Basic [REDACTED]"),
-        (_join("Bearer ", "[REDACTED] ", sec), "Bearer [REDACTED]"),
-        (_join("Bearer ", "[REDACTED] ", sec, " for call"), "Bearer [REDACTED] for call"),
-    ]:
-        out = _assert_idem(raw)
-        assert sec not in out
-        assert out == exp
-
-    # dbl_slash_red_sp, dbl_slash_red_sp2, eq_dbl_slash_red_sp, eq_dbl_slash_red_sp2
-    for raw, exp in [
-        (_join("// ", "[REDACTED] ", sec), "// [REDACTED]"),
-        (_join("//", "[REDACTED] ", sec), "//[REDACTED]"),
-        (_join("next=// ", "[REDACTED] ", sec), "next=// [REDACTED]"),
-        (_join("next=//", "[REDACTED] ", sec), "next=//[REDACTED]"),
-        (_join("next=//", "[REDACTED]", sec), "next=//[REDACTED]"),
-        (_join("token=// ", "[REDACTED] ", sec), "token=[REDACTED]"),
-        (_join("token=//", "[REDACTED] ", sec), "token=[REDACTED]"),
-        (_join("token=// ", "[REDACTED] ", sec, " https://example.com"), "token=[REDACTED] https://example.com"),
-        (_join("token=//", "[REDACTED] ", sec, " https://example.com"), "token=[REDACTED] https://example.com"),
-    ]:
-        out = _assert_idem(raw)
-        assert sec not in out
-        assert out == exp
-
-    # slash_only_pw_empty & slash_only_pw_bare
-    for raw, exp in [
-        (_join("https:///", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https:////", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://:/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://:", sec, "/@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://:@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https%3A%2F%2F%2F", sec, "%40example.com/a"), "https%3A%2F%2F[REDACTED]%40example.com/a"),
-        (_join("next=///", sec, "@example.com/a"), "next=//[REDACTED]@example.com/a"),
-        (_join("https://", sec, "/@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "alice/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("alice:/", sec, "@example.com"), "[REDACTED]@example.com"),
-        (_join("alice:", sec, "/@example.com"), "[REDACTED]@example.com"),
-        (_join(sec, ":/@example.com"), "[REDACTED]@example.com"),
-        (_join(":/", sec, "@example.com"), "[REDACTED]@example.com"),
-        (_join(":", sec, "/@example.com"), "[REDACTED]@example.com"),
-        (_join(sec, "/@example.com"), "[REDACTED]@example.com"),
-        (_join("https%3A%2F%2F", sec, "%2F%40example.com/a"), "https%3A%2F%2F[REDACTED]%40example.com/a"),
-    ]:
-        out = _assert_idem(raw)
-        assert sec not in out
-        assert out == exp
-
-    # at_slash_bare_uri, at_slash_bare_pct_uri, at_slash_bare_raw, enc2 bare userinfo
-    for raw, exp in [
-        (_join("https://", "alice@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "alice%40/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "alice@%2f", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
-        (_join("https://", "alice@/", sec, "%40example.com/a"), "https://[REDACTED]%40example.com/a"),
-        (
-            _join("https%3A%2F%2F", "alice%40%2F", sec, "%40example.com/a"),
-            "https%3A%2F%2F[REDACTED]%40example.com/a",
-        ),
-        (
-            _join("https%253A%252F%252F", "alice%2540%252F", sec, "%2540example.com/a"),
-            "https%253A%252F%252F[REDACTED]%2540example.com/a",
-        ),
-        (_join("alice@/", sec, "@example.com"), "[REDACTED]@example.com"),
-        (_join("alice@/", sec, "@example.com/a"), "[REDACTED]@example.com/a"),
-        (_join("db=", "alice@/", sec, "@example.com"), "db=[REDACTED]@example.com"),
-        (_join("https%253a%252f%252f", "alice", "%2540example.com"), "https%253a%252f%252f[REDACTED]%2540example.com"),
-    ]:
-        out = _assert_idem(raw)
-        assert sec not in out
-        assert out == exp
+        "adb --user 0",
+        "python -u script.py",
+        "error using Bearer [REDACTED] for call",
+    ):
+        assert mod._sanitize_diagnostic(benign) == benign
 
 
 def test_sanitize_json_strings_sanitizes_keys_and_handles_collisions_deterministically() -> None:
@@ -1140,7 +645,7 @@ def test_sanitize_json_strings_sanitizes_keys_and_handles_collisions_determinist
         _join("\x1b[31mAuthorization: ", "Bearer ", sec1): _join("Bearer ", sec1),
     }
     res = mod._sanitize_json_strings(dirty)
-    assert res == {"Authorization: [REDACTED]": "Bearer [REDACTED]"}
+    assert res == {"Authorization: Bearer [REDACTED]": "Bearer [REDACTED]"}
     assert mod._sanitize_json_strings(res) == res
 
     # Clean key retains its exact slot regardless of insertion order when a dirty key collides.
@@ -1161,8 +666,8 @@ def test_sanitize_json_strings_sanitizes_keys_and_handles_collisions_determinist
         }
     )
     assert c3 == {
-        "Authorization: [REDACTED]": "v1",
-        "(2) Authorization: [REDACTED]": "v2",
+        "Authorization: Bearer [REDACTED]": "v1",
+        "(2) Authorization: Bearer [REDACTED]": "v2",
         "nested": [{"token=[REDACTED]": "https://[REDACTED]@example.com/a"}],
     }
     assert mod._sanitize_json_strings(c3) == c3
@@ -1184,66 +689,5 @@ def test_sanitize_json_strings_sanitizes_keys_and_handles_collisions_determinist
     assert fleet_res is not None
     assert fleet_res["ts"] == 1000
     assert fleet_res["(2) ts"] == "not-an-int"
-    assert fleet_res["Authorization: [REDACTED]"] == "Bearer [REDACTED]"
+    assert fleet_res["Authorization: Bearer [REDACTED]"] == "Bearer [REDACTED]"
     assert all(sec1 not in k and "\x1b" not in k for k in fleet_res)
-
-
-# --- Explicit O(N) < 0.06s performance benchmarks ---
-
-
-def _build_on_benchmarks() -> list[tuple[str, str]]:
-    return [
-        ("50k_cli_u", _join("curl ", "-u " * 16667)),
-        ("100k_cli_u", _join("curl ", "-u " * 33334)),
-        ("100k_cli_x_u", _join("curl ", "-x " * 33330, "-u ", "a:", "b")),
-        ("50k_basic", _join("Basic ", "A" * 50000)),
-        ("100k_basic", _join("Basic ", "A" * 100000)),
-        ("Basic*8k", "Basic " * 8000),
-        ("50k_json_esc", _join('{\\"Authorization\\": \\"', '\\"' * 25000, '\\"}')),
-        ("50k_query", "https://example.com/?" + "a=1&" * 12500),
-        ("50k_colon", "a:b " * 12500),
-        ("colon_dbl_open_50k", "a:b//" * 10000),
-        ("50k_red_smug", "token=[REDACTED] " * 2940),
-        ("50k_dbl_slash_red", "// [REDACTED] " * 3570),
-        ("50k_digest", _join("Digest ", "a=1, " * 10000)),
-        ("enc_https_bare_at_50k", _join("https%3A%2F%2F", "a" * 50000, "@example.com")),
-        ("enc_https_bare_at_100k", _join("https%3A%2F%2F", "a" * 100000, "@example.com")),
-        ("enc_https_bare_at_red_50k", _join("https%3A%2F%2F[REDACTED]", "a" * 50000, "@example.com")),
-        ("enc2_https_bare_at_50k", _join("https%253A%252F%252F", "a%2540" * 8333, "example.com")),
-        ("enc2_lower_50k", _join("https%253a%252f%252f", "a%2540" * 8333, "example.com")),
-        ("https_ats_up_4k", _join("https://", "@" * 4000, "u:", "p", "@example.com")),
-        ("https_ats_up_8k", _join("https://", "@" * 8000, "u:", "p", "@example.com")),
-        ("http_ats_up_4k", _join("http://", "@" * 4000, "u:", "p", "@example.com")),
-        ("http_ats_up_8k", _join("http://", "@" * 8000, "u:", "p", "@example.com")),
-        ("https_ats_sp_4k", _join("https://", "a@b ") * 4000),
-        ("dbl_bracket_red", "[" * 25000 + "REDACTED" + "]" * 25000),
-        ("eq_dbl_open_50k", "next=//" + "a" * 50000),
-        ("nested_uri_bomb", _join("https://", "a@") * 5000 + "example.com"),
-    ]
-
-
-@pytest.mark.parametrize(
-    "name,payload",
-    [pytest.param(name, payload, id=name) for name, payload in _build_on_benchmarks()],
-)
-def test_sanitizer_linear_time_under_60ms(name, payload):
-    t0 = time.perf_counter()
-    once = mod._sanitize_diagnostic(payload, max_len=None)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.06, "%s took %.4fs (>= 0.06s)" % (name, elapsed)
-
-    # Verify idempotency (idem=0) on every benchmark case too.
-    twice = mod._sanitize_diagnostic(once, max_len=None)
-    assert twice == once, "%s failed idempotency" % name
-    if name == "dbl_bracket_red":
-        assert once == "[REDACTED]"
-    if name in ("https_ats_up_4k", "https_ats_up_8k"):
-        assert once == "https://[REDACTED]@example.com"
-    if name in ("http_ats_up_4k", "http_ats_up_8k"):
-        assert once == "http://[REDACTED]@example.com"
-    if name == "enc_https_bare_at_red_50k":
-        assert once == "https%3A%2F%2F[REDACTED]@example.com"
-    if name == "enc2_https_bare_at_50k":
-        assert once == "https%253A%252F%252F[REDACTED]%2540example.com"
-    if name == "enc2_lower_50k":
-        assert once == "https%253a%252f%252f[REDACTED]%2540example.com"
