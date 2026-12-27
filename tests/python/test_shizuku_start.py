@@ -103,6 +103,9 @@ def _run_module(mocker, args, cmd_results=None, calls=None, warnings=None):
         "[::1]:5555",
         "[fd00::1]",
         "adb-SER123-xyz._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-connect._tcp",
+        "adb-EXAMPLE-SERIAL-STOCK-JIE0Dg (2)._adb-tls-pairing._tcp.",
+        "Pixel 8 (2)._adb-tls-connect._tcp",
     ],
 )
 def test_validate_device_accepts_valid_targets(good_device):
@@ -146,6 +149,13 @@ def test_validate_device_accepts_valid_targets(good_device):
         "dev\u2029x",
         "[::1]:99999",
         "[::1]:0",
+        "Pixel 8 (0)._adb-tls-connect._tcp",
+        "Pixel  8 (2)._adb-tls-connect._tcp",
+        "Pixel 8 (2)._http._tcp",
+        "Pixel 8",
+        "-adb-SER123 (2)._adb-tls-connect._tcp",
+        "adb..SER123 (2)._adb-tls-connect._tcp",
+        "adb-SER123 (2)._adb-tls-connect._tcp;id",
         "a" * 256,
         None,
         123,

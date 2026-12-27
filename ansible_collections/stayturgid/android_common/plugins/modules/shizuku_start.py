@@ -204,6 +204,9 @@ MAX_DIAGNOSTIC_LEN = 4096
 
 _FORBIDDEN_UNICODE_CATS = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 _DEVICE_STANDARD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}\Z")
+_DEVICE_MDNS_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?: [A-Za-z0-9._-]+)*(?: \([1-9][0-9]*\))?\._adb-tls-(?:connect|pairing)\._tcp\.?\Z"
+)
 _DEVICE_IPV6_RE = re.compile(r"^\[[0-9A-Fa-f:]{2,45}\](?::([0-9]{1,5}))?\Z")
 _ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
 _APK_PATH_RE = re.compile(r"^/[A-Za-z0-9._/~=+-]+\.apk\Z")
@@ -232,6 +235,8 @@ def _validate_device(device: object) -> str:
     if ".." in device:
         raise ValueError("device must not contain '..'")
     if _DEVICE_STANDARD_RE.match(device):
+        return device
+    if _DEVICE_MDNS_RE.match(device):
         return device
     m_v6 = _DEVICE_IPV6_RE.match(device)
     if m_v6:
