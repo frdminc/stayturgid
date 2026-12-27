@@ -1,8 +1,11 @@
 """Unit tests for control/lib/site_preflight.py — pre-deploy site-sync + vector activation."""
 
+import hashlib
 import os
+import shlex
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -434,3 +437,304 @@ def test_autocommit_real_repo_leaves_unrelated_work_alone(monkeypatch, tmp_path,
     ]
     assert sorted(git("status", "--porcelain").splitlines()) == [" M notes.txt", "?? untracked.txt", "A  staged.txt"]
     assert git("rev-parse", "HEAD") == git("rev-parse", "master", cwd=remote)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 120),
+        ("", 120),
+        ("   ", 120),
+        ("abc", 120),
+        ("0", 120),
+        ("000", 120),
+        ("-10", 120),
+        ("+10", 120),
+        ("1_000", 120),
+        ("10.5", 120),
+        ("12\x00", 120),
+        ("86401", 120),
+        ("9" * 10000, 120),
+        ("١٢٣", 120),
+        ("²", 120),
+        ("1", 1),
+        ("00042", 42),
+        (" 60 ", 60),
+        ("86400", 86400),
+    ],
+)
+def test_parse_timeout_env_bounds_and_validation(monkeypatch, raw, expected):
+    var = "STAYTURGID_TEST_TIMEOUT_SECONDS"
+    fake_env = {} if raw is None else {var: raw}
+    monkeypatch.setattr(sp.os, "environ", fake_env)
+    assert sp._parse_timeout_env(var, 120) == expected
+
+
+def test_generated_digest_rejects_symlink_root(tmp_path):
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "a.yaml").write_text("secret: true\n")
+    site_dir = tmp_path / "site"
+    (site_dir / "generated").mkdir(parents=True)
+    (site_dir / "generated" / sp.PRODUCT).symlink_to(target)
+    assert sp.generated_digest(site_dir) == {}
+
+
+def test_generated_digest_skips_symlinks_and_fifo_and_streams_large_file(tmp_path, site):
+    root = site / "generated" / sp.PRODUCT
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("outside: true\n")
+    (root / "link.yaml").symlink_to(outside)
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "nested.yaml").write_text("nested: true\n")
+    (root / "dirlink").symlink_to(outside_dir)
+
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(root / "pipe.yaml")
+
+    large_data = (b"0123456789abcdef" * 4096) * 2 + b"tail-bytes"
+    (root / "large.bin").write_bytes(large_data)
+
+    digests = sp.generated_digest(site)
+    assert "link.yaml" not in digests
+    assert "dirlink/nested.yaml" not in digests
+    assert "pipe.yaml" not in digests
+    assert digests["large.bin"] == hashlib.sha256(large_data).hexdigest()
+    assert ".lockfile.yml" in digests
+
+
+def test_sha256_regular_file_handles_non_regular_and_missing(tmp_path):
+    assert sp._sha256_regular_file(tmp_path) is None
+    assert sp._sha256_regular_file(tmp_path / "missing.txt") is None
+    target = tmp_path / "real.txt"
+    target.write_text("ok\n")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+    assert sp._sha256_regular_file(link) is None
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
+        assert sp._sha256_regular_file(fifo) is None
+
+
+def test_run_recipe_sets_devnull_and_utf8_replace(monkeypatch, site, product):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs)
+
+        class R:
+            returncode = 0
+            stdout = "ok"
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(sp.shutil, "which", lambda name, path=None: "/usr/bin/just")
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    rc, out = sp._run_recipe("site-sync", site, product, {"PATH": "/usr/bin"}, capture=True)
+    assert (rc, out) == (0, "ok")
+    assert seen["stdin"] is subprocess.DEVNULL
+    assert seen["encoding"] == "utf-8"
+    assert seen["errors"] == "replace"
+
+
+@pytest.mark.parametrize(
+    "bad_recipe",
+    ["", "-flag", "--list", "site sync", "site\tsync", "site\nsync", "site\x1bsync", "site\x00sync", 123],
+)
+def test_run_recipe_rejects_bad_recipe(monkeypatch, site, product, bad_recipe):
+    monkeypatch.setattr(sp.shutil, "which", lambda name, path=None: "/usr/bin/just")
+    with pytest.raises(sp.SitePreflightError, match="invalid recipe name"):
+        sp._run_recipe(bad_recipe, site, product, {})
+
+
+def test_run_recipe_rejects_nul_in_paths_and_args(monkeypatch, site, product):
+    monkeypatch.setattr(sp.shutil, "which", lambda name, path=None: "/usr/bin/just")
+    with pytest.raises(sp.SitePreflightError, match="NUL"):
+        sp._run_recipe("site-sync", Path(f"{site}\x00x"), product, {})
+    with pytest.raises(sp.SitePreflightError, match="NUL"):
+        sp._run_recipe("site-sync", site, Path(f"{product}\x00x"), {})
+    with pytest.raises(sp.SitePreflightError, match="NUL"):
+        sp._run_recipe("site-sync", site, product, {}, "mode=dry\x00run")
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_rc"),
+    [
+        (OSError("exec failed"), 127),
+        (OverflowError("timeout too large"), 124),
+    ],
+)
+def test_run_recipe_catches_oserror_and_overflow(monkeypatch, site, product, exc, expected_rc):
+    def fake_run(cmd, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(sp.shutil, "which", lambda name, path=None: "/usr/bin/just")
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    rc, msg = sp._run_recipe("site-sync", site, product, {})
+    assert rc == expected_rc
+    assert msg
+
+
+@pytest.mark.parametrize("bad_rc", [False, True, None, "0"])
+def test_run_recipe_treats_non_int_returncode_as_failure(monkeypatch, site, product, bad_rc):
+    def fake_run(cmd, **kwargs):
+        class R:
+            returncode = bad_rc
+            stdout = ""
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(sp.shutil, "which", lambda name, path=None: "/usr/bin/just")
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    rc, _ = sp._run_recipe("site-sync", site, product, {})
+    assert rc == 1
+
+
+def test_git_sets_devnull_and_utf8_replace_and_guards_args(monkeypatch, site):
+    monkeypatch.setattr(sp, "_git", REAL_GIT)
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs)
+
+        class R:
+            returncode = 0
+            stdout = "ok\n"
+            stderr = ""
+
+        return R()
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    assert sp._git(site, {"PATH": "/bin"}, "status") == (0, "ok\n")
+    assert seen["stdin"] is subprocess.DEVNULL
+    assert seen["encoding"] == "utf-8"
+    assert seen["errors"] == "replace"
+
+    assert sp._git(site, {})[0] == 1
+    assert sp._git(Path(f"{site}\x00x"), {}, "status")[0] == 1
+    assert sp._git(site, {}, "status\x00bad")[0] == 1
+
+
+@pytest.mark.parametrize("bad_rc", [False, True, None, "0"])
+def test_git_treats_non_int_returncode_as_failure(monkeypatch, site, bad_rc):
+    monkeypatch.setattr(sp, "_git", REAL_GIT)
+
+    def fake_run(cmd, **kwargs):
+        class R:
+            returncode = bad_rc
+            stdout = "should-not-succeed"
+            stderr = "bad rc"
+
+        return R()
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    rc, out = sp._git(site, {}, "status")
+    assert rc == 1
+    assert out == "bad rc"
+
+
+def test_git_catches_overflow_error(monkeypatch, site):
+    monkeypatch.setattr(sp, "_git", REAL_GIT)
+
+    def fake_run(cmd, **kwargs):
+        raise OverflowError("timeout overflow")
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    rc, out = sp._git(site, {}, "push")
+    assert rc == 124
+    assert "timeout overflow" in out
+
+
+@pytest.mark.parametrize("git_dir_out", ["", "   \n", "gitdir\x00bad\n"])
+def test_autocommit_blocker_rejects_blank_or_nul_git_dir(monkeypatch, tmp_path, site, git_dir_out):
+    (tmp_path / "MERGE_HEAD").write_text("deadbeef\n")
+    monkeypatch.chdir(tmp_path)
+
+    def fake_git(cwd, env, *args):
+        if args == ("rev-parse", "--absolute-git-dir"):
+            return 0, git_dir_out
+        if args[0] == "symbolic-ref":
+            return 0, "refs/heads/master\n"
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(sp, "_git", fake_git)
+    reason = sp.autocommit_blocker(site, {})
+    assert reason is not None
+    assert "git dir" in reason
+
+
+def test_manual_commit_quotes_quotes_and_metacharacters():
+    tricky_dir = Path("example/site 'with' $(id);echo `hi`")
+    tricky_msg = "chore(generated): it's $(whoami); `uname`"
+    cmd = sp._manual_commit(tricky_dir, tricky_msg)
+    segments = [part.strip() for part in cmd.split("&&")]
+    assert len(segments) == 3
+    add_argv = shlex.split(segments[0])
+    commit_argv = shlex.split(segments[1])
+    push_argv = shlex.split(segments[2])
+    assert add_argv == ["git", "-C", str(tricky_dir), "add", "--", sp.GENERATED_PATHSPEC]
+    assert commit_argv == ["git", "-C", str(tricky_dir), "commit", "-m", tricky_msg, "--", sp.GENERATED_PATHSPEC]
+    assert push_argv == ["git", "-C", str(tricky_dir), "push"]
+
+    safe_cmd = sp._manual_commit(Path("example/site-example"), "chore(generated): sync from stayturgid abc1234")
+    assert "-m 'chore(generated): sync from stayturgid abc1234'" in safe_cmd
+
+
+def test_has_ctrl_and_sanitize():
+    assert not sp._has_ctrl("café — ok")
+    assert sp._has_ctrl("bad\x1b[31m")
+    assert sp._has_ctrl("bad\u202e")
+    assert sp._has_ctrl("bad\u2028")
+    assert sp._has_ctrl("bad\x85")
+    assert sp._has_ctrl("bad\U000e0001")
+    assert sp._sanitize("a\x1b[31m\r\n\u202e\U000e0001café") == "a\\x1b[31m\\x0d\\x0a\\u202e\\U000e0001café"
+
+
+def test_sanitized_stderr_warnings_on_git_control_chars(monkeypatch, site, product, capsys):
+    git_dir = site / ".git"
+    git_dir.mkdir(exist_ok=True)
+    evil = "\x1b[31mfake\r\nline\x07"
+
+    def make_git(mode):
+        def fake_git(cwd, env, *args):
+            if args == ("rev-parse", "--absolute-git-dir"):
+                return 0, f"{git_dir}\n"
+            if args[0] == "symbolic-ref":
+                return 0, "refs/heads/master\n"
+            if args[:2] == ("rev-parse", "--short"):
+                return 0, f"abc1234{evil}\n"
+            if args[0] == "status":
+                if mode == "status_fail":
+                    return 128, evil
+                return 0, f" M generated/stayturgid/{evil}\n"
+            if args[0] == "commit" and mode == "commit_fail":
+                return 1, evil
+            if args[0] == "push" and mode == "push_fail":
+                return 1, evil
+            return 0, ""
+
+        return fake_git
+
+    for mode in ("status_fail", "commit_fail", "push_fail"):
+        monkeypatch.setattr(sp, "_git", make_git(mode))
+        sp.autocommit_generated(site, product, {})
+        err = capsys.readouterr().err
+        assert "\x1b" not in err and "\r" not in err and "\x07" not in err
+        assert "\\x1b[31mfake\\x0d\\x0aline\\x07" in err
+
+    monkeypatch.setattr(sp, "_git", make_git("status_fail"))
+    sp.preview_autocommit(site, {})
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\r" not in err and "\x07" not in err
+    assert "\\x1b[31mfake\\x0d\\x0aline\\x07" in err
+
+    monkeypatch.setattr(sp, "_git", make_git("pending_ctrl"))
+    sp.preview_autocommit(site, {})
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "\r" not in err and "\x07" not in err
+    assert "\\x1b[31mfake" in err
