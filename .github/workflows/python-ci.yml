@@ -53,7 +53,8 @@ jobs:
           mkdir -p "$shims"
           for tool in find sort xargs awk sed grep stat sha256sum readlink realpath date mktemp install cp mv rm ln chmod head tail cut tr wc base64 cat; do
             if bin="$(command -v "$tool" 2>/dev/null)"; then
-              ln -sf "$bin" "$shims/g$tool"
+              printf '#!/bin/sh\nexec "%s" "$@"\n' "$bin" > "$shims/g$tool"
+              chmod +x "$shims/g$tool"
             fi
           done
           if ! command -v shasum >/dev/null 2>&1; then
