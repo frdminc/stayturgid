@@ -28,6 +28,7 @@ def _stub_context(monkeypatch, tmp_path, env=None):
 
 
 def test_ansible_exec_delegates_env_to_resolved_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("STAYTURGID_ANSIBLE_TIMEOUT", raising=False)
     context = AnsibleContext(
         config=tmp_path / "ansible.cfg",
         inventory=tmp_path / "inventory" / "hosts.yml",

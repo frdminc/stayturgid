@@ -377,7 +377,7 @@ def get_pending_ui(hostname: str) -> dict | None:
                 if data.get("host") == hostname and data.get("status") == "pending":
                     data["elapsed_s"] = int(time.time() - data.get("started_at", time.time()))
                     return data
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
             print(f"warning: failed to read {mac_path}: {exc}", file=sys.stderr)
 
     # 2. Check Device-side pending UI file
@@ -396,7 +396,7 @@ def get_pending_ui(hostname: str) -> dict | None:
                     data["is_device"] = True
                     data["serial"] = serial
                     return data
-            except (ValueError, TypeError, AttributeError) as exc:
+            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
                 print(f"warning: failed to parse device pending_ui for {hostname}: {exc}", file=sys.stderr)
     return None
 
@@ -647,10 +647,13 @@ def api_probe(host: str):
 @app.route("/api/shizuku/<host>", methods=["POST"])
 def api_shizuku(host: str):
     """Open Shizuku and immediately verify Termux rish authorization."""
-    known = {name for name, *_row in iter_devices_conf(str(DEVICES_CONF))}
-    if host not in known:
+    canonical_host = next(
+        (name for name, *_row in iter_devices_conf(str(DEVICES_CONF)) if name == host),
+        None,
+    )
+    if canonical_host is None:
         return '<div class="probe-error">Unknown host: %s</div>' % escape(host), 404  # nosemgrep
-    ok, message = request_shizuku_authorization(host)
+    ok, message = request_shizuku_authorization(canonical_host)
     cls = "ok" if ok else "warn"
     return '<div class="shizuku-result %s"><strong>Shizuku:</strong> %s</div>' % (cls, escape(message))  # nosemgrep
 

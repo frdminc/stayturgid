@@ -35,10 +35,7 @@ def run_command(cmd, *args, **kwargs):
         cmd[0] = dev.adb_bin()
     check = kwargs.pop("check", False)
     timeout = kwargs.pop("timeout", 180)
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, **kwargs)
-    except subprocess.TimeoutExpired as exc:
-        return 124, "", str(exc)
+    r = subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, **kwargs)
     return r.returncode, r.stdout or "", r.stderr or ""
 
 
@@ -62,7 +59,11 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     print("fireos-device Google stack repair on %s (%s)..." % (args.host, serial))
-    result = hgs.repair_if_needed(run_command, serial, force=args.force)
+    try:
+        result = hgs.repair_if_needed(run_command, serial, force=args.force)
+    except subprocess.TimeoutExpired as exc:
+        sys.stderr.write("ERROR: command timed out after %ss: %s\n" % (exc.timeout, exc.cmd))
+        return 124
 
     gms = result.get("gms_version")
     play = result.get("play_version")

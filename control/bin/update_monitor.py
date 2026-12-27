@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -236,6 +237,9 @@ def get_brew_outdated() -> List[Dict[str, str]]:
             latest = item.get("current_version", "")
             outdated.append({"name": name, "current": installed, "latest": latest})
         return outdated
+    except subprocess.TimeoutExpired:
+        logging.error("Timed out running brew outdated; aborting metric push")
+        raise
     except Exception as e:
         logging.error(f"Failed to run brew outdated: {e}")
         return []
@@ -333,4 +337,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.TimeoutExpired:
+        sys.exit(124)

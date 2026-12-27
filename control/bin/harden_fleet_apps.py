@@ -31,15 +31,27 @@ def load_profiles() -> list[dict]:
     return json.loads(PROFILES_JSON.read_text())
 
 
+def _is_adb_connect(cmd: list[str]) -> bool:
+    return (len(cmd) >= 2 and cmd[1] == "connect") or (
+        len(cmd) >= 4 and cmd[2] in ("adb", dev.adb_bin()) and cmd[3] == "connect"
+    )
+
+
 def adb_run(cmd: list[str], **kwargs) -> tuple[int, str, str]:
+    cmd = list(cmd)
     if cmd and cmd[0] == "adb":
         cmd[0] = dev.adb_bin()
     check = kwargs.pop("check", False)
     timeout = kwargs.pop("timeout", 60)
+    is_connect = _is_adb_connect(cmd)
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired as exc:
-        return 124, "", str(exc)
+        if is_connect:
+            return 124, "", str(exc)
+        raise
+    if result.returncode == 124 and not is_connect:
+        raise TimeoutError(result.stderr.strip() or f"adb command timed out: {' '.join(cmd)}")
     return result.returncode, result.stdout, result.stderr
 
 
@@ -78,7 +90,11 @@ def main(argv: list[str] | None = None) -> int:
 
     profiles = load_profiles()
     print("Hardening %d fleet app profile(s) on %s..." % (len(profiles), alias))
-    changed, results = fp.apply_profiles(run_command, serial, profiles)
+    try:
+        changed, results = fp.apply_profiles(run_command, serial, profiles)
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR: package state unknown (probe timed out) on {alias}: {exc}", file=sys.stderr)
+        return 124
     summarize(results)
     print("Fleet app hardening %s on %s." % ("applied changes" if changed else "already satisfied", alias))
     return 0

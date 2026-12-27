@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +36,8 @@ ADB_TIMEOUT_S = 30
 # `pkg install openssh` runs through _run_command and can take minutes.
 BOOTSTRAP_CMD_TIMEOUT_S = 900
 DEFAULT_ANSIBLE_TIMEOUT_S = 1800
+TERM_GRACE_SECONDS = 5.0
+KILL_GRACE_SECONDS = 2.0
 
 # IdentityAgent=none + IdentitiesOnly=yes: never reach the 1Password agent (Touch ID prompt
 # for unrelated keys, e.g. vps-primary, t2e 2026-10-17); bare-IP/localhost targets match no Host block.
@@ -288,6 +292,99 @@ def _require_exact_hosts(context: AnsibleContext, hosts: list[str]) -> None:
             raise AnsibleConfigError(f"{host!r} is not exactly one host of the stayturgid group in {context.config}")
 
 
+def _reap_process(proc: subprocess.Popen[bytes]) -> None:
+    """Reap ``proc`` if it has not already exited."""
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes]) -> bool:
+    """Stop ``proc``'s process group (SIGTERM -> grace -> SIGKILL) and reap ``proc``.
+
+    Returns True once the process group is observed gone (ESRCH), False if exit
+    could not be confirmed within the grace windows.
+    """
+    pgid = proc.pid
+    interrupted = False
+    try:
+        for sig, grace in ((signal.SIGTERM, TERM_GRACE_SECONDS), (signal.SIGKILL, KILL_GRACE_SECONDS)):
+            try:
+                try:
+                    os.killpg(pgid, sig)
+                except PermissionError:
+                    if proc.poll() is None:
+                        try:
+                            if sig == signal.SIGTERM:
+                                proc.terminate()
+                            else:
+                                proc.kill()
+                        except OSError:
+                            pass
+                deadline = time.monotonic() + grace
+                while True:
+                    proc.poll()
+                    remaining = deadline - time.monotonic()
+                    try:
+                        os.killpg(pgid, 0)
+                    except PermissionError:
+                        pass
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+            except KeyboardInterrupt:
+                interrupted = True
+                if sig == signal.SIGTERM:
+                    continue
+                break
+    except ProcessLookupError:
+        _reap_process(proc)
+        if interrupted:
+            raise KeyboardInterrupt from None
+        return True
+
+    _reap_process(proc)
+    if interrupted:
+        raise KeyboardInterrupt from None
+    return False
+
+
+def run_in_process_group(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    timeout: float,
+    label: str = "ansible-playbook",
+) -> int:
+    """Run ``cmd`` in its own session/process group and terminate the full group on timeout or interrupt."""
+    try:
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd, start_new_session=True)
+    except FileNotFoundError:
+        print(f"ERROR: {label} command not found: {cmd[0] if cmd else ''}", file=sys.stderr)
+        return 127
+
+    try:
+        proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        terminated = _terminate_process_group(proc)
+        if terminated:
+            print(f"ERROR: {label} timed out after {timeout}s", file=sys.stderr)
+        else:
+            print(
+                f"ERROR: {label} timed out after {timeout}s (could not confirm exit of process group {proc.pid})",
+                file=sys.stderr,
+            )
+        return 124
+    except KeyboardInterrupt:
+        _terminate_process_group(proc)
+        raise
+
+    return 0 if proc.returncode is None else proc.returncode
+
+
 def run_bootstrap_playbook(
     repo_root: Path,
     hosts: list[str],
@@ -331,8 +428,10 @@ def run_bootstrap_playbook(
     cmd.extend(context.inventory_args())
     cmd.extend(["--limit", ",".join(hosts)])
     timeout = _ansible_timeout()
-    try:
-        return subprocess.run(cmd, env=env, cwd=repo_root, check=False, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        print(f"ERROR: bootstrap ansible-playbook timed out after {timeout}s", file=sys.stderr)
-        return 124
+    return run_in_process_group(
+        cmd,
+        env=env,
+        cwd=repo_root,
+        timeout=timeout,
+        label="bootstrap ansible-playbook",
+    )

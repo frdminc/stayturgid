@@ -121,22 +121,18 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     timeout = _ansible_timeout()
-    try:
-        rc = subprocess.run(
-            secretspec_run(
-                "ansible-playbook",
-                str(PLAYBOOK),
-                "--limit",
-                args.host,
-            ),
-            env=resolved_env(REPO_ROOT),
-            cwd=REPO_ROOT,
-            check=False,
-            timeout=timeout,
-        ).returncode
-    except subprocess.TimeoutExpired:
-        print(f"ERROR: ansible-playbook timed out after {timeout}s", file=sys.stderr)
-        return 124
+    rc = boot.run_in_process_group(
+        secretspec_run(
+            "ansible-playbook",
+            str(PLAYBOOK),
+            "--limit",
+            args.host,
+        ),
+        env=resolved_env(REPO_ROOT),
+        cwd=REPO_ROOT,
+        timeout=timeout,
+        label="ansible-playbook",
+    )
     if rc == 0:
         print(f"Done. Verify: ssh {target} '~/.stayturgid/bin/stayturgid_repair.py'")
     return rc
