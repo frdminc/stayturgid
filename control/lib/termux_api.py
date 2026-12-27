@@ -88,6 +88,7 @@ def run(
             timeout=timeout,
             input=input_text,
             start_new_session=True,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         # Orphan — do NOT killpg. Killing the CLI causes ResultReturner toasts.
@@ -154,6 +155,7 @@ def ensure_torch_off(*, settle_s: float = 0.5, timeout: float = 2.0) -> None:
                 capture_output=True,
                 timeout=timeout + 4,
                 start_new_session=True,
+                check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
             pass

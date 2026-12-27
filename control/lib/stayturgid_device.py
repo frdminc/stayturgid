@@ -327,8 +327,10 @@ def _parse_permission_granted(dumpsys_output, permission):
 # I/O
 # --------------------------------------------------------------------------
 def _run(args, **kw):
+    check = kw.pop("check", False)
+    timeout = kw.pop("timeout", 30)
     try:
-        return subprocess.run(args, capture_output=True, text=True, **kw)
+        return subprocess.run(args, capture_output=True, text=True, check=check, timeout=timeout, **kw)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -380,8 +382,8 @@ class PrivShell:
             return 127, ""
         return r.returncode, (r.stdout or "").replace("\r", "")
 
-    def push(self, local_path, remote_path):
-        r = _run([adb_bin(), "-s", self.target, "push", local_path, remote_path])
+    def push(self, local_path, remote_path, timeout=60):
+        r = _run([adb_bin(), "-s", self.target, "push", local_path, remote_path], timeout=timeout)
         return r is not None and r.returncode == 0
 
     def app_uid(self, pkg):

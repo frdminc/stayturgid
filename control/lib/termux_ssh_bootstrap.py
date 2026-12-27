@@ -6,6 +6,7 @@ Core logic lives in stayturgid.termux.plugins.module_utils.termux_run_as
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,7 @@ SSH_PROBE_TIMEOUT_S = 15
 ADB_TIMEOUT_S = 30
 # `pkg install openssh` runs through _run_command and can take minutes.
 BOOTSTRAP_CMD_TIMEOUT_S = 900
+DEFAULT_ANSIBLE_TIMEOUT_S = 1800
 
 # IdentityAgent=none + IdentitiesOnly=yes: never reach the 1Password agent (Touch ID prompt
 # for unrelated keys, e.g. vps-primary, t2e 2026-10-17); bare-IP/localhost targets match no Host block.
@@ -56,6 +58,15 @@ discover_pubkey_paths = tr.discover_pubkey_paths
 read_pubkey_lines = tr.read_pubkey_lines
 
 
+def _ansible_timeout() -> int:
+    raw = os.environ.get("STAYTURGID_ANSIBLE_TIMEOUT", str(DEFAULT_ANSIBLE_TIMEOUT_S))
+    try:
+        value = int(raw)
+        return value if value > 0 else DEFAULT_ANSIBLE_TIMEOUT_S
+    except ValueError:
+        return DEFAULT_ANSIBLE_TIMEOUT_S
+
+
 def run_as_available(serial):
     return tr.run_as_available(_adb_run, serial)
 
@@ -65,12 +76,12 @@ def termux_installed(serial):
 
 
 def _adb_run(cmd):
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=ADB_TIMEOUT_S)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=ADB_TIMEOUT_S, check=False)
     return result.returncode, result.stdout or "", result.stderr or ""
 
 
 def _run_command(cmd):
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=BOOTSTRAP_CMD_TIMEOUT_S)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=BOOTSTRAP_CMD_TIMEOUT_S, check=False)
     return result.returncode, result.stdout or "", result.stderr or ""
 
 
@@ -112,7 +123,7 @@ def capture_wedge_diagnostics(serial: str) -> None:
 
 
 def forward_local_ssh(serial: str) -> None:
-    subprocess.run(["adb", "-s", serial, "forward", "tcp:8022", "tcp:8022"], check=True)
+    subprocess.run(["adb", "-s", serial, "forward", "tcp:8022", "tcp:8022"], check=True, timeout=ADB_TIMEOUT_S)
 
 
 def verify_ssh_local(private_key: Path) -> bool:
@@ -133,6 +144,7 @@ def verify_ssh_local(private_key: Path) -> bool:
         capture_output=True,
         text=True,
         timeout=SSH_PROBE_TIMEOUT_S,
+        check=False,
     )
     return result.returncode == 0 and "termux_ssh_ok" in (result.stdout or "")
 
@@ -143,6 +155,7 @@ def verify_ssh_alias(host: str) -> bool:
         capture_output=True,
         text=True,
         timeout=SSH_PROBE_TIMEOUT_S,
+        check=False,
     )
     return result.returncode == 0 and "termux_ssh_ok" in (result.stdout or "")
 
@@ -311,9 +324,15 @@ def run_bootstrap_playbook(
         check=True,
         stdout=subprocess.DEVNULL,
         cwd=repo_root,
+        timeout=300,
     )
     cmd = secretspec_run("ansible-playbook", str(playbook))
     # Same inventory the hosts were validated against, even if ANSIBLE_INVENTORY is exported.
     cmd.extend(context.inventory_args())
     cmd.extend(["--limit", ",".join(hosts)])
-    return subprocess.run(cmd, env=env, cwd=repo_root).returncode
+    timeout = _ansible_timeout()
+    try:
+        return subprocess.run(cmd, env=env, cwd=repo_root, check=False, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: bootstrap ansible-playbook timed out after {timeout}s", file=sys.stderr)
+        return 124

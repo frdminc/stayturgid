@@ -33,6 +33,7 @@ def adb(serial: str, *args: str, timeout: int = 30) -> subprocess.CompletedProce
         capture_output=True,
         text=True,
         timeout=timeout,
+        check=False,
     )
 
 
@@ -42,6 +43,7 @@ def shot(serial: str, path: Path) -> None:
         [dev.adb_bin(), "-s", serial, "exec-out", "screencap", "-p"],
         capture_output=True,
         timeout=40,
+        check=False,
     )
     path.write_bytes(r.stdout or b"")
     print("  shot", path.name, len(r.stdout or b""), "bytes")
@@ -88,7 +90,10 @@ def confirm_neo(host: str, session, hs, out: Path) -> None:
 
 def confirm_host(host: str) -> Path:
     serial = dev.resolve_adb(host)
-    subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True)
+    try:
+        subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     out = OUT / host
     out.mkdir(parents=True, exist_ok=True)
     print("=== H2 confirm %s (%s) ===" % (host, serial))

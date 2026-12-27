@@ -115,3 +115,17 @@ def test_pending_ui_done_write_failure_preserves_original_and_cleans_tmp(tmp_pat
     assert "disk full" in capsys.readouterr().err
     assert mac_path.read_text() == original
     assert [p.name for p in state_dir.iterdir()] == ["pending_ui.json"]
+
+
+def test_get_pending_ui_logs_corrupt_mac_and_device_json(tmp_path, monkeypatch, capsys):
+    _json, _state_dir, mac_path = _setup_pending_ui(tmp_path, monkeypatch)
+    conf = tmp_path / "devices.conf"
+    conf.write_text("oneui-device USB123 192.0.2.1 - S24\n")
+    monkeypatch.setattr(dashboard, "DEVICES_CONF", conf)
+    mac_path.write_text("{corrupt")
+    monkeypatch.setattr(dashboard, "mac_adb_shell", lambda *_a, **_k: (0, "{also-corrupt"))
+
+    assert dashboard.get_pending_ui("oneui-device") is None
+    err = capsys.readouterr().err
+    assert "failed to read" in err
+    assert "failed to parse device pending_ui" in err

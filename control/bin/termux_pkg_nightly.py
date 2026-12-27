@@ -433,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
                 capture_output=True,
                 text=True,
                 timeout=int(os.environ.get("STAYTURGID_TERMUX_PKG_CHECK_TIMEOUT", "600")),
+                check=False,
             )
             pre_out = ((pre.stdout or "") + (pre.stderr or "")).strip()
             if pre_out:
@@ -474,6 +475,7 @@ def _run_and_report(
                 capture_output=True,
                 text=True,
                 timeout=int(os.environ.get("STAYTURGID_TERMUX_PKG_TIMEOUT", "3600")),
+                check=False,
             )
     except FleetLockHeld as exc:
         log("ERROR: %s" % exc)

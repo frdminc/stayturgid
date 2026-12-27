@@ -8,6 +8,7 @@ pinning product assets to this checkout.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +25,17 @@ from control.lib.ansible_context import (
     resolved_env,
 )
 from control.lib.secretspec_exec import secretspec_run
+
+DEFAULT_ANSIBLE_TIMEOUT_SECONDS = 3600
+
+
+def _ansible_timeout() -> int:
+    raw = os.environ.get("STAYTURGID_ANSIBLE_TIMEOUT", str(DEFAULT_ANSIBLE_TIMEOUT_SECONDS))
+    try:
+        value = int(raw)
+        return value if value > 0 else DEFAULT_ANSIBLE_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_ANSIBLE_TIMEOUT_SECONDS
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,11 +65,15 @@ def main(argv: list[str] | None = None) -> int:
         f"stayturgid_repo_root={REPO_ROOT}",
         *args[1:],
     )
+    timeout = _ansible_timeout()
     try:
-        return subprocess.run(command, cwd=REPO_ROOT, env=env).returncode
+        return subprocess.run(command, cwd=REPO_ROOT, env=env, check=False, timeout=timeout).returncode
     except FileNotFoundError:
         print("ERROR: secretspec or ansible-playbook not found", file=sys.stderr)
         return 127
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: ansible-playbook timed out after {timeout}s", file=sys.stderr)
+        return 124
 
 
 if __name__ == "__main__":

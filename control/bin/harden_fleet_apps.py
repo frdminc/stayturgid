@@ -34,7 +34,12 @@ def load_profiles() -> list[dict]:
 def adb_run(cmd: list[str], **kwargs) -> tuple[int, str, str]:
     if cmd and cmd[0] == "adb":
         cmd[0] = dev.adb_bin()
-    result = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    check = kwargs.pop("check", False)
+    timeout = kwargs.pop("timeout", 60)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", str(exc)
     return result.returncode, result.stdout, result.stderr
 
 
@@ -66,7 +71,10 @@ def main(argv: list[str] | None = None) -> int:
 
     alias = argv[0]
     serial = dev.resolve_adb(alias)
-    subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True)
+    try:
+        subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
     profiles = load_profiles()
     print("Hardening %d fleet app profile(s) on %s..." % (len(profiles), alias))

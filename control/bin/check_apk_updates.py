@@ -134,7 +134,10 @@ def write_state(path, updates):
 
 def hermes_notify(message):
     target = resolve_target(HERMES_ROUTE)
-    subprocess.run(["hermes", "send", "-t", target, message], check=False)
+    try:
+        subprocess.run(["hermes", "send", "-t", target, message], check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"WARN: hermes notify failed: {exc}", file=sys.stderr)
 
 
 def main():

@@ -35,6 +35,8 @@ def test_ansible_exec_delegates_env_to_resolved_env(monkeypatch, tmp_path):
         seen["command"] = command
         seen["env"] = kwargs["env"]
         seen["cwd"] = kwargs["cwd"]
+        seen["check"] = kwargs.get("check")
+        seen["timeout"] = kwargs.get("timeout")
 
         class Result:
             returncode = 0
@@ -58,3 +60,27 @@ def test_ansible_exec_delegates_env_to_resolved_env(monkeypatch, tmp_path):
     ]
     assert seen["env"] == fake_env
     assert seen["cwd"] == ae.REPO_ROOT
+    assert seen["check"] is False
+    assert seen["timeout"] == ae.DEFAULT_ANSIBLE_TIMEOUT_SECONDS
+
+
+def test_ansible_exec_returns_124_on_timeout(monkeypatch, tmp_path, capsys):
+    context = AnsibleContext(
+        config=tmp_path / "ansible.cfg",
+        inventory=tmp_path / "inventory" / "hosts.yml",
+        collections_path=tmp_path / "collections",
+        source="ANSIBLE_CONFIG",
+    )
+    monkeypatch.setattr(ae, "resolve_ansible_context", lambda repo, *a, **k: context)
+    monkeypatch.setattr(ae, "require_inventory", lambda selected: None)
+    monkeypatch.setattr(ae, "require_fresh_checkout", lambda repo, *a, **k: None)
+    monkeypatch.setattr(ae, "resolved_env", lambda repo: {})
+    monkeypatch.setenv("STAYTURGID_ANSIBLE_TIMEOUT", "42")
+
+    def fake_timeout(command, **kwargs):
+        raise ae.subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(ae.subprocess, "run", fake_timeout)
+
+    assert ae.main(["ansible-playbook", "ansible/playbooks/site.yml"]) == 124
+    assert "timed out after 42s" in capsys.readouterr().err

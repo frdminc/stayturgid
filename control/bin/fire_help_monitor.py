@@ -63,11 +63,11 @@ def read_devices():
         return
     try:
         from stayturgid_device import iter_monitor_hosts
-
+    except ImportError as exc:
+        log("stayturgid_device unavailable, falling back to inline parser: %s" % exc)
+    else:
         yield from iter_monitor_hosts(str(CONF))
         return
-    except Exception:
-        pass
     for line in CONF.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):

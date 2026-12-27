@@ -352,9 +352,28 @@ def test_hermes_route_falls_back_when_route_missing_from_register(
 def test_hermes_notify_sends_to_resolved_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """check_apk_updates.hermes_notify() must use the route-resolved target, not a literal."""
     monkeypatch.setattr(cau, "resolve_target", lambda route: "telegram:838808636:44130")
-    sent: dict[str, list[str]] = {}
-    monkeypatch.setattr(cau.subprocess, "run", lambda args, **kw: sent.setdefault("args", args))
+    sent: dict[str, object] = {}
+
+    def fake_run(args, **kw):
+        sent["args"] = args
+        sent["timeout"] = kw.get("timeout")
+
+    monkeypatch.setattr(cau.subprocess, "run", fake_run)
 
     cau.hermes_notify("a message")
 
     assert sent["args"] == ["hermes", "send", "-t", "telegram:838808636:44130", "a message"]
+    assert sent["timeout"] == 30
+
+
+def test_hermes_notify_handles_timeout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cau, "resolve_target", lambda route: "telegram:838808636:44130")
+
+    def fake_timeout(args, **kw):
+        raise cau.subprocess.TimeoutExpired(args, kw.get("timeout", 30))
+
+    monkeypatch.setattr(cau.subprocess, "run", fake_timeout)
+
+    cau.hermes_notify("a message")
+
+    assert "hermes notify failed" in capsys.readouterr().err

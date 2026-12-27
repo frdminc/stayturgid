@@ -33,7 +33,12 @@ def run_command(cmd, *args, **kwargs):
         cmd = cmd.split()
     if cmd and cmd[0] == "adb":
         cmd[0] = dev.adb_bin()
-    r = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    check = kwargs.pop("check", False)
+    timeout = kwargs.pop("timeout", 180)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", str(exc)
     return r.returncode, r.stdout or "", r.stderr or ""
 
 
@@ -51,7 +56,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("warning: this repair targets Fire OS; continuing for %s\n" % args.host)
 
     serial = dev.resolve_adb(args.host)
-    subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True)
+    try:
+        subprocess.run([dev.adb_bin(), "connect", serial], capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
     print("fireos-device Google stack repair on %s (%s)..." % (args.host, serial))
     result = hgs.repair_if_needed(run_command, serial, force=args.force)
