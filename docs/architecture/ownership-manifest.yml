@@ -448,6 +448,13 @@
   disposition: core+site-data
   note: "Probes and status model upstream; schedules and alert destinations are site data."
 
+- concern: diagnostic-redaction
+  title: "Shared compact diagnostic redaction and terminal/secret sanitization"
+  paths:
+    - control/lib/diag_redact.py
+  disposition: core
+  note: "Stdlib-only helper that strips control sequences, redacts credentials and truncates diagnostics without site dependencies."
+
 - concern: operator-notify
   title: "Operator notification adapter used by control scripts"
   paths:

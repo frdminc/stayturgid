@@ -61,7 +61,11 @@ def test_something_that_is_not_ssh_is_named_as_such(fake):
 
 
 def test_a_banner_followed_by_a_close_is_a_failed_key_exchange(fake):
-    server = fake(lambda conn: conn.sendall(BANNER))
+    def close_after_banner(conn):
+        conn.sendall(BANNER)
+        conn.recv(64)
+
+    server = fake(close_after_banner)
     with pytest.raises(sp.ProbeError, match="no key exchange packet"):
         sp.probe("127.0.0.1", server.port, timeout=3)
 

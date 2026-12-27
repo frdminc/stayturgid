@@ -62,6 +62,7 @@ def device_status(host: str) -> Status | None:
             capture_output=True,
             text=True,
             timeout=20,
+            check=False,
         )
         if r.returncode == 255:  # ssh could not connect
             return None
@@ -90,7 +91,7 @@ def parse_pmset(out: str, now: float) -> Status | None:
 
 def mac_status(now: float) -> Status | None:
     try:
-        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10, check=False).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     return parse_pmset(out, now)

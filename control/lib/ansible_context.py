@@ -258,12 +258,19 @@ def require_limit_hosts(context: AnsibleContext, limit: str) -> list[str]:
     """
 
     require_inventory(context)
-    result = subprocess.run(
-        ["ansible", "--list-hosts", *context.inventory_args(), limit or "all"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["ansible", "--list-hosts", *context.inventory_args(), limit or "all"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AnsibleConfigError(
+            f"ansible --list-hosts timed out after 30s for limit '{limit}' using {context.source} "
+            f"config {context.config}"
+        ) from exc
     if result.returncode != 0:
         raise AnsibleConfigError(
             f"ansible --list-hosts failed for limit '{limit}' using {context.source} "
@@ -340,6 +347,7 @@ def require_fresh_checkout(repo_root: Path, environ: Mapping[str, str] | None = 
             capture_output=True,
             text=True,
             timeout=15,
+            check=False,
         )
 
     if not (repo_root / ".git").exists():
