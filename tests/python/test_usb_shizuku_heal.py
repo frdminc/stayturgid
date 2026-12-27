@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import socket
+import subprocess
+import sys
 
 import pytest
 import usb_shizuku_heal as uh
@@ -229,3 +232,182 @@ def test_run_alias_honours_skip_env(env, monkeypatch):
     monkeypatch.delenv(uh.SKIP_ENV)
     uh.run_alias("oneui-device")
     assert called == ["oneui-device"]
+
+
+# ---- hardening guards ------------------------------------------------------------------
+
+
+def test_real_runner_replaces_invalid_utf8(monkeypatch):
+    monkeypatch.setattr(uh.dev, "adb_bin", lambda: sys.executable)
+    rc, out = uh.real_runner(["-c", r"import sys; sys.stdout.buffer.write(b'ok\xff\xfe\n')"], 10)
+    assert rc == 0
+    assert out == "ok\ufffd\ufffd\n"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ValueError("embedded null byte"),
+    ],
+)
+def test_real_runner_catches_decode_and_value_errors(monkeypatch, exc):
+    def fake_run(*args, **kwargs):
+        assert kwargs.get("errors") == "replace"
+        raise exc
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    rc, out = uh.real_runner(["devices"], 10)
+    assert rc == 127
+    assert str(exc) in out
+
+
+@pytest.mark.parametrize("bad_alias", ["../escape", "a/b", "a\\b", "", ".", "..", "a\x00b"])
+def test_path_rejects_traversal_and_invalid_aliases(env, bad_alias):
+    with pytest.raises(ValueError):
+        uh._path(bad_alias, ".last")
+
+
+@pytest.mark.parametrize("bad_now", [float("nan"), float("inf"), float("-inf"), 10**400, True, False])
+def test_cooldown_and_should_notify_honor_zero_and_guard_invalid_now(env, bad_now):
+    stamp = uh._path("oneui-device")
+    last = uh._path("oneui-device", ".last")
+    uh._write(stamp, "1000")
+    uh._write(last, "fail")
+    os.utime(stamp, (1000.0, 1000.0))
+    os.utime(last, (1000.0, 1000.0))
+
+    assert uh.cooldown_ok("oneui-device", now=0.0) is False
+    assert uh.cooldown_ok("oneui-device", now=1000.0 + uh.COOLDOWN_SEC) is True
+    assert uh.cooldown_ok("oneui-device", now=bad_now) is False
+
+    assert uh.should_notify("oneui-device", False, now=0.0) is False
+    assert uh.should_notify("oneui-device", False, now=1000.0 + uh.FAIL_RENOTIFY_SEC) is True
+    assert uh.should_notify("oneui-device", False, now=bad_now) is False
+    assert uh.should_notify("oneui-device", True, now=0.0) is True
+
+    with pytest.raises(ValueError):
+        uh.cooldown_ok("../escape", now=bad_now)
+
+
+def test_write_atomic_cleans_tmp_on_fdopen_and_replace_errors(tmp_path, monkeypatch):
+    target = tmp_path / "state" / "oneui-device.last"
+    uh._write(str(target), "ok")
+    assert uh._read(str(target)) == "ok"
+    assert [p for p in target.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    created_fds: list[int] = []
+    real_mkstemp = uh.tempfile.mkstemp
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        created_fds.append(fd)
+        return fd, name
+
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(uh.tempfile, "mkstemp", tracking_mkstemp)
+
+    def fail_fdopen(*args, **kwargs):
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    uh._write(str(target), "fail")
+    assert uh._read(str(target)) == "ok"
+    assert created_fds and created_fds[0] in closed_fds
+    assert [p for p in target.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+    monkeypatch.undo()
+
+    def fail_replace(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    uh._write(str(target), "fail")
+    assert uh._read(str(target)) == "ok"
+    assert [p for p in target.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_write_bare_relative_path_and_read_invalid_utf8(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    uh._write("state.last", "fail")
+    assert (tmp_path / "state.last").read_text(encoding="utf-8") == "fail"
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+    raw = tmp_path / "raw.last"
+    raw.write_bytes(b"fail\xff\xfe\n")
+    assert uh._read(str(raw)) == "fail\ufffd\ufffd"
+    assert uh._read("bad\x00path") == ""
+
+
+@pytest.mark.parametrize("start_works,expected_last", [(True, "ok"), (False, "fail")])
+def test_heal_alias_writes_last_when_notify_raises(env, monkeypatch, start_works, expected_last):
+    logs: list[tuple[int, str]] = []
+    monkeypatch.setattr(uh, "_log", lambda level, msg: logs.append((level, msg)))
+    phone = FakePhone(listening=True, running=False, start_works=start_works)
+
+    def boom(topic, msg):
+        raise RuntimeError("notify down")
+
+    out = uh.heal_alias("oneui-device", run=phone, conf=env["conf"], notify=boom, sleep=lambda s: None)
+    assert ("OK" if start_works else "FAILED") in out
+    assert uh._read(uh._path("oneui-device", ".last")) == expected_last
+    assert any("notify error: notify down" in msg for _, msg in logs)
+
+
+def test_heal_alias_skips_when_state_dir_unwritable(env, tmp_path, monkeypatch):
+    logs: list[tuple[int, str]] = []
+    monkeypatch.setattr(uh, "_log", lambda level, msg: logs.append((level, msg)))
+    blocker = tmp_path / "state-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(uh, "STATE_DIR", str(blocker))
+    phone = FakePhone(listening=True, running=False)
+    out = run_pass(env, phone)
+    assert "skip:" in out
+    assert "state/lock unavailable" in out
+    assert not phone.did(uh.START_ACTION)
+    assert any("state/lock error" in msg for _, msg in logs)
+
+
+def test_mac_reaches_uses_context_manager_and_catches_value_overflow(monkeypatch):
+    events: list[str] = []
+
+    class FakeConn:
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append("exit")
+            return False
+
+    monkeypatch.setattr(socket, "create_connection", lambda addr, timeout=None: FakeConn())
+    assert uh.mac_reaches("100.0.0.11") is True
+    assert events == ["enter", "exit"]
+
+    for exc in (ValueError("bad address"), OverflowError("timeout overflow")):
+        monkeypatch.setattr(socket, "create_connection", lambda addr, timeout=None, e=exc: (_ for _ in ()).throw(e))
+        assert uh.mac_reaches("100.0.0.11") is False
+
+
+def test_main_returns_2_on_devices_conf_errors_and_130_on_interrupt(monkeypatch, capsys):
+    monkeypatch.setattr(uh.dev, "iter_devices_conf", lambda *a, **kw: (_ for _ in ()).throw(OSError("no conf")))
+    assert uh.main([]) == 2
+    assert "no conf" in capsys.readouterr().err
+
+    monkeypatch.setattr(uh.dev, "iter_devices_conf", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad conf")))
+    assert uh.main([]) == 2
+    assert "bad conf" in capsys.readouterr().err
+
+    monkeypatch.setattr(uh.dev, "iter_devices_conf", lambda *a, **kw: (_ for _ in ()).throw(OSError("no conf")))
+    assert uh.main(["oneui-device"]) == 2
+    assert "no conf" in capsys.readouterr().err
+
+    monkeypatch.setattr(uh.dev, "iter_devices_conf", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert uh.main([]) == 130

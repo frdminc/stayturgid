@@ -37,11 +37,13 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import math
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from typing import Callable
@@ -74,11 +76,18 @@ _PORT_HEX = ":%04X" % PORT
 
 def real_runner(args: list[str], timeout: int) -> tuple[int, str]:
     try:
-        r = subprocess.run([dev.adb_bin(), *args], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(
+            [dev.adb_bin(), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, "timeout"
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return 127, str(e)
 
 
@@ -241,30 +250,66 @@ def heal(
 # State: rate limit, per-alias lock, failure-notice dedup
 # --------------------------------------------------------------------------
 def _path(alias: str, suffix: str = "") -> str:
+    if not alias or alias in (".", "..") or "/" in alias or "\\" in alias or "\x00" in alias:
+        raise ValueError("invalid alias: %r" % (alias,))
     return os.path.join(STATE_DIR, alias + suffix)
 
 
-def cooldown_ok(alias: str, now: float | None = None) -> bool:
+def _resolve_now(now: float | None) -> float | None:
+    ts = time.time() if now is None else now
+    if isinstance(ts, bool):
+        return None
     try:
-        return (now or time.time()) - os.path.getmtime(_path(alias)) >= COOLDOWN_SEC
+        value = float(ts)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def cooldown_ok(alias: str, now: float | None = None) -> bool:
+    path = _path(alias)
+    current = _resolve_now(now)
+    if current is None:
+        return False
+    try:
+        return current - os.path.getmtime(path) >= COOLDOWN_SEC
     except OSError:
         return True
+    except OverflowError:
+        return False
 
 
 def _write(path: str, text: str) -> None:
+    tmp: str | None = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
+        abs_path = os.path.abspath(path)
+        parent = os.path.dirname(abs_path)
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(abs_path)}.", suffix=".tmp", dir=parent)
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             f.write(text)
+        os.replace(tmp, path)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _read(path: str) -> str:
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return f.read().strip()
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 
@@ -275,10 +320,15 @@ def should_notify(alias: str, ok: bool, now: float | None = None) -> bool:
     last = _path(alias, ".last")
     if _read(last) != "fail":
         return True
+    current = _resolve_now(now)
+    if current is None:
+        return False
     try:
-        return (now or time.time()) - os.path.getmtime(last) >= FAIL_RENOTIFY_SEC
+        return current - os.path.getmtime(last) >= FAIL_RENOTIFY_SEC
     except OSError:
         return True
+    except OverflowError:
+        return False
 
 
 def _log(level: int, msg: str) -> None:
@@ -332,8 +382,13 @@ def heal_alias(
     if dry_run:
         return summary + " -> would run: " + plan
 
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(_path(alias, ".lock"), "a") as lock:
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        lock = open(_path(alias, ".lock"), "a")
+    except OSError as e:
+        _log(WARNING, "%s state/lock error: %s" % (alias, e))
+        return summary + " -> skip: state/lock unavailable (%s)" % e
+    with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -349,11 +404,14 @@ def heal_alias(
             ok, detail = False, "error: %s" % e
         _log(NOTICE if ok else WARNING, "%s heal %s: %s" % (alias, "OK" if ok else "FAILED", detail))
         if should_notify(alias, ok):
-            notify(
-                "stayturgid",
-                "%s USB heal %s (%s): %s"
-                % (alias, "restored TCP adb/Shizuku" if ok else "FAILED", d.reason, detail[:200]),
-            )
+            try:
+                notify(
+                    "stayturgid",
+                    "%s USB heal %s (%s): %s"
+                    % (alias, "restored TCP adb/Shizuku" if ok else "FAILED", d.reason, detail[:200]),
+                )
+            except Exception as e:
+                _log(WARNING, "%s notify error: %s" % (alias, e))
         _write(_path(alias, ".last"), "ok" if ok else "fail")
     return summary + " -> " + ("OK: " if ok else "FAILED: ") + detail
 
@@ -370,9 +428,9 @@ def run_alias(alias: str) -> None:
 
 def mac_reaches(ts_ip: str, timeout: float = 3.0) -> bool:
     try:
-        socket.create_connection((ts_ip, PORT), timeout=timeout).close()
-        return True
-    except OSError:
+        with socket.create_connection((ts_ip, PORT), timeout=timeout):
+            return True
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -381,16 +439,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="decide and print, change nothing")
     p.add_argument("aliases", nargs="*", help="devices.conf aliases (default: all)")
     args = p.parse_args(argv)
-    aliases = args.aliases or [row[0] for row in dev.iter_devices_conf()]
-    for alias in aliases:
-        line = heal_alias(alias, dry_run=args.dry_run)
-        if args.dry_run:
-            row = dev.device_row(alias)
-            if row and row[1] not in ("", "-") and "excluded" not in line:
-                line += " [Mac->%s:%d %s]" % (row[1], PORT, "open" if mac_reaches(row[1]) else "closed")
-        print(line)
+    try:
+        if args.aliases:
+            aliases = args.aliases
+        else:
+            try:
+                aliases = [row[0] for row in dev.iter_devices_conf()]
+            except (OSError, ValueError) as e:
+                print("usb_shizuku_heal: devices.conf error: %s" % e, file=sys.stderr)
+                return 2
+        for alias in aliases:
+            try:
+                line = heal_alias(alias, dry_run=args.dry_run)
+                if args.dry_run:
+                    row = dev.device_row(alias)
+                    if row and row[1] not in ("", "-") and "excluded" not in line:
+                        line += " [Mac->%s:%d %s]" % (row[1], PORT, "open" if mac_reaches(row[1]) else "closed")
+            except (OSError, ValueError) as e:
+                print("usb_shizuku_heal: %s: %s" % (alias, e), file=sys.stderr)
+                return 2
+            print(line)
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
