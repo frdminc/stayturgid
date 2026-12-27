@@ -466,8 +466,20 @@ def test_parse_jsonl_precheck_and_duplicate_keys(monkeypatch: pytest.MonkeyPatch
         ("surrogate_hi", '{"s":"\\uD800"}'),
         ("surrogate_lo", '{"s":"\\uDC00"}'),
         ("surrogate_end", '{"s":"\\uDFFF"}'),
-        ("surrogate_pair", '{"s":"\\uD800\\uDC00"}'),
+        ("surrogate_hi_ascii", '{"s":"\\ud83da"}'),
+        ("surrogate_hi_non_low", '{"s":"\\ud83d\\u0041"}'),
+        ("surrogate_hi_hi", '{"s":"\\ud83d\\ud83d"}'),
+        ("surrogate_hi_hi_lo", '{"s":"\\ud83d\\ud83d\\udd0b"}'),
+        ("surrogate_hi_trunc_u", '{"s":"\\ud83d\\u12"}'),
+        ("surrogate_hi_bad_hex", '{"s":"\\ud83d\\udd0z"}'),
+        ("surrogate_hi_escaped_bs", '{"s":"\\ud83d\\\\udd0b"}'),
+        ("surrogate_hi_upper_u", '{"s":"\\ud83d\\Udd0b"}'),
+        ("surrogate_reversed", '{"s":"\\udd0b\\ud83d"}'),
         ("surrogate_key", '{"\\uD800":1}'),
+        ("surrogate_key_reversed", '{"\\udc00\\ud800":1}'),
+        ("surrogate_key_hi_ascii", '{"\\ud83dx":1}'),
+        ("surrogate_escaped_bs_then_lone_hi", '{"s":"\\\\ud83d\\ud800"}'),
+        ("surrogate_escaped_bs_then_lone_lo", '{"s":"\\\\ud83d\\udd0b"}'),
         ("trailing_text", '{"a":1} garbage'),
         ("trailing_obj", '{"a":1}{"b":2}'),
         ("trailing_comma", '{"a":1,}'),
@@ -484,13 +496,26 @@ def test_parse_jsonl_precheck_and_duplicate_keys(monkeypatch: pytest.MonkeyPatch
         assert mod._parse_jsonl_line(dup.encode("utf-8")) is None, dup
         assert calls == 1, f"{dup} should be rejected by object_pairs_hook"
 
-    calls = 0
-    assert mod._parse_jsonl_line(b'{"ts":"2026-07-20T00:00:00Z","ok":true,"n":1e-10}') == {
-        "ts": "2026-07-20T00:00:00Z",
-        "ok": True,
-        "n": 1e-10,
-    }
-    assert calls == 1
+    valid_cases = [
+        ('{"ts":"2026-07-20T00:00:00Z","ok":true,"n":1e-10}', {"ts": "2026-07-20T00:00:00Z", "ok": True, "n": 1e-10}),
+        ('{"ts":"2026-07-20T00:00:00Z","m":"\\ud83d\\udd0b"}', {"ts": "2026-07-20T00:00:00Z", "m": "🔋"}),
+        ('{"ts":"2026-07-20T00:00:00Z","m":"\\uD83D\\uDD0B"}', {"ts": "2026-07-20T00:00:00Z", "m": "🔋"}),
+        ('{"s":"\\uD800\\uDC00"}', {"s": "\U00010000"}),
+        ('{"s":"\\uDBFF\\uDFFF"}', {"s": "\U0010ffff"}),
+        ('{"\\ud83d\\udd0b":1}', {"🔋": 1}),
+        ('{"m":"\\ud83d\\udd0b\\ud83d\\udd0b"}', {"m": "🔋🔋"}),
+        ('{"m":"\\\\ud83d\\u0041"}', {"m": "\\ud83dA"}),
+        ('{"m":"\\\\ud83d\\\\udd0b"}', {"m": "\\ud83d\\udd0b"}),
+        ('{"m":"\\\\\\ud83d\\udd0b"}', {"m": "\\🔋"}),
+        (
+            json.dumps({"ts": "2026-07-20T00:00:00Z", "msg": "battery 🔋 ok"}, ensure_ascii=True),
+            {"ts": "2026-07-20T00:00:00Z", "msg": "battery 🔋 ok"},
+        ),
+    ]
+    for payload, expected in valid_cases:
+        calls = 0
+        assert mod._parse_jsonl_line(payload.encode("utf-8")) == expected, payload
+        assert calls == 1, f"{payload} should pass precheck and call json.loads once (got {calls})"
 
 
 def test_file_size_limit_rejected(

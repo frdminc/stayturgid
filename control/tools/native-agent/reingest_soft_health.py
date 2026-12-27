@@ -302,7 +302,7 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, ob
 
 
 def _scan_json_string(text: str, start: int) -> int:
-    """Validate an RFC 8259 JSON string starting at start; reject surrogates and raw controls."""
+    """Validate an RFC 8259 JSON string starting at start; reject lone surrogates and raw controls."""
     n = len(text)
     i = start + 1
     while i < n:
@@ -329,7 +329,19 @@ def _scan_json_string(text: str, start: int) -> int:
                 if not all(c in "0123456789abcdefABCDEF" for c in hx):
                     return -1
                 code = int(hx, 16)
-                if 0xD800 <= code <= 0xDFFF:
+                if 0xD800 <= code <= 0xDBFF:
+                    low_end = hex_end + 6
+                    if low_end > n or text[hex_end : hex_end + 2] != "\\u":
+                        return -1
+                    low_hx = text[hex_end + 2 : low_end]
+                    if not all(c in "0123456789abcdefABCDEF" for c in low_hx):
+                        return -1
+                    low_code = int(low_hx, 16)
+                    if not (0xDC00 <= low_code <= 0xDFFF):
+                        return -1
+                    i = low_end
+                    continue
+                if 0xDC00 <= code <= 0xDFFF:
                     return -1
                 i = hex_end
                 continue
