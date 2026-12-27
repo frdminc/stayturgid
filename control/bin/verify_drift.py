@@ -49,16 +49,21 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     env["ANSIBLE_STDOUT_CALLBACK"] = "default"
 
-    proc = subprocess.run(
-        secretspec_run(
-            "ansible-playbook",
-            str(PLAYBOOK),
-            "-l",
-            hosts,
-        ),
-        env=env,
-        timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            secretspec_run(
+                "ansible-playbook",
+                str(PLAYBOOK),
+                "-l",
+                hosts,
+            ),
+            env=env,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print("ERROR: verify_drift ansible-playbook timed out after 120s", file=sys.stderr)
+        return 124
     return proc.returncode
 
 
