@@ -23,7 +23,7 @@ from control.lib.ansible_context import (
     resolve_ansible_context,
     resolved_env,
 )
-from control.lib.secretspec_exec import secretspec_run
+from control.lib.secretspec_exec import BoundaryUnavailable, secretspec_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,23 +42,35 @@ def main(argv: list[str] | None = None) -> int:
         context = resolve_ansible_context(REPO_ROOT, announce=False)
         require_inventory(context)
         require_fresh_checkout(REPO_ROOT)
-        env = resolved_env(REPO_ROOT)
+        env = dict(resolved_env(REPO_ROOT))
     except AnsibleConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    command = secretspec_run(
-        "ansible-playbook",
-        "-e",
-        f"stayturgid_repo_root={REPO_ROOT}",
-        *args[1:],
-    )
     try:
-        return subprocess.run(command, cwd=REPO_ROOT, env=env).returncode
+        command = secretspec_run(
+            "ansible-playbook",
+            "-e",
+            f"stayturgid_repo_root={REPO_ROOT}",
+            *args[1:],
+        )
+    except (BoundaryUnavailable, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        return subprocess.run(command, cwd=REPO_ROOT, env=env, check=False).returncode
     except FileNotFoundError:
         print("ERROR: secretspec or ansible-playbook not found", file=sys.stderr)
         return 127
+    except OSError as exc:
+        print(f"ERROR: failed to run {command[0] if command else 'ansible-playbook'}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        sys.exit(130)
