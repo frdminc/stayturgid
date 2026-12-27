@@ -10,12 +10,12 @@
 # First-time auth: hermes auth add opencode-zen --type api-key
 # First-time bot token: set TELEGRAM_BOT_TOKEN in ~/.hermes/.env (or env when running playbook).
 #
-# All tasks gated by stayturgid_hermes_enabled so include from agents.yml never end_host.
+# Configuration tasks use the effective role flag. Cleanup also runs on unselected hosts.
 - name: Verify Hermes Agent canonical install exists
   ansible.builtin.stat:
     path: "{{ stayturgid_hermes_bin }}"
   register: _hermes_bin_stat
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Fail if Hermes Agent canonical install is missing
   ansible.builtin.fail:
@@ -24,7 +24,7 @@
       Install via: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
       The brew formula is unsupported by upstream.
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - not (_hermes_bin_stat.stat.exists | default(false))
 
 - name: Ensure python-telegram-bot in Hermes venv (Telegram gateway)
@@ -33,7 +33,7 @@
       uv pip install --python {{ stayturgid_hermes_home }}/hermes-agent/venv/bin/python
       --quiet 'python-telegram-bot>=21' 'qrcode[pil]'
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
     - (_hermes_bin_stat.stat.exists | default(false))
   register: _hermes_tg_pip
@@ -53,7 +53,7 @@
     - "{{ stayturgid_hermes_home }}/sessions"
     - "{{ stayturgid_hermes_home }}/platforms"
     - "{{ stayturgid_hermes_home }}/platforms/pairing"
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Ensure Hermes config.yaml has default model
   ansible.builtin.copy:
@@ -63,7 +63,7 @@
     content: |
       model: {{ stayturgid_hermes_model }}
       _config_version: 32
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Set Hermes default model (idempotent)
   ansible.builtin.command:
@@ -77,7 +77,7 @@
   changed_when: >-
     'Set model' in (_hermes_model_set.stdout | default(''))
   failed_when: false
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Set active Hermes provider in auth.json (idempotent)
   ansible.builtin.shell: |
@@ -105,7 +105,7 @@
   register: _hermes_provider_set
   changed_when: "'->' in _hermes_provider_set.stdout | default('')"
   failed_when: false
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Ensure Hermes .env exists (secrets local only)
   ansible.builtin.file:
@@ -114,7 +114,7 @@
     mode: "0600"
     modification_time: preserve
     access_time: preserve
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Resolve Telegram bot token from environment (optional, never from git)
   ansible.builtin.set_fact:
@@ -124,7 +124,7 @@
         | default(stayturgid_hermes_telegram_bot_token | default(''), true)
         | trim
       }}
-  when: stayturgid_hermes_enabled | default(true) | bool
+  when: _stayturgid_hermes_enabled | bool
 
 - name: Write TELEGRAM_BOT_TOKEN into Hermes .env when provided
   ansible.builtin.lineinfile:
@@ -133,7 +133,7 @@
     line: "TELEGRAM_BOT_TOKEN={{ _hermes_telegram_bot_token }}"
     mode: "0600"
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
     - (_hermes_telegram_bot_token | default('') | length) > 0
   no_log: true
@@ -145,7 +145,7 @@
     line: "TELEGRAM_ALLOWED_USERS={{ stayturgid_hermes_telegram_allowed_users }}"
     mode: "0600"
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
     - (stayturgid_hermes_telegram_allowed_users | default('') | string | trim | length) > 0
 
@@ -156,7 +156,7 @@
     line: "TELEGRAM_HOME_CHANNEL={{ stayturgid_hermes_telegram_home_channel }}"
     mode: "0600"
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
     - (stayturgid_hermes_telegram_home_channel | default('') | string | trim | length) > 0
 
@@ -166,7 +166,7 @@
     dest: "{{ agents_dir }}/{{ stayturgid_hermes_gateway_label }}.plist"
     mode: "0644"
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
   register: hermes_gateway_plist
 
@@ -175,7 +175,7 @@
     name: ai.hermes.gateway
     state: unloaded
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
   failed_when: false
 
@@ -184,7 +184,7 @@
     path: "{{ agents_dir }}/ai.hermes.gateway.plist"
     state: absent
   when:
-    - stayturgid_hermes_enabled | default(true) | bool
+    - _stayturgid_hermes_enabled | bool
     - stayturgid_hermes_gateway_enabled | default(true) | bool
 
 - name: Remove Hermes gateway launchd agent when disabled
@@ -192,7 +192,7 @@
     path: "{{ agents_dir }}/{{ stayturgid_hermes_gateway_label }}.plist"
     state: absent
   when: >-
-    not (stayturgid_hermes_enabled | default(true) | bool)
+    not (_stayturgid_hermes_enabled | bool)
     or not (stayturgid_hermes_gateway_enabled | default(true) | bool)
   register: hermes_gateway_removed
 

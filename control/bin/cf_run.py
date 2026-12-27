@@ -16,6 +16,7 @@ from control.lib.fleet_targets import resolve_hosts
 
 CF_AGENT = "/data/data/com.termux/files/usr/bin/cf-agent"
 CF_POLICY = "~/.stayturgid/cfengine/stayturgid.cf"
+CF_RUN_TIMEOUT_SECONDS = 120
 
 
 def cf_command(host: str) -> list[str]:
@@ -49,8 +50,15 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
     for host in targets:
         print(f"=== {host} ===")
-        result = subprocess.run(cf_command(host), text=True)
-        if result.returncode:
+        try:
+            result = subprocess.run(cf_command(host), text=True, check=False, timeout=CF_RUN_TIMEOUT_SECONDS)
+            if result.returncode:
+                failed += 1
+        except subprocess.TimeoutExpired:
+            print(f"ERROR: cf-run on {host} timed out after {CF_RUN_TIMEOUT_SECONDS}s", file=sys.stderr)
+            failed += 1
+        except OSError as exc:
+            print(f"ERROR: cf-run on {host} failed: {exc}", file=sys.stderr)
             failed += 1
         print("---")
     return 1 if failed else 0

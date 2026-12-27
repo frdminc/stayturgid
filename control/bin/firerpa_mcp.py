@@ -54,6 +54,7 @@ def get_bearer_token() -> str | None:
             capture_output=True,
             text=True,
             check=True,
+            timeout=15,
         )
         token = res.stdout.strip()
         return token if token else None
@@ -62,7 +63,10 @@ def get_bearer_token() -> str | None:
 
 
 def get_tailscale_ip() -> str:
-    res = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "127.0.0.1"
     if res.returncode == 0:
         for line in res.stdout.strip().splitlines():
             line = line.strip()
@@ -112,7 +116,7 @@ def _connect(host_alias: str):
     try:
         return Device(f.ip, port=f.port, certificate=certificate_path())
     except Exception as e:
-        raise RuntimeError(f"Failed to connect to FIRERPA on {host_alias}: {e}")
+        raise RuntimeError(f"Failed to connect to FIRERPA on {host_alias}: {e}") from e
 
 
 @mcp.tool()

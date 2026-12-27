@@ -311,14 +311,18 @@ def update_checkout(repo: Path) -> str:
         )
     except (OSError, subprocess.TimeoutExpired):
         return "checkout not updated (git merge failed)"
-    head = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"],
-        cwd=repo,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    sha = head.stdout.strip() or "unknown"
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        sha = head.stdout.strip() or "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        sha = "unknown"
     if merge.returncode != 0:
         return f"checkout left at {sha} (origin/master is not a fast-forward)"
     return f"checkout {sha}"
