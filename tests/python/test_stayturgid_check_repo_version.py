@@ -151,6 +151,98 @@ def test_open_dir_chain_nofollow_macos_os_symlink_policy():
         assert exc.value.errno == errno.ELOOP
 
 
+def test_open_dir_chain_execute_only_ancestor_real(tmp_path: Path):
+    if os.geteuid() == 0 or crv._O_DIR_TRAVERSE == os.O_RDONLY:
+        pytest.skip("requires non-root and O_PATH/O_SEARCH support")
+    ancestor = tmp_path / "exec_only"
+    home = ancestor / "home"
+    home.mkdir(parents=True, mode=0o700)
+    sym_dir = ancestor / "sym_dir"
+    sym_dir.symlink_to(home)
+    ancestor.chmod(0o111)
+    try:
+        # Confirm O_RDONLY fails on the execute-only ancestor just like /data (0771 system:system).
+        with pytest.raises(PermissionError):
+            fd = os.open(str(ancestor), os.O_RDONLY | crv._O_DIRECTORY | crv._O_NOFOLLOW | crv._O_CLOEXEC)
+            os.close(fd)
+
+        crv._write_stamp_under_home(str(home), "4.2\n")
+        assert crv._read_stamp_under_home(str(home)) == "4.2\n"
+        stamp = home / ".stayturgid" / "state" / "repo_version"
+        assert crv._read_text(str(stamp)) == "4.2\n"
+
+        # Symlinks inside the execute-only ancestor are still refused.
+        with pytest.raises(OSError) as exc:
+            crv._open_dir_chain_nofollow(str(sym_dir), create=False)
+        assert exc.value.errno in (errno.ELOOP, errno.ENOTDIR)
+        assert crv._read_stamp_under_home(str(sym_dir)) is None
+    finally:
+        ancestor.chmod(0o700)
+
+
+def test_open_dir_chain_execute_only_ancestor_simulated_eacces():
+    opened: list[tuple[str, int]] = []
+    closed: list[int] = []
+    next_fd = 200
+    traverse_flag = crv._O_PATH or crv._O_SEARCH or 0x200000
+
+    def fake_open(path: str, flags: int, dir_fd: int | None = None) -> int:
+        nonlocal next_fd
+        opened.append((path, flags))
+        if (flags & traverse_flag) == 0:
+            raise PermissionError(errno.EACCES, "read denied", path)
+        next_fd += 1
+        return next_fd
+
+    def fake_close(fd: int) -> None:
+        closed.append(fd)
+
+    # Ancestors use traverse_flag directly; final dir tries O_RDONLY first and falls back on EACCES.
+    with (
+        patch.object(crv, "_O_DIR_TRAVERSE", traverse_flag),
+        patch.object(crv.os, "open", side_effect=fake_open),
+        patch.object(crv.os, "close", side_effect=fake_close),
+        patch.object(crv.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR | 0o771, st_uid=1000)),
+    ):
+        fd = crv._open_dir_chain_nofollow("/data/data/com.termux/files/home", create=False)
+        assert fd > 200
+
+    for name, flags in opened[:-2]:
+        assert (flags & traverse_flag) != 0, name
+        assert (flags & crv._O_DIRECTORY) != 0, name
+        if name != "/":
+            assert (flags & crv._O_NOFOLLOW) != 0, name
+    assert opened[-2][0] == "home"
+    assert (opened[-2][1] & traverse_flag) == 0
+    assert opened[-1][0] == "home"
+    assert (opened[-1][1] & traverse_flag) != 0
+    assert (opened[-1][1] & crv._O_DIRECTORY) != 0
+    assert (opened[-1][1] & crv._O_NOFOLLOW) != 0
+
+    # When _O_DIRECTORY is unavailable, a non-directory fd is closed and rejected with ENOTDIR.
+    opened.clear()
+    closed.clear()
+    with (
+        patch.object(crv, "_O_DIRECTORY", 0),
+        patch.object(crv, "_O_DIR_TRAVERSE", traverse_flag),
+        patch.object(crv.os, "open", side_effect=fake_open),
+        patch.object(crv.os, "close", side_effect=fake_close),
+        patch.object(crv.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=1000)),
+    ):
+        with pytest.raises(OSError) as exc:
+            crv._open_dir_chain_nofollow("/data/link", create=False)
+        assert exc.value.errno == errno.ENOTDIR
+        assert len(closed) == 1
+
+    # Without O_PATH/O_SEARCH (e.g. macOS/BSD), EACCES fails closed instead of weakening O_NOFOLLOW.
+    with (
+        patch.object(crv, "_O_DIR_TRAVERSE", os.O_RDONLY),
+        patch.object(crv.os, "open", side_effect=PermissionError(errno.EACCES, "denied")),
+    ):
+        with pytest.raises(PermissionError):
+            crv._open_dir_chain_nofollow("/data/data/com.termux/files/home", create=False)
+
+
 def test_safe_io_home_dir_nofollow_and_bad_paths(tmp_path: Path):
     home = tmp_path / "home"
     home.mkdir()

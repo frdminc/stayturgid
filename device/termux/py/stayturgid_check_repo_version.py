@@ -53,6 +53,9 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_PATH = getattr(os, "O_PATH", 0)
+_O_SEARCH = getattr(os, "O_SEARCH", 0)
+_O_DIR_TRAVERSE = _O_PATH or _O_SEARCH or os.O_RDONLY
 _MACOS_OS_SYMLINK_ROOTS = ("var", "tmp", "etc")
 
 _RED = "[REDACTED]"
@@ -481,6 +484,41 @@ def _validate_https_url(url: str) -> str | None:
     return url
 
 
+def _open_dir_fd(
+    name: str,
+    *,
+    dir_fd: int | None = None,
+    nofollow: bool = True,
+    traverse_only: bool = False,
+) -> int:
+    """Open a directory descriptor without requiring read permission on ancestors.
+
+    Prefers ``O_PATH`` (Linux/Android) or ``O_SEARCH`` when available so
+    execute-only ancestors such as Android's ``/data`` (``0771 system:system``)
+    can be traversed while keeping ``O_DIRECTORY``/``O_NOFOLLOW`` checks.
+    Final directories try ``O_RDONLY`` first so ``fsync`` keeps working,
+    falling back to traverse-only mode on ``EACCES``.
+    """
+    common = _O_DIRECTORY | (_O_NOFOLLOW if nofollow else 0) | _O_CLOEXEC
+    if traverse_only and _O_DIR_TRAVERSE != os.O_RDONLY:
+        fd = os.open(name, _O_DIR_TRAVERSE | common, dir_fd=dir_fd)
+    else:
+        try:
+            fd = os.open(name, os.O_RDONLY | common, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno != errno.EACCES or _O_DIR_TRAVERSE == os.O_RDONLY:
+                raise
+            fd = os.open(name, _O_DIR_TRAVERSE | common, dir_fd=dir_fd)
+    if not _O_DIRECTORY:
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.ENOTDIR, "not a directory", name)
+        except BaseException:
+            os.close(fd)
+            raise
+    return fd
+
+
 def _open_dir_chain_nofollow(path: str, *, create: bool = False) -> int:
     """Walk *path* component-by-component with O_NOFOLLOW.
 
@@ -489,18 +527,20 @@ def _open_dir_chain_nofollow(path: str, *, create: bool = False) -> int:
     """
     is_abs = os.path.isabs(path)
     base = "/" if is_abs else "."
-    cur_fd = os.open(base, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
     parts = [p for p in path.split("/") if p and p != "."]
+    cur_fd = _open_dir_fd(base, nofollow=False, traverse_only=bool(parts))
     try:
+        last_idx = len(parts) - 1
         for idx, part in enumerate(parts):
             if part == "..":
                 raise OSError(errno.EINVAL, "parent traversal refused", path)
+            is_last = idx == last_idx
             if is_abs and idx == 0 and part in _MACOS_OS_SYMLINK_ROOTS:
                 st = os.lstat(part, dir_fd=cur_fd)
                 if stat.S_ISLNK(st.st_mode):
                     if st.st_uid != 0:
                         raise OSError(errno.ELOOP, "non-root top-level OS symlink refused", path)
-                    next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=cur_fd)
+                    next_fd = _open_dir_fd(part, dir_fd=cur_fd, nofollow=False, traverse_only=not is_last)
                     try:
                         nst = os.fstat(next_fd)
                         if not stat.S_ISDIR(nst.st_mode) or nst.st_uid != 0:
@@ -516,7 +556,7 @@ def _open_dir_chain_nofollow(path: str, *, create: bool = False) -> int:
                     os.mkdir(part, 0o700, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
-            next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+            next_fd = _open_dir_fd(part, dir_fd=cur_fd, nofollow=True, traverse_only=not is_last)
             os.close(cur_fd)
             cur_fd = next_fd
         return cur_fd
@@ -526,13 +566,12 @@ def _open_dir_chain_nofollow(path: str, *, create: bool = False) -> int:
 
 
 def _open_dir_nofollow(parent_fd: int, name: str, *, create: bool = False) -> int:
-    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
     if create:
         try:
             os.mkdir(name, 0o700, dir_fd=parent_fd)
         except FileExistsError:
             pass
-    return os.open(name, flags, dir_fd=parent_fd)
+    return _open_dir_fd(name, dir_fd=parent_fd, nofollow=True, traverse_only=False)
 
 
 def _read_fd_bounded(fd: int, max_bytes: int) -> str | None:
