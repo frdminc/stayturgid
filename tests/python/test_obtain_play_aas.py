@@ -786,389 +786,147 @@ def test_main_timeout_and_invalid_cli_args(
 
 
 # ---------------------------------------------------------------------------
-# Diagnostic sanitizer: 46+ core secrets, 15+ URL smuggling, 22+ ANSI/BiDi,
-# 9+ preservation probes, idempotency (zero ]] doubling), 18 adversarial 50k-66k
+# Diagnostic sanitizer delegation & Play-specific token redaction
 # ---------------------------------------------------------------------------
 
 
-def _core_secret_probes() -> list[tuple[str, str, str]]:
-    """Return (label, raw_input, secret_substring_that_must_disappear) for 48 core secrets."""
-    s_aas = _join("aas", "_et/", "AK22t_", "SuperSecret", "AasToken999")
-    s_aas_gen = _join("aas", "_generic_", "TokenValue", "123456789")
-    s_oauth = _join("oauth2", "_4/", "0AbCdEf", "GhIjKlMn", "OpQrStUvWxYz")
-    s_ya29 = _join("ya", "29.", "a0AfH6SMB_", "example_", "google_tok")
-    s_1rr = _join("1/", "/", "0g_Refresh", "Token_0123", "456789ab", "cdefghij")
-    s_aiza = _join("AI", "za", "SyA1B2C3D4", "E5F6G7H8", "I9J0K1L2M3N4")
-    s_goc = _join("GOC", "SPX-", "AbCdEfGh", "IjKlMnOp", "QrStUvWx")
-    s_akia = _join("AK", "IA", "IOSFODNN", "7EXAMPLE")
-    s_asia = _join("AS", "IA", "IOSFODNN", "7EXAMPLE")
-    s_abia = _join("AB", "IA", "12345678", "90ABCDEF")
-    s_acca = _join("AC", "CA", "12345678", "90ABCDEF")
-    s_sigv4_cred = _join("20261221/", "us-east-1/s3/", "aws4", "_request")
-    s_sigv4_sig = _join("abcdef01", "23456789", "abcdef01", "23456789abcdef")
-    s_ghp = _join("gh", "p_", "1234567890", "abcdefghij", "klmnopqr")
-    s_gho = _join("gh", "o_", "1234567890", "abcdefghij", "klmnopqr")
-    s_ghs = _join("gh", "s_", "1234567890", "abcdefghij", "klmnopqr")
-    s_ghpat = _join("github", "_pat_", "11ABCDEFG_", "0123456789", "abcdef")
-    s_glpat = _join("gl", "pat-", "AbCdEfGh", "IjKlMnOp", "QrSt")
-    s_glrt = _join("gl", "rt-", "AbCdEfGh", "IjKlMnOp", "QrSt")
-    s_xoxb = _join("xox", "b-", "1234567890", "-1234567890", "-abcdef")
-    s_xapp = _join("xap", "p-", "1-A1234567890", "-1234567890", "-abcdef")
-    s_slack_wh = _join("T00000000/", "B00000000/", "XXXXXXXX", "XXXXXXXX", "XXXXXXXX")
-    s_disc_wh = _join("1234567890/", "abcdefghij", "klmnopqrst", "uvwxyz")
-    s_teams_wh = _join("webhookb2/", "abc-def-123/", "IncomingWebhook/", "secret999")
-    s_sk = _join("sk", "-proj-", "AbCdEfGh", "IjKlMnOp", "QrStUvWx1234")
-    s_ska = _join("sk", "-ant-", "api03-", "AbCdEfGh", "IjKlMnOpQrSt")
-    s_str_sk = _join("sk", "_live_", "1234567890", "AbCdEfGhIj")
-    s_str_rk = _join("rk", "_test_", "1234567890", "AbCdEfGhIj")
-    s_whsec = _join("wh", "sec_", "1234567890", "AbCdEfGhIj")
-    s_sg = _join("SG.", "AbCdEfGh", "IjKlMnOpQr", ".StUvWxYz", "0123456789Ab")
-    s_mg = _join("key", "-", "01234567", "89abcdef", "01234567", "89abcdef")
-    s_npm = _join("np", "m_", "1234567890", "AbCdEfGh", "IjKlMn")
-    s_pypi = _join("py", "pi-", "AgEIcHlwaS", "5vcmcCJDEy", "MzQ1Njc4")
-    s_hf = _join("h", "f_", "AbCdEfGh", "IjKlMnOp", "QrStUvWxYz")
-    s_hvs = _join("hv", "s.", "CAESIG12", "34567890", "abcdef")
-    s_do = _join("do", "p_v1_", "01234567", "89abcdef", "01234567", "89abcdef")
-    s_ts = _join("ts", "key-auth-", "k12345", "67890-abc", "def123456")
-    s_age = _join("AGE", "-SECRET-", "KEY-1", "QPZRY9X8", "GF2TVDW0", "S3JN54KH", "CE6MUA7L")
-    s_tg = _join("123456789:", "A", "A", "BbCcDdEe", "FfGgHhIi", "JjKkLlMmNnOoPpQq")
-    s_shp = _join("shp", "at_", "01234567", "89abcdef", "0123456789")
-    s_lin = _join("lin", "_api_", "12345678", "90AbCdEf", "GhIjKlMn")
-    s_dp = _join("dp", ".st.", "prd.", "AbCdEfGh", "IjKlMnOpQr")
-    s_sbp = _join("sb", "p_", "01234567", "89abcdef", "0123456789")
-    s_psc = _join("pscale", "_tkn_", "12345678", "90AbCdEf", "GhIjKlMn")
-    s_atl = _join("ATATT", "3x", "FfGF0AbCd", "EfGhIjKl", "MnOpQrSt")
-    s_glsa = _join("gl", "sa_", "12345678", "90AbCdEf", "GhIjKlMn")
-    s_vcl = _join("ver", "cel_", "12345678", "90AbCdEf", "GhIjKlMn")
-    s_jwt = _join("e", "yJ", "hbGciOiJI", "UzI1NiJ9", ".", "e", "yJ", "zdWIiOiIx", "MjM0NTYifQ", ".sigpart1234")
-    s_jwt_none = _join("e", "yJ", "hbGciOiJu", "b25lIn0", ".", "e", "yJ", "zdWIiOiIx", "MjM0NTYifQ", ".")
-    s_miie = _join("MI", "IE", "owIBAAKCA", "QEA012345", "6789abcdef0123456")
-    s_pem = _join(
-        "-----BEGIN ", "RSA ", "PRIVATE ", "KEY", "-----\n", s_miie, "\n-----END ", "RSA ", "PRIVATE ", "KEY", "-----"
-    )
-    s_pem_trunc = _join("-----BEGIN ", "OPENSSH ", "PRIVATE ", "KEY", "-----\n", "b3BlbnNzaC", "1rZXktdjEAAAA")
-    s_acct = _join("Account", "Key=", "AbCdEfGh", "IjKlMnOp", "QrStUvWx==")
-    s_sas = _join("SharedAccess", "Sign", "ature=", "sv=2022", "&sig=", "secretvalue123")
-    s_bearer = _join("superSecret", "BearerVal42")
-    s_basic = _join("dXNlcjpz", "dXBlcnNl", "Y3JldA==")
-    s_cookie = _join("sid=", "topsecret", "cookie999")
-    s_kv_pw = _join("hunter2", "SecretPw")
-    s_kv_tok = _join("tokVal", "987654321")
+def test_sanitize_diagnostic_delegates_to_shared_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    import diag_redact
 
-    return [
+    assert mod.REDACTED == diag_redact.REDACTED
+    assert mod.MAX_DIAGNOSTIC_LEN == diag_redact.DEFAULT_MAX_LEN
+
+    calls: list[tuple[object, int | None, bool]] = []
+    real_shared = mod._shared_sanitize_diagnostic
+
+    def _spy(
+        value: object, *, max_len: int | None = None, max_bytes: int | None = None, single_line: bool = True
+    ) -> str:
+        calls.append((value, max_len, single_line))
+        return real_shared(value, max_len=max_len, max_bytes=max_bytes, single_line=single_line)
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", _spy)
+    assert mod.sanitize_diagnostic("hello\nworld") == "hello world"
+    assert mod._truncate_diagnostic("abc", 10) == "abc"
+    assert mod.sanitize_diagnostic("ignored", max_len=0) == ""
+    assert mod.sanitize_diagnostic("ignored", max_len=-1) == ""
+    assert calls == [
+        ("hello\nworld", None, True),
+        ("abc", mod._MAX_DIAG_RAW_CHARS, True),
+    ]
+
+
+def test_sanitize_diagnostic_play_tokens_and_integration() -> None:
+    s_aas = _join("aas", "_et/", "test_tok_0000")
+    s_aas_gen = _join("aas", "_gen_", "test_tok_0000")
+    s_oauth = _join("oauth2", "_4/", "test_tok_0000")
+    s_pw = _join("pw", "0000")
+    s_hdr = _join("hdr", "0000")
+    s_curl_val = _join("user0:", s_pw)
+
+    probes: list[tuple[str, str, str]] = [
         ("aas_et", f"got {s_aas}", s_aas),
         ("aas_generic", f"got {s_aas_gen}", s_aas_gen),
         ("oauth2_4", f"cookie={s_oauth}", s_oauth),
-        ("ya29", f"hdr {s_ya29}", s_ya29),
-        ("google_refresh", f"rt {s_1rr}", s_1rr),
-        ("google_api_key", f"k {s_aiza}", s_aiza),
-        ("google_client_secret", f"cs {s_goc}", s_goc),
-        ("aws_akia", f"id {s_akia}", s_akia),
-        ("aws_asia", f"id {s_asia}", s_asia),
-        ("aws_abia", f"id {s_abia}", s_abia),
-        ("aws_acca", f"id {s_acca}", s_acca),
-        (
-            "sigv4_header",
-            _join(
-                "AWS4-HMAC-SHA256 ",
-                "Cred",
-                "ential=",
-                s_akia,
-                "/",
-                s_sigv4_cred,
-                ", SignedHeaders=host, ",
-                "Sign",
-                "ature=",
-                s_sigv4_sig,
-            ),
-            s_sigv4_sig,
-        ),
-        ("sigv4_cred_only", _join("Cred", "ential=", s_akia, "/", s_sigv4_cred), s_sigv4_cred),
-        ("ghp", f"tok {s_ghp}", s_ghp),
-        ("gho", f"tok {s_gho}", s_gho),
-        ("ghs", f"tok {s_ghs}", s_ghs),
-        ("github_pat", f"tok {s_ghpat}", s_ghpat),
-        ("glpat", f"tok {s_glpat}", s_glpat),
-        ("glrt", f"tok {s_glrt}", s_glrt),
-        ("xoxb", f"tok {s_xoxb}", s_xoxb),
-        ("xapp", f"tok {s_xapp}", s_xapp),
-        ("slack_webhook", _join("https://", "hooks.slack.com/", "services/", s_slack_wh), s_slack_wh),
-        ("discord_webhook", _join("https://", "discord.com/api/", "webhooks/", s_disc_wh), s_disc_wh),
-        ("teams_webhook", _join("https://", "contoso.webhook.", "office.com/", s_teams_wh), s_teams_wh),
-        ("openai_proj", f"k {s_sk}", s_sk),
-        ("anthropic", f"k {s_ska}", s_ska),
-        ("stripe_sk", f"k {s_str_sk}", s_str_sk),
-        ("stripe_rk", f"k {s_str_rk}", s_str_rk),
-        ("stripe_whsec", f"k {s_whsec}", s_whsec),
-        ("sendgrid", f"k {s_sg}", s_sg),
-        ("mailgun", f"k {s_mg}", s_mg),
-        ("npm", f"k {s_npm}", s_npm),
-        ("pypi", f"k {s_pypi}", s_pypi),
-        ("hf", f"k {s_hf}", s_hf),
-        ("vault_hvs", f"k {s_hvs}", s_hvs),
-        ("digitalocean", f"k {s_do}", s_do),
-        ("tailscale", f"k {s_ts}", s_ts),
-        ("age_key", f"k {s_age}", s_age),
-        ("telegram", f"k {s_tg}", s_tg),
-        ("shopify", f"k {s_shp}", s_shp),
-        ("linear", f"k {s_lin}", s_lin),
-        ("doppler", f"k {s_dp}", s_dp),
-        ("supabase", f"k {s_sbp}", s_sbp),
-        ("planetscale", f"k {s_psc}", s_psc),
-        ("atlassian", f"k {s_atl}", s_atl),
-        ("grafana", f"k {s_glsa}", s_glsa),
-        ("vercel", f"k {s_vcl}", s_vcl),
-        ("jwt_signed", f"jwt {s_jwt}", "sigpart1234"),
-        ("jwt_none", f"jwt {s_jwt_none}", "zdWIiOiIxMjM0NTYifQ"),
-        ("der_miie", f"blob {s_miie}", s_miie),
-        ("pem_block", f"before\n{s_pem}\nafter", s_miie),
-        ("pem_truncated", f"before\n{s_pem_trunc}", "b3BlbnNzaC1rZXktdjEAAAA"),
-        ("azure_acct_key", f"DefaultEndpointsProtocol=https;{s_acct}", "AbCdEfGhIjKlMnOpQrStUvWx"),
-        ("azure_sas", s_sas, "secretvalue123"),
-        ("auth_bearer_hdr", _join("Auth", "orization: ", "Bea", "rer ", s_bearer), s_bearer),
-        ("proxy_auth_basic", _join("Proxy-Auth", "orization: ", "Ba", "sic ", s_basic), s_basic),
-        ("cookie_hdr", _join("Coo", "kie: ", s_cookie, "; other=val"), s_cookie),
-        ("set_cookie_hdr", _join("Set-Coo", "kie: ", s_cookie, "; HttpOnly"), s_cookie),
-        ("json_auth_hdr", _join('{"auth', 'orization": "', "Bea", "rer ", s_bearer, '"}'), s_bearer),
-        ("kv_password", _join("pass", "word", "=", s_kv_pw), s_kv_pw),
-        ("kv_json_api_key", _join('{"api', '_key": "', s_kv_tok, '"}'), s_kv_tok),
-        ("cli_oauth_flag", _join("apkeep --oauth", "-token ", s_oauth), s_oauth),
-        ("cli_t_flag", _join("apkeep -t ", s_aas), s_aas),
-        ("standalone_bearer", _join("Bea", "rer ", s_bearer), s_bearer),
-        ("standalone_basic", _join("Ba", "sic ", s_basic), s_basic),
+        ("cli_oauth_space", _join("apkeep --oauth", "-token ", s_oauth), s_oauth),
+        ("cli_oauth_eq", _join("apkeep --oauth", "-token=", s_oauth), s_oauth),
+        ("cli_oauth_quoted", _join("apkeep --oauth", '-token "', s_oauth, '"'), s_oauth),
+        ("cli_t_aas", _join("apkeep -t ", s_aas), s_aas),
+        ("url_userinfo", _join("https://", "alice", ":", s_pw, "@example.com/a"), s_pw),
+        ("auth_header", _join("Auth", "orization: ", "Bea", "rer ", s_hdr), s_hdr),
+        ("kv_password", _join("pass", "word=", s_pw), s_pw),
+        ("curl_short_u", _join("cu", "rl ", "-u", " ", s_curl_val, " https://example.com"), s_pw),
+        ("curl_long_user", _join("cu", "rl ", "--", "user=", s_curl_val, " https://example.com"), s_pw),
+        ("ansi_stripped", f"\x1b[31merr {s_aas}\x1b[0m", s_aas),
     ]
-
-
-def test_sanitizer_core_secrets_and_idempotency() -> None:
-    probes = _core_secret_probes()
-    assert len(probes) >= 46
     for label, raw, leaked in probes:
         once = mod.sanitize_diagnostic(raw)
         twice = mod.sanitize_diagnostic(once)
         assert leaked not in once, f"{label} leaked secret: {once!r}"
         assert "[REDACTED]" in once, f"{label} missing [REDACTED]: {once!r}"
-        assert once == twice, f"{label} not idempotent:\n  once ={once!r}\n  twice={twice!r}"
-        assert "[REDACTED]]" not in once or raw.endswith("]"), f"{label} doubled bracket: {once!r}"
-
-
-def test_sanitizer_url_smuggling_probes_and_zero_bracket_doubling() -> None:
-    probes: list[tuple[str, str, str]] = [
-        ("std_user_pass", _join("https://", "alice", ":", "s3cr3t", "@", "example.com/path"), "s3cr3t"),
-        ("user_only", _join("https://", "tokuser99", "@", "example.com/path"), "tokuser99"),
-        ("empty_pass", _join("https://", "alice", ":", "@", "example.com/path"), "alice:"),
-        ("empty_user", _join("https://", ":", "onlypass", "@", "example.com/path"), "onlypass"),
-        ("at_in_pass", _join("https://", "alice", ":", "p@ss@word", "@", "example.com/p"), "p@ss@word"),
-        ("pct_encoded_ui", _join("https://", "alice", "%3a", "p%40ss", "@", "example.com/p"), "p%40ss"),
-        ("backslash_at", _join("https://", "alice", ":", "s3cr3t", "\\@", "evil.com/p"), "s3cr3t"),
-        ("json_escaped_url", _join("https:\\/\\/", "alice", ":", "s3cr3t", "@", "example.com\\/p"), "s3cr3t"),
-        ("proto_rel", _join(" //", "alice", ":", "s3cr3t", "@", "example.com/p"), "s3cr3t"),
-        ("postgres_dsn", _join("postgres://", "dbu", ":", "dbpw99", "@", "db:5432/app"), "dbpw99"),
-        ("redis_dsn", _join("redis://", ":", "rdspw99", "@", "cache:6379/0"), "rdspw99"),
-        ("ipv6_host", _join("https://", "alice", ":", "v6pw99", "@", "[::1]:8443/api"), "v6pw99"),
-        ("query_token", _join("https://example.com/a?ok=1&", "tok", "en=", "qsecret99"), "qsecret99"),
-        ("query_sigv4", _join("https://example.com/a?", "X-Amz-Sign", "ature=", "deadbeef123456"), "deadbeef123456"),
-        ("fragment_tok", _join("https://example.com/cb#access", "_token=", "fragsecret99"), "fragsecret99"),
-        ("matrix_jsess", "https://example.com/api;jsessionid=JSESSSECRET99/info", "JSESSSECRET99"),
-        (
-            "nested_enc_redir",
-            _join("https://a.test/?next=https%3A%2F%2F", "bob", "%3A", "npw99", "%40", "evil.test"),
-            "npw99",
-        ),
-        ("bracketed_url", _join("[https://", "alice", ":", "brk99", "@", "example.com?t", "oken=", "tk99]"), "brk99"),
-        ("mixed_case_scheme", _join("HTTPS://", "alice", ":", "uppw99", "@", "example.com?API_KEY=upkey99"), "upkey99"),
-        ("pct_enc_query", _join("https://a.test/%3ft", "oken%3d", "encqsecret99%26x%3d1"), "encqsecret99"),
-        ("zero_width_in_url", _join("https://", "alice", ":", "zw\u200bpw99", "@", "example.com"), "zw"),
-    ]
-    assert len(probes) >= 15
-    for label, raw, leaked in probes:
-        once = mod.sanitize_diagnostic(raw)
-        twice = mod.sanitize_diagnostic(once)
-        assert leaked not in once, f"{label} leaked: {once!r}"
-        assert once == twice, f"{label} not idempotent:\n  once ={once!r}\n  twice={twice!r}"
-        # Already-redacted must never gain extra closing brackets
-        if label != "bracketed_url":
-            assert "]]" not in once, f"{label} produced ']]': {once!r}"
-    # Explicit already-redacted stability (zero ']]' doubling)
-    already = "url=https://[REDACTED]@example.com/a?token=[REDACTED] arr=[https://[REDACTED]@h?token=[REDACTED]]"
-    assert mod.sanitize_diagnostic(already) == already
-
-
-def test_sanitizer_ansi_control_bidi_line_separators() -> None:
-    sequences: list[tuple[str, str]] = [
-        ("csi_sgr", "\x1b[31merr\x1b[0m"),
-        ("csi_cursor", "\x1b[2Jhello"),
-        ("csi_private", "\x1b[?25lhide"),
-        ("osc_bel", "\x1b]0;title\x07ok"),
-        ("osc_st", "\x1b]8;;https://evil.test\x1b\\link\x1b]8;;\x1b\\"),
-        ("c1_osc", "\x9d0;title\x9cok"),
-        ("c1_csi", "\x9b31mred\x9b0m"),
-        ("dcs", "\x1bPqdata\x1b\\ok"),
-        ("sos", "\x1bXdata\x1b\\ok"),
-        ("pm", "\x1b^data\x1b\\ok"),
-        ("apc", "\x1b_data\x1b\\ok"),
-        ("esc_2byte", "\x1b(Btext\x1bM"),
-        ("truncated_csi", "a\x1b[31;4"),
-        ("bare_esc", "a\x1b"),
-        ("nul_bel_bs_del", "a\x00b\x07c\x08d\x7fe"),
-        ("vt_ff_crlf", "a\x0bb\x0cc\r\nd"),
-        ("nel_x85", "a\x85b"),
-        ("ls_u2028", "a\u2028b"),
-        ("ps_u2029", "a\u2029b"),
-        ("zwsp_zwnj_zwj", "a\u200bb\u200cc\u200dd"),
-        ("bidi_rlo_lri_pdi", "a\u202eb\u2066c\u2069d\u061ce\u202af\u202cg"),
-        ("bom_shy_wj_surrogate", "a\ufeffb\u00adc\u2060d\ud800e"),
-    ]
-    assert len(sequences) >= 22
-    for label, raw in sequences:
-        once = mod.sanitize_diagnostic(raw)
-        twice = mod.sanitize_diagnostic(once)
-        assert once == twice, f"{label} not idempotent"
+        assert once == twice, f"{label} not idempotent: {once!r} != {twice!r}"
         assert not mod._has_unsafe_unicode(once), f"{label} left unsafe unicode: {once!r}"
-        assert "\x1b" not in once, f"{label} left ESC: {once!r}"
+        assert "[REDACTED]]" not in once, f"{label} doubled bracket: {once!r}"
 
-
-def test_sanitizer_preservation_probes() -> None:
-    probes = [
+    # Preserves benign Play diagnostics and scratch filenames
+    for benign in (
         "Connection refused to accounts.google.com:443",
-        "sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "request_id=550e8400-e29b-41d4-a716-446655440000",
-        "https://accounts.google.com/EmbeddedSetup?hl=en&page=1",
-        "Signed in as operator@example.com",
-        "git@github.com:org/repo.git",
-        "https://youtube.com/@channel",
-        "https://example.com:8443/@handle",
-        "https://example.com/users/alice@example.com",
-        "/usr/local/bin/apkeep not found",
+        "cannot remove aas_token.tmp",
         "apkeep failed rc=1 status=403 version=0.17.0",
-        _join("Ba", "sic auth required; ", "Bea", "rer token is expired; ", "pass", "word missing"),
-        "Digest mismatch for artifact",
-        "usage: max_tokens=2048 prompt_tokens=128 token_count=42",
-        "2026-12-21T02:45:00Z elapsed=1.234s",
-        _join("Auth", "orization: ", "Bea", "rer [REDACTED]"),
-        _join("[", "Bea", "rer [REDACTED]]"),
-        _join("url=https://[REDACTED]@example.com/a?t", "oken=[REDACTED]"),
-        _join('{"Auth', 'orization": "[REDACTED]", "ok": true}'),
-        _join('{\\"Auth', 'orization\\": \\"[REDACTED]\\", \\"ok\\": true}'),
-        _join('{\\"Auth', 'orization\\": \\"', "Bea", 'rer [REDACTED]\\"}'),
-        "mac=aa:bb:cc:dd:ee:ff",
-        "https://[REDACTED]@[::1]:8443/api",
-        "https://[REDACTED]@/repo",
-        "foo [REDACTED]@/repo",
-        "com.google.android.youtube commit=8933ce9ab9770d4805ab0c03def13c680b3fe98a",
-    ]
-    assert len(probes) >= 9
-    for text in probes:
-        assert mod.sanitize_diagnostic(text) == text
+        "Signed in as operator@example.com",
+        "apkeep --oauth-token [REDACTED]",
+        "[apkeep --oauth-token [REDACTED]]",
+    ):
+        assert mod.sanitize_diagnostic(benign) == benign
+
+    # Redaction smuggling immediately attached to [REDACTED] is still redacted
+    smuggled = mod.sanitize_diagnostic(_join("apkeep --oauth", "-token=[REDACTED]", s_pw))
+    assert s_pw not in smuggled
+    assert smuggled == "apkeep --oauth-token=[REDACTED]"
+
+    # Truncation must never split [REDACTED]
+    prefix = "x" * 10
+    truncated = mod._truncate_diagnostic(f"{prefix}{s_aas}", 18)
+    assert truncated.endswith("...")
+    assert "[RED" not in truncated
 
 
-def test_sanitizer_wave2_core_and_smuggling_leaks() -> None:
-    tok = _join("Sec", "Val", "987654", "XyZ")
-    vectors: list[tuple[str, str, str]] = [
-        ("at_slash_bare_proto_rel", _join("//", "alice", ":", tok, "@/path"), tok),
-        ("at_slash_bare_no_scheme", _join("alice", ":", tok, "@/path"), tok),
-        ("at_slash_bare_tok_only", _join(tok, "@/repo"), tok),
-        ("at_slash_bare_https", _join("https://", "alice", ":", tok, "@/"), tok),
-        ("at_slash_bare_pct40", _join("https://", "alice", ":", tok, "%40/path"), tok),
-        ("slash_only_pw_after_colon", _join("https://", "alice", ":/", tok, "@example.com"), tok),
-        ("slash_only_pw_mid", _join("https://", "alice", ":p/", tok, "@example.com"), tok),
-        ("slash_only_pw_trailing", _join("https://", "alice", ":", tok, "/@example.com"), tok),
-        ("slash_only_pw_esc_slash", _join("https://", "alice", ":p\\/", tok, "@example.com"), tok),
-        ("slash_only_pw_dotless_user", _join("https://", tok, "/pass@example.com"), tok),
-        ("slash_only_pw_encoded", _join("https%3a%2f%2f", "alice", "%3a%2f", tok, "%40example.com"), tok),
-        ("slash_only_pw_proto_rel", _join("//", "alice", ":/", tok, "@example.com"), tok),
-        ("empty_user_slash_pw", _join("https://", ":/", tok, "@example.com"), tok),
-        ("empty_user_slash_pw_mid", _join("https://", ":a/", tok, "@example.com"), tok),
-        ("empty_user_slash_pw_trail", _join("https://", ":", tok, "/@example.com"), tok),
-        ("empty_user_slash_pw_tri", _join("https://", ":///", tok, "@example.com"), tok),
-        ("empty_user_slash_pw_enc", _join("https%3a%2f%2f", "%3a%2f", tok, "%40example.com"), tok),
-        ("empty_user_slash_pw_proto_rel", _join("//", ":/", tok, "@example.com"), tok),
-        ("q_pct5f", _join("https://example.com/?", "access%5f", "token=", tok), tok),
-        ("q_pct5f_upper", _join("https://example.com/?", "ACCESS%5F", "TOKEN=", tok), tok),
-        ("q_pct5f_enc_eq", _join("https://example.com/?", "access%5f", "token%3d", tok, "%26ok%3d1"), tok),
-        ("q_pct255f", _join("https://example.com/?", "access%255f", "token=", tok), tok),
-        ("q_pct255f_enc_eq", _join("https://example.com/?", "access%255f", "token%253d", tok, "%2526ok%253d1"), tok),
-        ("bare_pct23_id_raw_eq", _join("https://example.com/", "%23", "id_token=", tok), tok),
-        ("bare_pct23_id_enc_eq", _join("https://example.com/", "%23", "id_token%3d", tok), tok),
-        ("bare_pct23_id_path", _join("/cb", "%23", "id_token=", tok), tok),
-        ("bare_pct2523_id_raw_eq", _join("https://example.com/", "%2523", "id_token=", tok), tok),
-        ("bare_pct2523_id_enc_eq", _join("https://example.com/", "%2523", "id_token%253d", tok), tok),
-        ("bare_q_acc_pct_5f", _join("access%5f", "token=", tok), tok),
-        ("bare_q_acc_pct_255f", _join("access%255f", "token=", tok), tok),
-        ("bare_q_acc_pct_5f_eq", _join("access%5f", "token%3d", tok), tok),
-        ("bare_q_acc_pct_255f_eq", _join("access%255f", "token%253d", tok), tok),
-        ("red_smug_bare_bearer", _join("Bea", "rer [REDACTED] ", tok), tok),
-        ("red_smug_bare_basic", _join("Ba", "sic [REDACTED] ", tok), tok),
-        ("red_smug_bare_ssws", _join("SS", "WS [REDACTED] ", tok), tok),
-        ("red_smug_bare_digest", _join("Dig", "est [REDACTED] ", tok), tok),
-        ("red_smug_auth_quote_dbl", _join("Auth", 'orization: "[REDACTED]" ', tok), tok),
-        ("red_smug_auth_quote_sgl", _join("Auth", "orization: '[REDACTED]' ", tok), tok),
-        ("red_smug_json_auth_inline", _join('{"Auth', 'orization": "[REDACTED] ', tok, '"}'), tok),
-        ("red_smug_json_auth_adj_q", _join('{"Auth', 'orization": "[REDACTED]" "', tok, '"}'), tok),
-        ("red_smug_json_auth_esc", _join('{\\"Auth', 'orization\\": \\"[REDACTED] ', tok, '\\"}'), tok),
-        ("red_smug_json_auth_esc_bearer", _join('{\\"Auth', 'orization\\": \\"', "Bea", "rer ", tok, '\\"}'), tok),
-        ("red_smug_json_auth_esc_adj_q", _join('{\\"Auth', 'orization\\": \\"[REDACTED]\\" \\"', tok, '\\"}'), tok),
-        ("red_smug_at_slash_https", _join("https://", "[REDACTED]:", tok, "@/repo"), tok),
-        ("red_smug_at_slash_bare", _join("[REDACTED]:", tok, "@/repo"), tok),
-        ("red_smug_at_slash_quoted", _join('url="[REDACTED]:', tok, '@/repo"'), tok),
-        ("red_smug_at_slash_after_red", _join("https://", "[REDACTED]/", tok, "@example.com"), tok),
-        ("dbl_brack_kv_dbl", _join("tok", "en=[[REDACTED]]", tok), tok),
-        ("dbl_brack_kv_sgl", _join("tok", "en=[REDACTED]]", tok), tok),
-        ("dbl_brack_kv_tri", _join("tok", "en=[REDACTED]]]", tok), tok),
-        ("dbl_brack_auth_sgl", _join("Auth", "orization: [REDACTED]] ", tok), tok),
-        ("dbl_brack_auth_dbl", _join("Auth", "orization: [[REDACTED]] ", tok), tok),
-        ("dbl_brack_query_dbl", _join("https://api.example/?", "tok", "en=[[REDACTED]]", tok), tok),
-        ("dbl_brack_query_sgl", _join("https://api.example/?", "tok", "en=[REDACTED]]", tok), tok),
-        ("dbl_brack_bearer_dbl", _join("Bea", "rer [[REDACTED]]", tok), tok),
-        ("dbl_brack_bearer_sgl", _join("Bea", "rer [REDACTED]] ", tok), tok),
-        ("red_smug_dbl_slash_q", _join("https://api.example/?", "tok", "en=//[REDACTED]", tok), tok),
-        ("red_smug_dbl_slash_kv", _join("tok", "en=[REDACTED]//", tok), tok),
-        ("red_smug_next_at", _join("https://", "[REDACTED]@a@", tok, "@example.com"), tok),
-        ("yaml_secret_pipe", _join("api", "_key: |\n  ", tok, "\nother: safe\n"), tok),
-        ("yaml_secret_fold", _join("tok", "en: >-\n  ", tok, "\n"), tok),
-        ("yaml_secret_multi", _join("sec", "ret: |+\n  line1\n  ", tok, "\nother: safe\n"), tok),
-        ("st_hawk_auth_hdr", _join("Auth", 'orization: Hawk id="abc", ts="1", nonce="n", mac="', tok, '"'), tok),
-        ("st_hawk_proxy_hdr", _join("Proxy-Auth", 'orization: Hawk id="abc", mac="', tok, '"'), tok),
-        ("st_hawk_standalone", _join('Hawk id="abc", ts="1", nonce="n", mac="', tok, '"'), tok),
-        ("auth_digest_hdr", _join("Auth", 'orization: Digest username="a", response="', tok, '"'), tok),
-        ("auth_digest_bare", _join("Dig", "est ", tok), tok),
-        ("auth_digest_kv", _join("Dig", 'est username="a", response="', tok, '"'), tok),
-        ("q_key", _join("https://example.com/?", "k", "ey=", tok), tok),
-        ("x_api_key_hdr", _join("X-API-", "Key: ", tok), tok),
-        ("x_auth_token_hdr", _join("X-Auth-", "Token: ", tok), tok),
-        ("slk_hook_bare", _join("hooks.slack.com/", "services/", "T00000000/B00000000/", tok), tok),
-        ("esc_json_kv", _join('{\\"api', '_key\\": \\"', tok, '\\"}'), tok),
-    ]
-    for label, raw, leaked in vectors:
-        once = mod.sanitize_diagnostic(raw)
-        twice = mod.sanitize_diagnostic(once)
-        assert leaked not in once, f"{label} leaked secret: {once!r}"
-        assert "[REDACTED]" in once, f"{label} missing [REDACTED]: {once!r}"
-        assert once == twice, f"{label} not idempotent:\n  once ={once!r}\n  twice={twice!r}"
-        if "]]" not in raw:
-            assert "]]" not in once, f"{label} introduced ']]': {once!r}"
+def test_open_dir_walk_fd_allows_root_os_symlink_and_rejects_deeper_or_non_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno as _errno
 
-    # Verify YAML block scalar preserves sibling key after redacted block
-    yaml_out = mod.sanitize_diagnostic(_join("sec", "ret: |+\n  line1\n  ", tok, "\nother: safe\n"))
-    assert "other: safe" in yaml_out
+    real_open = mod.os.open
+    real_lstat = mod.os.lstat
+    real_close = mod.os.close
 
+    def _run_case(link_idx_name: str, uid: int, *, expect_ok: bool) -> None:
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        fake_fd = 100
 
-def test_sanitizer_multiline_and_crlf_header_idempotency() -> None:
-    tok = _join("Fold", "Secret", "778899")
-    cases = [
-        ("lf_bearer_folded", _join("Auth", "orization: ", "Bea", "rer\n  ", tok)),
-        ("crlf_bearer_folded", _join("Auth", "orization: ", "Bea", "rer\r\n  ", tok)),
-        ("lf_empty_bearer", _join("Auth", "orization:\n  ", "Bea", "rer ", tok)),
-        ("crlf_empty_bearer", _join("Auth", "orization:\r\n  ", "Bea", "rer ", tok)),
-        ("lf_red_folded", _join("Auth", "orization: [REDACTED]\n  ", tok)),
-        ("crlf_cookie_folded", _join("Coo", "kie:\r\n  sid=", tok)),
-        ("lf_next_hdr", _join("Auth", "orization: ", "Bea", "rer ", tok, "\nHost: example.com")),
-    ]
-    for label, raw in cases:
-        once = mod.sanitize_diagnostic(raw)
-        twice = mod.sanitize_diagnostic(once)
-        assert tok not in once, f"{label} leaked secret on pass 1: {once!r}"
-        assert "[REDACTED]" in once, f"{label} missing [REDACTED]: {once!r}"
-        assert once == twice, f"{label} not idempotent:\n  once ={once!r}\n  twice={twice!r}"
+        def _fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            nonlocal fake_fd
+            if path == "/":
+                fake_fd += 1
+                opened_fds.append(fake_fd)
+                return fake_fd
+            if path == link_idx_name and (flags & getattr(os, "O_NOFOLLOW", 0)):
+                raise OSError(_errno.ELOOP, "symlink encountered")
+            fake_fd += 1
+            opened_fds.append(fake_fd)
+            return fake_fd
+
+        def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> os.stat_result:
+            if path == link_idx_name:
+                return os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, uid, 0, 10, 0, 0, 0))
+            return real_lstat("/")
+
+        def _fake_close(fd: int) -> None:
+            closed_fds.append(fd)
+
+        monkeypatch.setattr(mod.os, "open", _fake_open)
+        monkeypatch.setattr(mod.os, "lstat", _fake_lstat)
+        monkeypatch.setattr(mod.os, "close", _fake_close)
+
+        if expect_ok:
+            fd = mod._open_dir_walk_fd(Path("/var/folders/aa/bb"))
+            assert fd > 100
+            assert set(opened_fds[:-1]) == set(closed_fds)
+        else:
+            with pytest.raises(ValueError, match="symlink"):
+                mod._open_dir_walk_fd(Path("/var/folders/aa/bb"))
+            assert set(opened_fds) == set(closed_fds)
+        monkeypatch.setattr(mod.os, "open", real_open)
+        monkeypatch.setattr(mod.os, "lstat", real_lstat)
+        monkeypatch.setattr(mod.os, "close", real_close)
+
+    # Root-owned /var at idx == 0 allowed
+    _run_case("var", 0, expect_ok=True)
+    # Non-root /var at idx == 0 rejected
+    _run_case("var", 501, expect_ok=False)
+    # Deeper root-owned symlink rejected
+    _run_case("folders", 0, expect_ok=False)
 
 
 def test_atomic_write_secret_dir_fsync_error_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1181,9 +939,9 @@ def test_atomic_write_secret_dir_fsync_error_handling(tmp_path: Path, monkeypatc
     for fatal_err in (_errno.EIO, _errno.ENOSPC):
         call_count = [0]
 
-        def _fail_dir_fsync(fd: int, err: int = fatal_err) -> None:
-            call_count[0] += 1
-            if call_count[0] == 2:
+        def _fail_dir_fsync(fd: int, err: int = fatal_err, counts: list[int] = call_count) -> None:
+            counts[0] += 1
+            if counts[0] == 2:
                 raise OSError(err, "simulated dir fsync failure")
             real_fsync(fd)
 
@@ -1200,9 +958,9 @@ def test_atomic_write_secret_dir_fsync_error_handling(tmp_path: Path, monkeypatc
     for ok_err in ignorable:
         call_count = [0]
 
-        def _ignore_dir_fsync(fd: int, err: int = ok_err) -> None:
-            call_count[0] += 1
-            if call_count[0] == 2:
+        def _ignore_dir_fsync(fd: int, err: int = ok_err, counts: list[int] = call_count) -> None:
+            counts[0] += 1
+            if counts[0] == 2:
                 raise OSError(err, "simulated ignorable dir fsync error")
             real_fsync(fd)
 
@@ -1260,45 +1018,3 @@ def test_run_subprocess_bounded_truncation_timeout_and_env_allowlist(monkeypatch
     assert blocked_var not in env_keys
     assert "PATH" in env_keys
     assert "HOME" in env_keys
-
-
-def test_sanitizer_adversarial_linear_time() -> None:
-    adversarial_inputs: list[tuple[str, str]] = [
-        ("https_repeat", "https://" * 8000),
-        ("https_long_host", "https://" + "a" * 60_000),
-        ("https_colon_repeat", "https://" + "a:b" * 20_000),
-        ("https_at_repeat", "https://" + "u@" * 25_000),
-        ("https_bare_at_50k", "https://@" * 5555),
-        ("https_ats_up_4k", _join("https://", "u", ":", "p", "@") * 4000),
-        ("https_ats_up_8k", _join("https://", "u", ":", "p", "@") * 8000),
-        ("https_a_at_50k", "https://a@" * 5000),
-        ("url_query_x", "https://a?" + "x=1&" * 15_000),
-        ("url_query_tok", "https://a?" + "t" + "oken=" * 10_000),
-        ("kv_tok_5000", "t" + "oken=" * 5000),
-        ("proto_rel_colon", "//" + "a:" * 30_000),
-        ("kv_long_val", _join("pass", "word=") + "a" * 60_000),
-        ("kv_unclosed_quote", _join("pass", 'word="') + "a" * 60_000),
-        ("kv_many_unclosed", _join('"', "sec", 'ret": "') * 5500),
-        ("kv_boundary_prefix", "a_t" + "oken_" * 10_000 + "=1"),
-        ("bearer_long", _join("Auth", "orization: ", "Bea", "rer ") + "a" * 60_000),
-        ("auth_red_2700", _join("Auth", "orization: [REDACTED] ") * 2700),
-        ("auth_bearer_3000", _join("Auth", "orization: ", "Bea", "rer tok ") * 3000),
-        ("50k_auth_nl", _join("Auth", "orization: ", "Bea", "rer x\n") * 2100),
-        ("50k_basic", _join("Ba", "sic ") * 8333),
-        ("bare_at_slash_50k", "a@/" * 16_666),
-        ("https_slash_pw_50k", "https://u:/@" * 4200),
-        ("https_empty_slash_50k", "https://:/@" * 4500),
-        ("sigv4_repeat", "AWS4-HMAC-SHA256 " * 3500),
-        ("pem_repeat", _join("-----BEGIN ", "PRIVATE ", "KEY-----\n") * 2200),
-        ("osc_unterminated", "\x1b]" + "a" * 60_000),
-        ("csi_repeat", "\x1b[" + "1;" * 30_000),
-        ("eyj_long", _join("ey", "J") + "a" * 60_000),
-        ("ak_repeat", _join("AK", "IA") * 15_000),
-    ]
-    assert len(adversarial_inputs) == 30
-    for label, payload in adversarial_inputs:
-        t0 = time.perf_counter()
-        out = mod.sanitize_diagnostic(payload)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 0.1, f"{label} took {elapsed:.4f}s (limit 0.1s)"
-        assert isinstance(out, str)

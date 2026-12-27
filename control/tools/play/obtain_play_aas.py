@@ -39,6 +39,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 
+_LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from diag_redact import DEFAULT_MAX_LEN as _DEFAULT_MAX_LEN
+from diag_redact import REDACTED as REDACTED
+from diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic
+
 EMBEDDED_SETUP = "https://accounts.google.com/EmbeddedSetup"
 ALLOWED_EMBEDDED_SETUP_HOSTS: tuple[str, ...] = ("accounts.google.com",)
 
@@ -59,7 +67,9 @@ MAX_TIMEOUT_SECONDS = 86_400
 MAX_POLL_SECONDS = 3600.0
 MAX_HTTP_TIMEOUT_SECONDS = 300.0
 APKEEP_TIMEOUT_SECONDS = 120.0
-MAX_DIAGNOSTIC_LEN = 512
+MAX_DIAGNOSTIC_LEN = _DEFAULT_MAX_LEN
+_MAX_DIAG_RAW_CHARS = 65_536
+_ROOT_OS_SYMLINKS = frozenset({"var", "tmp", "etc"})
 
 _IGNORABLE_DIR_FSYNC_ERRNOS = frozenset(
     {
@@ -108,7 +118,6 @@ _SUBPROCESS_ENV_ALLOWLIST = frozenset(
 
 _UNSAFE_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _FAST_PRINTABLE_ASCII_RE = re.compile(r"^[\x20-\x7e]*\Z")
-_FAST_PRINTABLE_ASCII_NL_RE = re.compile(r"^[\x20-\x7e\r\n]*\Z")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-/+=:]+$")
 _EMAIL_SHELL_SAFE_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z0-9\-]+$")
 _AAS_EXTRACT_RE = re.compile(r"(aas_et/[A-Za-z0-9_\-]+)")
@@ -274,1474 +283,65 @@ def _resolve_config_paths() -> tuple[Path, Path, Path]:
 
 
 # ---------------------------------------------------------------------------
-# Day-1 O(N) idempotent diagnostic sanitizer
+# Diagnostic sanitizer (delegates to control/lib/diag_redact.py)
 # ---------------------------------------------------------------------------
 
-_REDACTED = "[REDACTED]"
-
-_PROSE_BEARER_WORDS = frozenset(
-    {
-        "token",
-        "tokens",
-        "header",
-        "headers",
-        "auth",
-        "authentication",
-        "authorization",
-        "missing",
-        "required",
-        "invalid",
-        "expired",
-        "failed",
-        "scheme",
-        "value",
-        "credentials",
-        "credential",
-        "not",
-        "is",
-        "was",
-        "for",
-        "provided",
-        "found",
-        "rejected",
-        "denied",
-        "absent",
-        "empty",
-        "none",
-        "null",
-        "error",
-        "check",
-    }
+_PLAY_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"oauth2_4/[A-Za-z0-9_.\-/+=:]+"
+    r"|aas_et/[A-Za-z0-9_.\-/+=:]+"
+    r"|aas_(?!token(?:\.tmp)?\b|redacted\b)[A-Za-z0-9_.\-/+=:]{8,}"
+    r")"
 )
-
-_LINE_BREAK_CHARS = frozenset({"\r", "\n", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", "\t"})
-
-_PEM_HEADER_RE = re.compile(
-    r"-----BEGIN (?:[A-Z0-9 ]{1,32} )?"
-    r"(?:PRIVATE KEY|ENCRYPTED PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK|"
-    r"SSH2 ENCRYPTED PRIVATE KEY|EC PRIVATE KEY|RSA PRIVATE KEY|DSA PRIVATE KEY)-----"
+_PLAY_OAUTH_FLAG_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(--oauth-token(?:[ \t]*=[ \t]*|[ \t]+))("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\][^\s;,\]}]*|[^\s;,\]}]+)"""
 )
-_PEM_END_RE = re.compile(
-    r"-----END (?:[A-Z0-9 ]{1,32} )?"
-    r"(?:PRIVATE KEY|ENCRYPTED PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK|"
-    r"SSH2 ENCRYPTED PRIVATE KEY|EC PRIVATE KEY|RSA PRIVATE KEY|DSA PRIVATE KEY)-----"
-)
-
-_AUTH_HEADER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])"
-    r"(?P<q>\\\"|\\'|[\"']?)(?P<hdr>proxy-authorization|authorization|set-cookie|cookie)(?P=q)"
-    r"(?P<sep>[ \t]*[:=][ \t]*)"
-)
-
-_SIGV4_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])AWS4-HMAC-SHA256[ \t]+(?!\[REDACTED\](?![A-Za-z0-9_/=+.\-]))[^\r\n\"']+")
-
-_STANDALONE_TOKEN_SPECS: tuple[tuple[re.Pattern[str], str, tuple[str, ...]], ...] = (
-    # Google Play / OAuth / API credentials
-    (re.compile(r"(?<![A-Za-z0-9_.\-/])aas_et/[A-Za-z0-9_.\-/+=]+"), "redact", ("aas_et/",)),
-    (re.compile(r"(?<![A-Za-z0-9_.\-/])aas_[A-Za-z0-9_.\-/+=]{8,}"), "redact", ("aas_",)),
-    (re.compile(r"(?<![A-Za-z0-9_.\-/])oauth2_4/[A-Za-z0-9_.\-/+=]+"), "redact", ("oauth2_4/",)),
-    (re.compile(r"(?<![A-Za-z0-9_.\-/])ya29\.[A-Za-z0-9_.\-/+=]+"), "redact", ("ya29.",)),
-    (re.compile(r"(?<![A-Za-z0-9_.\-/])1//[A-Za-z0-9_\-]{20,}"), "redact", ("1//",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])AIza[0-9A-Za-z_\-]{20,}"), "redact", ("AIza",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])GOCSPX-[A-Za-z0-9_\-]{16,}"), "redact", ("GOCSPX-",)),
-    # AWS SigV4 credential fragments (before access key IDs so full scope is redacted)
-    (
-        re.compile(r"(?i)(?<![A-Za-z0-9_\-])Credential=[A-Za-z0-9_/+.\-]+/aws4_request(?![A-Za-z0-9_])"),
-        "credential",
-        ("aws4_request",),
-    ),
-    # AWS access key IDs
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|AROA|ASCA)[0-9A-Z]{16}(?![A-Za-z0-9])"
-        ),
-        "redact",
-        ("AKIA", "ASIA", "ABIA", "ACCA", "AGPA", "AIDA", "AIPA", "ANPA", "ANVA", "AROA", "ASCA"),
-    ),
-    # GitHub / GitLab / Slack / webhooks
-    (
-        re.compile(r"(?<![A-Za-z0-9_\-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
-        "redact",
-        ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
-    ),
-    (re.compile(r"(?<![A-Za-z0-9_\-])github_pat_[A-Za-z0-9_]{20,}"), "redact", ("github_pat_",)),
-    (
-        re.compile(r"(?<![A-Za-z0-9_\-])(?:glpat|gloas|gldt|glrt)-[A-Za-z0-9_\-]{16,}"),
-        "redact",
-        ("glpat-", "gloas-", "gldt-", "glrt-"),
-    ),
-    (re.compile(r"(?<![A-Za-z0-9_\-])(?:xox[aboprs]|xapp)-[A-Za-z0-9\-]{10,}"), "redact", ("xox", "xapp-")),
-    (
-        re.compile(r"(?i)(?:https?://)?hooks\.slack\.com/services/(?!\[REDACTED\](?![^\s\"'<>)\],;]))[^\s\"'<>)\],;]+"),
-        "webhook",
-        ("hooks.slack.com",),
-    ),
-    (
-        re.compile(
-            r"(?i)(?:https?://)?(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/(?!\[REDACTED\](?![^\s\"'<>)\],;]))[^\s\"'<>)\],;]+"
-        ),
-        "webhook",
-        ("discord",),
-    ),
-    (
-        re.compile(
-            r"(?i)(?:https?://)?[A-Za-z0-9.\-]+\.webhook\.office\.com/(?!\[REDACTED\](?![^\s\"'<>)\],;]))[^\s\"'<>)\],;]+"
-        ),
-        "webhook",
-        ("webhook.office.com",),
-    ),
-    # AI / SaaS / Package / Infra tokens
-    (
-        re.compile(r"(?<![A-Za-z0-9_\-])sk-(?:proj-|ant-|live-|test-|svcacct-|or-v1-)?[A-Za-z0-9_\-]{16,}"),
-        "redact",
-        ("sk-",),
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_\-])(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}"),
-        "redact",
-        ("_live_", "_test_"),
-    ),
-    (re.compile(r"(?<![A-Za-z0-9_\-])whsec_[A-Za-z0-9]{16,}"), "redact", ("whsec_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"), "redact", ("SG.",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])key-[0-9a-fA-F]{32}(?![0-9a-fA-F])"), "redact", ("key-",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])npm_[A-Za-z0-9]{20,}"), "redact", ("npm_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])pypi-[A-Za-z0-9_\-]{20,}"), "redact", ("pypi-",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])hf_[A-Za-z0-9]{20,}"), "redact", ("hf_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])hv[sb]\.[A-Za-z0-9_\-]{16,}"), "redact", ("hvs.", "hvb.")),
-    (re.compile(r"(?<![A-Za-z0-9_.\-/])s\.[A-Za-z0-9]{24}(?![A-Za-z0-9_.\-/])"), "redact", ("s.",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])do[por]_v1_[0-9a-fA-F]{32,}"), "redact", ("_v1_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])tskey-(?:auth|api|client|ephemeral)-[A-Za-z0-9_\-]{10,}"), "redact", ("tskey-",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])AGE-SECRET-KEY-1[0-9A-Z]{20,}"), "redact", ("AGE-SECRET-KEY-1",)),
-    (re.compile(r"(?<![0-9A-Za-z])[0-9]{8,11}:AA[A-Za-z0-9_\-]{30,}"), "redact", (":AA",)),
-    (
-        re.compile(r"(?<![A-Za-z0-9_\-])shp(?:at|pa|ca|ss)_[0-9a-fA-F]{20,}"),
-        "redact",
-        ("shpat_", "shppa_", "shpca_", "shpss_"),
-    ),
-    (re.compile(r"(?<![A-Za-z0-9_\-])lin_api_[A-Za-z0-9]{20,}"), "redact", ("lin_api_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])dp\.st\.[A-Za-z0-9_.\-]{16,}"), "redact", ("dp.st.",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])sbp_[0-9a-fA-F]{20,}"), "redact", ("sbp_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])pscale_tkn_[A-Za-z0-9_\-]{20,}"), "redact", ("pscale_tkn_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])ATATT3x[A-Za-z0-9_\-+=]{20,}"), "redact", ("ATATT3x",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])glsa_[A-Za-z0-9_]{20,}"), "redact", ("glsa_",)),
-    (re.compile(r"(?<![A-Za-z0-9_\-])vercel_[A-Za-z0-9_]{20,}"), "redact", ("vercel_",)),
-    # JWTs (including unsigned alg:none tokens)
-    (re.compile(r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]*"), "redact", ("eyJ",)),
-    # Base64 PKCS#1/PKCS#8 private key body prefix
-    (re.compile(r"(?<![A-Za-z0-9+/=])MII" r"E[A-Za-z0-9+/=]{24,}"), "redact", ("MII" + "E",)),
-)
-
-_URL_SECRET_QUERY_KEYS = frozenset(
-    {
-        "token",
-        "access_token",
-        "auth_token",
-        "refresh_token",
-        "id_token",
-        "oauth_token",
-        "aas_token",
-        "session_token",
-        "session",
-        "session_id",
-        "sessionid",
-        "jsessionid",
-        "phpsessid",
-        "api_key",
-        "api-key",
-        "apikey",
-        "key",
-        "client_secret",
-        "client-secret",
-        "secret",
-        "secret_key",
-        "password",
-        "passwd",
-        "pwd",
-        "auth",
-        "sig",
-        "signature",
-        "sas",
-        "sharedaccesssignature",
-        "accountkey",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-goog-signature",
-        "x-goog-credential",
-        "awsaccesskeyid",
-        "googleaccessid",
-        "private_key",
-        "code",
-        "credential",
-    }
-)
-
-_KV_KEYS_SET = frozenset(
-    {
-        "aws_secret_access_key",
-        "aws_session_token",
-        "aws_access_key_id",
-        "awsaccesskeyid",
-        "shared_access_signature",
-        "sharedaccesssignature",
-        "database_password",
-        "database-password",
-        "x-amz-security-token",
-        "x-amz-credential",
-        "x-amz-signature",
-        "x-goog-api-key",
-        "x-gitlab-token",
-        "x-vault-token",
-        "x-access-token",
-        "x_access_token",
-        "x-auth-token",
-        "x_auth_token",
-        "x-api-key",
-        "x_api_key",
-        "anthropic_api_key",
-        "openai_api_key",
-        "litellm_master_key",
-        "litellm_api_key",
-        "stripe_api_key",
-        "github_token",
-        "gitlab_token",
-        "slack_token",
-        "gh_token",
-        "gplay_aas_token",
-        "gplay_auth_token",
-        "client_secret",
-        "client-secret",
-        "access_token",
-        "access-token",
-        "access_key",
-        "access-key",
-        "refresh_token",
-        "refresh-token",
-        "session_token",
-        "session-token",
-        "session_id",
-        "session-id",
-        "bearer_token",
-        "bearer-token",
-        "oauth_token",
-        "oauth-token",
-        "aas_token",
-        "aas-token",
-        "auth_token",
-        "auth-token",
-        "csrf_token",
-        "csrf-token",
-        "xsrf_token",
-        "xsrf-token",
-        "id_token",
-        "id-token",
-        "bot_token",
-        "bot-token",
-        "webhook_secret",
-        "webhook-secret",
-        "signing_secret",
-        "signing-secret",
-        "signing_key",
-        "signing-key",
-        "encryption_key",
-        "encryption-key",
-        "master_key",
-        "master-key",
-        "private_key",
-        "private-key",
-        "private-token",
-        "private_token",
-        "secret_key",
-        "secret-key",
-        "db_password",
-        "db-password",
-        "account_key",
-        "account-key",
-        "accountkey",
-        "api_key",
-        "api-key",
-        "apikey",
-        "passphrase",
-        "password",
-        "passwd",
-        "pwd",
-        "credential",
-        "credentials",
-        "signature",
-        "sig",
-        "secret",
-        "token",
-        "jwt",
-        "dsn",
-        "auth",
-    }
-)
-
-_KV_ENTRY_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
-    r"(?P<q>\\\"|\\'|[\"']?)(?P<key>[A-Za-z](?:[A-Za-z0-9_-]|%(?:25)?(?:5f|2d)){1,55})(?P=q)"
-    r"(?P<sep>[ \t]*[=:][ \t]*|%(?:25)?3d)"
-)
-
-_CLI_FLAG_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])"
-    r"(?P<flag>--(?:oauth-token|aas-token|auth-token|access-token|refresh-token|"
-    r"api-key|apikey|client-secret|secret-key|private-key|password|passwd|passphrase|"
-    r"bearer|credential|secret|token)|-t)"
-    r"(?P<sep>=|[ \t]+)"
-)
-
-_SCHEME_URL_RE = re.compile(r"(?i)(?<![A-Za-z0-9+.\-])(?:[A-Za-z][A-Za-z0-9+.\-]{0,31})(?:://|:\\/\\/)")
-_ENC_SCHEME_URL_RE = re.compile(r"(?i)(?<![A-Za-z0-9+.\-])(?:[A-Za-z][A-Za-z0-9+.\-]{0,31})%3a(?:%2f){2}")
-_PROTO_REL_URL_RE = re.compile(r"(?:^|(?<=[\s\"'(=,\[]))//")
-_BARE_AT_SLASH_RE = re.compile(r"(?i)(?:@|%40)(?:/|\\/|%2f)")
-
-_URL_QUERY_KV_RE = re.compile(
-    r"(?i)(?:[?&;#]|%(?:25)?(?:3f|26|23|3b))"
-    r"(?P<key>(?:[A-Za-z0-9_\-]|%(?:25)?(?:5f|2d))+)"
-    r"(?P<eq>=|%(?:25)?3d)"
-)
-
-_STANDALONE_BEARER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic|SSWS|Digest)(?P<ws>[ \t]+)")
-_STANDALONE_HAWK_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])Hawk(?P<ws>[ \t]+)")
-_YAML_BLOCK_KEY_RE = re.compile(
-    r"^(?P<indent>[ \t]*)(?:-[ \t]+)?(?P<q>[\"']?)(?P<key>[A-Za-z][A-Za-z0-9_-]{1,35})(?P=q)"
-    r"[ \t]*:[ \t]*[|>][+-]?[1-9]?[ \t]*$"
-)
-
-_AUTH_SCHEME_NAMES = frozenset(
-    {
-        "bearer",
-        "basic",
-        "digest",
-        "hawk",
-        "token",
-        "apikey",
-        "bot",
-        "mac",
-        "oauth",
-        "negotiate",
-        "ntlm",
-        "ssws",
-        "aws4-hmac-sha256",
-    }
-)
-_PROSE_DIGEST_WORDS = _PROSE_BEARER_WORDS | frozenset(
-    {
-        "mismatch",
-        "verified",
-        "computed",
-        "expected",
-        "actual",
-        "check",
-        "algorithm",
-        "header",
-        "sha256",
-        "sha512",
-        "md5",
-    }
-)
-_HAWK_ATTR_KEYS = frozenset({"id", "ts", "nonce", "ext", "mac", "app", "dlg", "hash"})
+_PLAY_PLACEHOLDERS = frozenset({"", "[redacted]", "<redacted>", "***", "none", "null", "true", "false"})
 
 
-def _strip_ansi_and_controls(text: str, *, collapse_linebreaks: bool) -> str:
-    """Single-pass O(N) ANSI/OSC/DCS/CSI/ESC and Cc/Cf/Cs/Zl/Zp stripper."""
-    if collapse_linebreaks:
-        if _FAST_PRINTABLE_ASCII_RE.match(text) is not None:
-            return text
-    elif _FAST_PRINTABLE_ASCII_NL_RE.match(text) is not None:
+def _redact_play_oauth_flag(match: re.Match[str]) -> str:
+    prefix, raw_val = match.group(1), match.group(2)
+    if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+        inner = raw_val[1:-1]
+        if inner.strip().lower() in _PLAY_PLACEHOLDERS:
+            return match.group(0)
+        return f"{prefix}{raw_val[0]}{REDACTED}{raw_val[0]}"
+    if raw_val.strip().lower() in _PLAY_PLACEHOLDERS:
+        return match.group(0)
+    return f"{prefix}{REDACTED}"
+
+
+def _redact_play_secrets(text: str) -> str:
+    if not text:
         return text
-    out: list[str] = []
-    n = len(text)
-    i = 0
-    while i < n:
-        ch = text[i]
-        code = ord(ch)
-
-        # ESC (0x1B) or 8-bit C1 string/CSI introducers
-        if code == 0x1B:
-            if i + 1 >= n:
-                i += 1
-                continue
-            nxt = text[i + 1]
-            # String sequences: OSC ']', DCS 'P', SOS 'X', PM '^', APC '_'
-            if nxt in "]PX^_":
-                i += 2
-                while i < n:
-                    c2 = text[i]
-                    o2 = ord(c2)
-                    if o2 == 0x07 or o2 == 0x9C:
-                        i += 1
-                        break
-                    if o2 == 0x1B and i + 1 < n and text[i + 1] == "\\":
-                        i += 2
-                        break
-                    i += 1
-                continue
-            # CSI '['
-            if nxt == "[":
-                i += 2
-                while i < n and 0x30 <= ord(text[i]) <= 0x3F:
-                    i += 1
-                while i < n and 0x20 <= ord(text[i]) <= 0x2F:
-                    i += 1
-                if i < n and 0x40 <= ord(text[i]) <= 0x7E:
-                    i += 1
-                continue
-            # Other 2-byte / nF ESC sequences
-            i += 1
-            while i < n and 0x20 <= ord(text[i]) <= 0x2F:
-                i += 1
-            if i < n and 0x30 <= ord(text[i]) <= 0x7E:
-                i += 1
-            continue
-
-        if code in (0x90, 0x98, 0x9D, 0x9E, 0x9F):
-            i += 1
-            while i < n:
-                o2 = ord(text[i])
-                if o2 == 0x07 or o2 == 0x9C:
-                    i += 1
-                    break
-                if o2 == 0x1B and i + 1 < n and text[i + 1] == "\\":
-                    i += 2
-                    break
-                i += 1
-            continue
-
-        if code == 0x9B:
-            i += 1
-            while i < n and 0x30 <= ord(text[i]) <= 0x3F:
-                i += 1
-            while i < n and 0x20 <= ord(text[i]) <= 0x2F:
-                i += 1
-            if i < n and 0x40 <= ord(text[i]) <= 0x7E:
-                i += 1
-            continue
-
-        if ch in _LINE_BREAK_CHARS:
-            if collapse_linebreaks:
-                if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
-                    i += 2
-                else:
-                    i += 1
-                out.append(" ")
-            else:
-                if ch in ("\r", "\n"):
-                    out.append(ch)
-                else:
-                    out.append(" ")
-                i += 1
-            continue
-
-        cat = unicodedata.category(ch)
-        if cat in _UNSAFE_UNICODE_CATEGORIES:
-            i += 1
-            continue
-
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _redact_pem_blocks(text: str) -> str:
-    """Linear-time PEM/PGP/SSH private key block redactor."""
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    while cursor < n:
-        m = _PEM_HEADER_RE.search(text, cursor)
-        if m is None:
-            out.append(text[cursor:])
-            break
-        out.append(text[cursor : m.start()])
-        out.append(_REDACTED)
-        end_m = _PEM_END_RE.search(text, m.end())
-        if end_m is None:
-            break
-        cursor = end_m.end()
-    return "".join(out)
-
-
-def _normalize_pct_key(key_low: str) -> str:
-    if "%" not in key_low:
-        return key_low
-    return key_low.replace("%255f", "_").replace("%5f", "_").replace("%252d", "-").replace("%2d", "-")
-
-
-def _encoded_stop_tokens(encoded_eq: str) -> tuple[str, ...]:
-    if encoded_eq == "%253d":
-        return ("%2526", "%2523", "%2520", "%253b", "%26", "%23", "%20", "%3b")
-    if encoded_eq == "%3d":
-        return ("%26", "%23", "%20", "%3b")
-    return ()
-
-
-def _matches_encoded_stop(text: str, pos: int, encoded_stops: tuple[str, ...]) -> bool:
-    if not encoded_stops or pos >= len(text) or text[pos] != "%":
-        return False
-    low5 = text[pos : pos + 5].lower()
-    low3 = low5[:3]
-    return low5 in encoded_stops or low3 in encoded_stops
-
-
-def _scan_quoted_end(text: str, start: int, quote: str) -> int:
-    """Return index just after matching closing quote, or len(text) if unclosed."""
-    n = len(text)
-    i = start + 1
-    while i < n:
-        ch = text[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == quote:
-            return i + 1
-        if ch in ("\r", "\n"):
-            return i
-        i += 1
-    return n
-
-
-def _scan_escaped_quoted_end(text: str, start: int, quote_char: str) -> int:
-    """Return index just after matching backslash-escaped quote (e.g. \\\"), or EOL/EOF."""
-    n = len(text)
-    i = start + 2
-    while i < n:
-        ch = text[i]
-        if ch in ("\r", "\n"):
-            return i
-        if ch == "\\" and i + 1 < n:
-            if text[i + 1] == quote_char:
-                return i + 2
-            i += 2
-            continue
-        i += 1
-    return n
-
-
-def _redact_yaml_block_secrets(text: str) -> str:
-    """Linearly redact YAML block scalar values (| / >) for secret keys before collapsing newlines."""
-    lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    i = 0
-    total = len(lines)
-    while i < total:
-        line = lines[i]
-        stripped_nl = line.rstrip("\r\n")
-        nl = line[len(stripped_nl) :]
-        m = _YAML_BLOCK_KEY_RE.match(stripped_nl)
-        if m is None:
-            out.append(line)
-            i += 1
-            continue
-        key_low = m.group("key").lower()
-        if key_low not in _KV_KEYS_SET and key_low not in (
-            "authorization",
-            "proxy-authorization",
-            "cookie",
-            "set-cookie",
-        ):
-            out.append(line)
-            i += 1
-            continue
-        key_indent_len = len(m.group("indent"))
-        colon_pos = stripped_nl.find(":", m.end("key"))
-        prefix = stripped_nl[: colon_pos + 1]
-        out.append(f"{prefix} {_REDACTED}{nl}")
-        i += 1
-        while i < total:
-            nxt = lines[i]
-            nxt_stripped = nxt.rstrip("\r\n")
-            if not nxt_stripped.strip():
-                i += 1
-                continue
-            nxt_indent = len(nxt_stripped) - len(nxt_stripped.lstrip(" \t"))
-            if nxt_indent > key_indent_len:
-                i += 1
-                continue
-            break
-    return "".join(out)
-
-
-def _skip_hws(text: str, pos: int) -> int:
-    n = len(text)
-    while pos < n and text[pos] in (" ", "\t"):
-        pos += 1
-    return pos
-
-
-def _consume_auth_quoted_smuggled_tail(text: str, vend: int, *, key_was_quoted: bool) -> int:
-    """Consume smuggled trailing unquoted/quoted tokens immediately following a quoted auth value."""
-    n = len(text)
-    stop_delims = ",}]" if key_was_quoted else ",}])"
-    pos = vend
-    while pos < n:
-        ws_end = _skip_hws(text, pos)
-        if ws_end >= n or text[ws_end] in ("\r", "\n"):
-            return pos
-        ch = text[ws_end]
-        if ch in stop_delims:
-            return pos
-        if ws_end == pos:
-            # Glued non-delimiter token right after closing quote
-            pass
-        if text[ws_end : ws_end + 2] in ('\\"', "\\'"):
-            q_end = _scan_escaped_quoted_end(text, ws_end, text[ws_end + 1])
-            after_q = _skip_hws(text, q_end)
-            if key_was_quoted and after_q < n and text[after_q] == ":":
-                return pos
-            pos = q_end
-            continue
-        if ch in ('"', "'"):
-            q_end = _scan_quoted_end(text, ws_end, ch)
-            after_q = _skip_hws(text, q_end)
-            if key_was_quoted and after_q < n and text[after_q] == ":":
-                return pos
-            pos = q_end
-            continue
-        if not key_was_quoted:
-            # Unquoted header name: consume through end of line
-            t_end = ws_end
-            while t_end < n and text[t_end] not in ("\r", "\n"):
-                t_end += 1
-            return t_end
-        t_end = ws_end
-        while t_end < n and text[t_end] not in " \t\r\n,}]":
-            t_end += 1
-        pos = t_end
-    return pos
-
-
-def _redact_auth_headers(text: str) -> str:
-    """Line-bounded linear redactor for Authorization/Proxy-Authorization/Cookie/Set-Cookie."""
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    for m in _AUTH_HEADER_RE.finditer(text):
-        if m.start() < cursor:
-            continue
-        out.append(text[cursor : m.end()])
-        hdr = m.group("hdr").lower()
-        q = m.group("q")
-        vstart = m.end()
-
-        if vstart >= n:
-            cursor = vstart
-            continue
-
-        is_auth_hdr = hdr in ("authorization", "proxy-authorization")
-        colon_sep = m.group("sep").lstrip().startswith(":")
-
-        # Handle JSON-escaped quoted values like \"Authorization\": \"Bearer xyz\"
-        if text[vstart : vstart + 2] in ('\\"', "\\'") and (q or colon_sep):
-            vq = text[vstart : vstart + 2]
-            qch = vq[1]
-            vend = _scan_escaped_quoted_end(text, vstart, qch)
-            has_close = vend >= vstart + 4 and text[vend - 2 : vend] == vq
-            inner = text[vstart + 2 : vend - 2 if has_close else vend]
-            closing = vq if has_close else ""
-            tail_end = _consume_auth_quoted_smuggled_tail(text, vend, key_was_quoted=bool(q))
-            if tail_end > vend:
-                inner = f"{inner} {text[vend:tail_end].strip()}"
-                vend = tail_end
-            if is_auth_hdr:
-                out.append(vq + _redact_auth_value(inner) + closing)
-            else:
-                out.append(vq + (_REDACTED if inner.strip() else "") + closing)
-            cursor = vend
-            continue
-
-        # Handle quoted JSON/dict values like "Authorization": "Bearer xyz"
-        if text[vstart] in ("'", '"') and (q or colon_sep):
-            vq = text[vstart]
-            vend = _scan_quoted_end(text, vstart, vq)
-            has_close = vend > vstart + 1 and text[vend - 1] == vq
-            inner = text[vstart + 1 : vend - 1 if has_close else vend]
-            closing = vq if has_close else ""
-            tail_end = _consume_auth_quoted_smuggled_tail(text, vend, key_was_quoted=bool(q))
-            if tail_end > vend:
-                inner = f"{inner} {text[vend:tail_end].strip()}"
-                vend = tail_end
-            if is_auth_hdr:
-                out.append(vq + _redact_auth_value(inner) + closing)
-            else:
-                out.append(vq + (_REDACTED if inner.strip() else "") + closing)
-            cursor = vend
-            continue
-
-        # Unquoted header value runs to end of line
-        vend = vstart
-        while vend < n and text[vend] not in ("\r", "\n"):
-            vend += 1
-        raw_val = text[vstart:vend]
-        if is_auth_hdr:
-            out.append(_redact_auth_value(raw_val))
-        else:
-            out.append(_REDACTED if raw_val.strip() else raw_val)
-        cursor = vend
-
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_auth_value(raw_val: str) -> str:
-    stripped = raw_val.strip()
-    if not stripped or stripped == _REDACTED:
-        return raw_val
-    parts = stripped.split(None, 1)
-    if len(parts) == 2:
-        scheme = parts[0]
-        if scheme.lower() in _AUTH_SCHEME_NAMES:
-            return f"{scheme} {_REDACTED}"
-    return _REDACTED
-
-
-def _is_escaped_quote_stop(text: str, pos: int) -> bool:
-    return text[pos] == "\\" and pos + 1 < len(text) and text[pos + 1] in ('"', "'")
-
-
-def _is_already_redacted_at(
-    text: str,
-    vstart: int,
-    stop_chars: str,
-    *,
-    encoded_stops: tuple[str, ...] = (),
-) -> int | None:
-    """If text[vstart:] starts with exact [REDACTED] followed by EOF or a real stop char, return end index."""
-    if not text.startswith(_REDACTED, vstart):
-        return None
-    n = len(text)
-    end = vstart + len(_REDACTED)
-    if end >= n:
-        return end
-    ch = text[end]
-    if ch == "\\" and _is_escaped_quote_stop(text, end):
-        return end
-    if encoded_stops and ch == "%" and _matches_encoded_stop(text, end, encoded_stops):
-        return end
-    if ch == "]":
-        p = end
-        while p < n and text[p] == "]":
-            p += 1
-        if p >= n:
-            return end
-        pch = text[p]
-        if pch in stop_chars:
-            return end
-        if pch == "\\" and _is_escaped_quote_stop(text, p):
-            return end
-        if encoded_stops and pch == "%" and _matches_encoded_stop(text, p, encoded_stops):
-            return end
-        return None
-    if ch in stop_chars:
-        return end
-    return None
-
-
-def _scan_unquoted_value_end(
-    text: str,
-    vstart: int,
-    stop_chars: str,
-    *,
-    encoded_stops: tuple[str, ...] = (),
-) -> int:
-    """Scan an unquoted secret value linearly without leaving [[REDACTED]]<tok> or [REDACTED]]<tok> behind."""
-    n = len(text)
-    vend = vstart
-    open_brackets = 0
-    while vend < n:
-        ch = text[vend]
-        if ch == "[":
-            if text.startswith(_REDACTED, vend):
-                vend += len(_REDACTED)
-                continue
-            open_brackets += 1
-            vend += 1
-            continue
-        if ch == "]":
-            p = vend
-            while p < n and text[p] == "]":
-                p += 1
-            if p >= n:
-                trailing_smug = False
-            else:
-                pch = text[p]
-                trailing_smug = (
-                    pch not in stop_chars
-                    and not (pch == "\\" and _is_escaped_quote_stop(text, p))
-                    and not (encoded_stops and pch == "%" and _matches_encoded_stop(text, p, encoded_stops))
-                )
-            if open_brackets > 0:
-                open_brackets -= 1
-                if trailing_smug:
-                    vend += 1
-                    continue
-                return vend + 1
-            if trailing_smug:
-                vend += 1
-                continue
-            break
-        if ch in stop_chars:
-            break
-        if ch == "\\" and _is_escaped_quote_stop(text, vend):
-            break
-        if encoded_stops and ch == "%" and _matches_encoded_stop(text, vend, encoded_stops):
-            break
-        vend += 1
-    return vend
-
-
-def _redact_urls_linear(text: str, text_low: str) -> str:
-    """Linear-time URL userinfo + encoded URL + bare @/ + query/fragment secret redactor."""
-    has_at = "@" in text
-    has_pct = "%" in text
-    if has_at or has_pct:
-        if "://" in text or ":\\/\\/" in text:
-            text = _redact_scheme_userinfo(text, _SCHEME_URL_RE, encoded=False)
-        if has_pct and "%3a" in text.lower():
-            text = _redact_scheme_userinfo(text, _ENC_SCHEME_URL_RE, encoded=True)
-        if has_at and "//" in text:
-            text = _redact_proto_rel_userinfo(text)
-        text_low = text.lower()
-        if "@/" in text or "@\\/" in text or "@%2f" in text_low or "%40/" in text_low or "%40%2f" in text_low:
-            text = _redact_bare_at_slash(text)
-            text_low = text.lower()
-    if (
-        ("=" in text and ("?" in text or "&" in text or ";" in text or "#" in text or "%" in text))
-        or "%3d" in text_low
-        or "%253d" in text_low
-    ):
-        text = _redact_url_query_params(text)
+    if "oauth-token" in text.lower():
+        text = _PLAY_OAUTH_FLAG_RE.sub(_redact_play_oauth_flag, text)
+    if "oauth2_4/" in text or "aas_" in text:
+        text = _PLAY_TOKEN_RE.sub(REDACTED, text)
     return text
 
 
-def _should_allow_slash_before_at(
-    text: str,
-    auth_start: int,
-    slash_pos: int,
-    slash_len: int,
-    limit: int,
-    *,
-    encoded: bool,
-) -> bool:
-    """Decide whether a slash before '@' belongs to userinfo (e.g. user:/pw@, :/pw@, tok/@) rather than a path."""
-    before = text[auth_start:slash_pos]
-    if not before:
-        return False
-    if before == _REDACTED:
-        return True
-    before_low = before.lower()
-    if before.startswith(":") or (encoded and before_low.startswith("%3a")):
-        return True
-    colon_idx = before.rfind(":")
-    colon_len = 1
-    if encoded:
-        enc_idx = before_low.rfind("%3a")
-        if enc_idx > colon_idx:
-            colon_idx = enc_idx
-            colon_len = 3
-    if colon_idx != -1:
-        after_colon = before[colon_idx + colon_len :]
-        if after_colon == "" or not after_colon.isdigit():
-            return True
-        # host:digits/... -> only treat as userinfo if host has no dot (not a domain:port URL)
-        host_before = before[:colon_idx]
-        if "." not in host_before:
-            return True
-        # Domain:port/@handle has empty segment before '@' and no dot in handle; user:1234/@example.com has a dot
-        after_s = slash_pos + slash_len
-        if after_s < limit and text[after_s] == "@":
-            return False
-        if encoded and after_s + 3 <= limit and text[after_s : after_s + 3].lower() == "%40":
-            return False
-        return False
-    if "." not in before:
-        return True
-    return False
+def _cut_atomic_redacted(text: str, cut: int) -> str:
+    rlen = len(REDACTED)
+    idx = text.find(REDACTED, max(0, cut - rlen + 1), cut + rlen - 1)
+    return text[: idx if idx != -1 and idx < cut < idx + rlen else cut]
 
 
-def _redact_scheme_userinfo(text: str, pattern: re.Pattern[str], *, encoded: bool) -> str:
-    matches = list(pattern.finditer(text))
-    if not matches:
-        return text
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    for idx, m in enumerate(matches):
-        auth_start = m.end()
-        if m.start() < cursor:
-            continue
-        limit = matches[idx + 1].start() if idx + 1 < len(matches) else n
-        out.append(text[cursor:auth_start])
-
-        # Scan authority segment linearly, strictly bounded by next scheme match (guaranteed O(N))
-        i = auth_start
-        last_at_start = -1
-        allow_slash = False
-        while i < limit:
-            ch = text[i]
-            if ch in " \t\r\n\"'<>`{}),;?#" or (ch == "]" and i == auth_start):
-                break
-            if ch == "/":
-                if last_at_start >= auth_start:
-                    break
-                if not allow_slash and _should_allow_slash_before_at(text, auth_start, i, 1, limit, encoded=encoded):
-                    allow_slash = True
-                if allow_slash:
-                    i += 1
-                    continue
-                break
-            if ch == "\\":
-                if i + 1 < limit and text[i + 1] == "/":
-                    if last_at_start >= auth_start:
-                        break
-                    if not allow_slash and _should_allow_slash_before_at(
-                        text, auth_start, i, 2, limit, encoded=encoded
-                    ):
-                        allow_slash = True
-                    if allow_slash:
-                        i += 2
-                        continue
-                    break
-                i += 1
-                continue
-            if encoded:
-                if ch == "%":
-                    low3 = text[i : i + 3].lower()
-                    if low3 in ("%3f", "%23"):
-                        break
-                    if low3 == "%2f":
-                        if last_at_start >= auth_start:
-                            break
-                        if not allow_slash and _should_allow_slash_before_at(
-                            text, auth_start, i, 3, limit, encoded=True
-                        ):
-                            allow_slash = True
-                        if allow_slash:
-                            i += 3
-                            continue
-                        break
-                    if low3 == "%40":
-                        last_at_start = i
-                        i += 3
-                        continue
-                if ch == "@":
-                    last_at_start = i
-                    i += 1
-                    continue
-            else:
-                if ch == "%":
-                    low3 = text[i : i + 3].lower()
-                    if low3 in ("%3f", "%23"):
-                        break
-                if ch == "@":
-                    last_at_start = i
-                    i += 1
-                    continue
-            i += 1
-        auth_end = i
-
-        if last_at_start >= auth_start:
-            userinfo = text[auth_start:last_at_start]
-            if userinfo == _REDACTED:
-                out.append(text[auth_start:auth_end])
-            else:
-                out.append(_REDACTED)
-                out.append(text[last_at_start:auth_end])
-            cursor = auth_end
-        else:
-            out.append(text[auth_start:auth_end])
-            cursor = auth_end
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_proto_rel_userinfo(text: str) -> str:
-    matches = list(_PROTO_REL_URL_RE.finditer(text))
-    if not matches:
-        return text
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    for idx, m in enumerate(matches):
-        auth_start = m.end()
-        if m.start() < cursor:
-            continue
-        limit = matches[idx + 1].start() if idx + 1 < len(matches) else n
-        i = auth_start
-        last_at = -1
-        allow_slash = False
-        while i < limit:
-            ch = text[i]
-            if ch in " \t\r\n\"'<>`{}),;?#" or ch == "]":
-                break
-            if ch == "/":
-                if last_at >= auth_start:
-                    break
-                if not allow_slash and _should_allow_slash_before_at(text, auth_start, i, 1, limit, encoded=False):
-                    allow_slash = True
-                if allow_slash:
-                    i += 1
-                    continue
-                break
-            if ch == "@":
-                last_at = i
-            i += 1
-        auth_end = i
-        has_host_or_at_slash = (last_at + 1 < auth_end) or (auth_end < n and text[auth_end] == "/")
-        if last_at > auth_start and has_host_or_at_slash:
-            out.append(text[cursor:auth_start])
-            userinfo = text[auth_start:last_at]
-            if userinfo == _REDACTED:
-                out.append(text[auth_start:auth_end])
-            else:
-                out.append(_REDACTED)
-                out.append(text[last_at:auth_end])
-            cursor = auth_end
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_bare_at_slash(text: str) -> str:
-    """Linearly redact bare userinfo before @/, @\\/, @%2f, %40/, or %40%2f (e.g. [REDACTED]:tok@/repo)."""
-    out: list[str] = []
-    cursor = 0
-    stop_chars = " \t\r\n\"'<>`{}),;?#="
-    for m in _BARE_AT_SLASH_RE.finditer(text):
-        at_pos = m.start()
-        if at_pos < cursor:
-            continue
-        j = at_pos - 1
-        while j >= cursor:
-            ch = text[j]
-            if ch in stop_chars:
-                break
-            if ch == "/":
-                # Stop at '//' or '\\/' or '://' scheme boundary; allow single '/' only inside user:/pw@/
-                if j > cursor and text[j - 1] in ("/", "\\"):
-                    break
-                if j >= cursor + 2 and text[j - 2 : j + 1] == "://":
-                    break
-                if j > cursor and text[j - 1] == ":":
-                    j -= 1
-                    continue
-                break
-            j -= 1
-        ui_start = j + 1
-        if ui_start >= at_pos:
-            continue
-        userinfo = text[ui_start:at_pos]
-        if userinfo == _REDACTED:
-            continue
-        out.append(text[cursor:ui_start])
-        out.append(_REDACTED)
-        out.append(m.group(0))
-        cursor = m.end()
-    if cursor == 0:
-        return text
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_url_query_params(text: str) -> str:
-    stop_chars = " \t\r\n&;#\"'<>`{}),)]"
-    out: list[str] = []
-    cursor = 0
-    for m in _URL_QUERY_KV_RE.finditer(text):
-        if m.start() < cursor:
-            continue
-        key_low = _normalize_pct_key(m.group("key").lower())
-        if key_low not in _URL_SECRET_QUERY_KEYS:
-            continue
-        vstart = m.end()
-        encoded_stops = _encoded_stop_tokens(m.group("eq").lower())
-        redacted_end = _is_already_redacted_at(text, vstart, stop_chars, encoded_stops=encoded_stops)
-        if redacted_end is not None:
-            out.append(text[cursor:redacted_end])
-            cursor = redacted_end
-            continue
-        vend = _scan_unquoted_value_end(text, vstart, stop_chars, encoded_stops=encoded_stops)
-        out.append(text[cursor:vstart])
-        out.append("" if vend == vstart else _REDACTED)
-        cursor = vend
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_kv_entries(text: str) -> str:
-    """Single-pass monotonic-cursor KV redactor anchored on key boundaries."""
-    stop_chars = " \t\r\n,;\"'<>`{})]"
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    for m in _KV_ENTRY_RE.finditer(text):
-        if m.start() < cursor:
-            continue
-        key_low = _normalize_pct_key(m.group("key").lower())
-        if key_low not in _KV_KEYS_SET:
-            continue
-        sep = m.group("sep")
-        sep_low = sep.lower()
-        encoded_stops = _encoded_stop_tokens(sep_low)
-        vstart = m.end()
-        out.append(text[cursor:vstart])
-
-        if vstart >= n:
-            cursor = vstart
-            continue
-
-        # JSON-escaped quoted value
-        if text[vstart : vstart + 2] in ('\\"', "\\'"):
-            vq = text[vstart : vstart + 2]
-            vend = _scan_escaped_quoted_end(text, vstart, vq[1])
-            has_close = vend >= vstart + 4 and text[vend - 2 : vend] == vq
-            inner = text[vstart + 2 : vend - 2 if has_close else vend]
-            if inner in ("", _REDACTED):
-                out.append(text[vstart:vend])
-            else:
-                out.append(vq + _REDACTED + (vq if has_close else ""))
-            cursor = vend
-            continue
-
-        # Quoted value
-        if text[vstart] in ('"', "'"):
-            vq = text[vstart]
-            vend = _scan_quoted_end(text, vstart, vq)
-            has_close = vend > vstart + 1 and text[vend - 1] == vq
-            inner = text[vstart + 1 : vend - 1 if has_close else vend]
-            if inner in ("", _REDACTED):
-                out.append(text[vstart:vend])
-            else:
-                out.append(vq + _REDACTED + (vq if has_close else ""))
-            cursor = vend
-            continue
-
-        redacted_end = _is_already_redacted_at(text, vstart, stop_chars, encoded_stops=encoded_stops)
-        if redacted_end is not None:
-            out.append(_REDACTED)
-            cursor = redacted_end
-            continue
-
-        vend = _scan_unquoted_value_end(text, vstart, stop_chars, encoded_stops=encoded_stops)
-        val = text[vstart:vend]
-        if not val:
-            out.append(val)
-        elif key_low in ("auth", "token", "password", "secret", "credential", "signature", "sig", "jwt") and (
-            val.lower() in ("null", "none", "true", "false")
-        ):
-            out.append(val)
-        elif sep.lstrip().startswith(":") and val.lower() in ("null", "none", "true", "false"):
-            out.append(val)
-        else:
-            out.append(_REDACTED)
-        cursor = vend
-
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_cli_flags(text: str) -> str:
-    stop_chars = " \t\r\n,;\"'<>`{})]"
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    for m in _CLI_FLAG_RE.finditer(text):
-        if m.start() < cursor:
-            continue
-        flag = m.group("flag").lower()
-        vstart = m.end()
-        if vstart >= n or text[vstart] == "-":
-            continue
-        if text[vstart] in ('"', "'"):
-            vq = text[vstart]
-            vend = _scan_quoted_end(text, vstart, vq)
-            has_close = vend > vstart + 1 and text[vend - 1] == vq
-            inner = text[vstart + 1 : vend - 1 if has_close else vend]
-            out.append(text[cursor:vstart])
-            if inner in ("", _REDACTED):
-                out.append(text[vstart:vend])
-            else:
-                out.append(vq + _REDACTED + (vq if has_close else ""))
-            cursor = vend
-            continue
-        redacted_end = _is_already_redacted_at(text, vstart, stop_chars)
-        if redacted_end is not None:
-            out.append(text[cursor:redacted_end])
-            cursor = redacted_end
-            continue
-        vend = _scan_unquoted_value_end(text, vstart, stop_chars)
-        val = text[vstart:vend]
-        if flag == "-t" and len(val) < 12 and not val.startswith("aas_"):
-            continue
-        out.append(text[cursor:vstart])
-        out.append("" if not val else _REDACTED)
-        cursor = vend
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _looks_like_standalone_cred(scheme: str, val: str) -> bool:
-    if val == _REDACTED:
-        return False
-    low = val.lower()
-    scheme_low = scheme.lower()
-    if scheme_low == "basic":
-        if low in _PROSE_BEARER_WORDS or len(val) < 8:
-            return False
-        return any(ch.isdigit() or ch in "+/=" or ch.isupper() for ch in val[1:])
-    if scheme_low == "digest":
-        if low in _PROSE_DIGEST_WORDS or len(val) < 8:
-            return False
-        if low.startswith(("sha", "md5", "blake", "crc")) and (":" in val or len(val) <= 7):
-            return False
-        return any(ch.isdigit() or ch in "+/=_" or ch.isupper() for ch in val[1:])
-    if low in _PROSE_BEARER_WORDS or len(val) < 6:
-        return False
-    return True
-
-
-def _redact_standalone_bearer_linear(text: str) -> str:
-    """Linear-time standalone Bearer/Basic/SSWS/Digest redactor closing [REDACTED] <tok> smuggling."""
-    stop_chars = " \t\r\n\"',;)}]"
-    out: list[str] = []
-    n = len(text)
-    cursor = 0
-    for m in _STANDALONE_BEARER_RE.finditer(text):
-        if m.start() < cursor:
-            continue
-        scheme = m.group("scheme")
-        scheme_low = scheme.lower()
-        vstart = m.end()
-        if vstart >= n:
-            continue
-
-        # Handle [REDACTED] / [[REDACTED]] / [REDACTED]] followed by glued or whitespace-separated smuggled tokens
-        starts_redacted = False
-        red_end: int | None = None
-        if text[vstart] == "[":
-            red_end = _is_already_redacted_at(text, vstart, stop_chars)
-            lead_p = vstart
-            while lead_p < n and text[lead_p] == "[" and not text.startswith(_REDACTED, lead_p):
-                lead_p += 1
-            starts_redacted = red_end is not None or text.startswith(_REDACTED, lead_p)
-        if starts_redacted:
-            vend = red_end if red_end is not None else _scan_unquoted_value_end(text, vstart, stop_chars)
-            has_smug = vend != vstart + len(_REDACTED) or not text.startswith(_REDACTED, vstart)
-            # Also check whitespace-separated trailing credential tokens after [REDACTED] (including [REDACTED]] <tok>)
-            probe = vend
-            while probe < n:
-                p_brack = probe
-                while p_brack < n and text[p_brack] == "]":
-                    p_brack += 1
-                ws_end = _skip_hws(text, p_brack)
-                if (
-                    ws_end == p_brack
-                    or ws_end >= n
-                    or text[ws_end] in "\r\n\"',;)}]"
-                    or _is_escaped_quote_stop(text, ws_end)
-                ):
-                    break
-                tok_end = _scan_unquoted_value_end(text, ws_end, stop_chars)
-                tok = text[ws_end:tok_end]
-                tok_low = tok.lower()
-                if (
-                    not tok
-                    or tok_low in _PROSE_BEARER_WORDS
-                    or tok_low in _PROSE_DIGEST_WORDS
-                    or tok_low in _AUTH_SCHEME_NAMES
-                    or tok_low.rstrip(":") in ("authorization", "proxy-authorization", "cookie", "set-cookie")
-                ):
-                    break
-                has_smug = True
-                probe = tok_end
-            if has_smug:
-                out.append(text[cursor:vstart])
-                out.append(_REDACTED)
-                cursor = probe
-            else:
-                out.append(text[cursor:vend])
-                cursor = vend
-            continue
-
-        # Handle standalone Digest k=v, ... attribute list
-        if scheme_low == "digest":
-            eq_scan = _scan_kv_attr_list(text, vstart)
-            if eq_scan is not None:
-                out.append(text[cursor:vstart])
-                out.append(_REDACTED)
-                cursor = eq_scan
-                continue
-
-        vend = _scan_unquoted_value_end(text, vstart, stop_chars)
-        val = text[vstart:vend]
-        if not val or not _looks_like_standalone_cred(scheme, val):
-            continue
-        out.append(text[cursor:vstart])
-        out.append(_REDACTED)
-        cursor = vend
-    if cursor == 0:
-        return text
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _scan_kv_attr_list(text: str, start: int, *, allowed_keys: frozenset[str] | None = None) -> int | None:
-    """Scan comma-separated key=value attributes; return end index if matched, else None."""
-    n = len(text)
-    pos = start
-    seen_keys: set[str] = set()
-    last_end = start
-    while pos < n:
-        pos = _skip_hws(text, pos)
-        k_start = pos
-        while pos < n and (text[pos].isalnum() or text[pos] in "_-"):
-            pos += 1
-        if pos == k_start or pos >= n or text[pos] != "=":
-            break
-        key_low = text[k_start:pos].lower()
-        if allowed_keys is not None and key_low not in allowed_keys:
-            break
-        seen_keys.add(key_low)
-        pos += 1
-        if pos < n and text[pos] in ('"', "'"):
-            pos = _scan_quoted_end(text, pos, text[pos])
-        else:
-            while pos < n and text[pos] not in " \t\r\n,;)}]":
-                pos += 1
-        last_end = pos
-        after = _skip_hws(text, pos)
-        if after < n and text[after] == ",":
-            pos = after + 1
-            continue
-        break
-    if not seen_keys:
-        return None
-    if allowed_keys is not None and "mac" not in seen_keys and len(seen_keys) < 2:
-        return None
-    return last_end
-
-
-def _redact_standalone_hawk(text: str) -> str:
-    """Linearly redact standalone Hawk authentication parameters (e.g. Hawk id=..., mac=...)."""
-    out: list[str] = []
-    cursor = 0
-    for m in _STANDALONE_HAWK_RE.finditer(text):
-        if m.start() < cursor:
-            continue
-        vstart = m.end()
-        end = _scan_kv_attr_list(text, vstart, allowed_keys=_HAWK_ATTR_KEYS)
-        if end is None:
-            continue
-        out.append(text[cursor:vstart])
-        out.append(_REDACTED)
-        cursor = end
-    if cursor == 0:
-        return text
-    out.append(text[cursor:])
-    return "".join(out)
-
-
-def _redact_slack_discord_webhook(m: re.Match[str]) -> str:
-    raw = m.group(0)
-    low = raw.lower()
-    marker = "/services/"
-    idx = low.find(marker)
-    if idx != -1:
-        return raw[: idx + len(marker)] + _REDACTED
-    marker = "/api/webhooks/"
-    idx = low.find(marker)
-    if idx != -1:
-        return raw[: idx + len(marker)] + _REDACTED
-    idx = low.find(".webhook.office.com/")
-    if idx != -1:
-        return raw[: idx + len(".webhook.office.com/")] + _REDACTED
-    return _REDACTED
-
-
-def sanitize_diagnostic(value: object) -> str:
-    """Return an O(N), idempotent, secret- and control-sequence-redacted diagnostic string."""
-    if value is None:
+def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
+    """Delegate diagnostic sanitization to control/lib/diag_redact.py plus Play token rules."""
+    if max_len is not None and max_len <= 0:
         return ""
-    if type(value) is bytes:
-        text = value.decode("utf-8", errors="replace")
-    elif type(value) is bytearray:
-        text = bytes(value).decode("utf-8", errors="replace")
-    elif isinstance(value, str):
-        text = str.__str__(value)
-    else:
-        text = str(value)
-
-    # 1. Strip ANSI/OSC/DCS/CSI/ESC and invisible Cc/Cf/Cs (keep \r/\n temporarily for PEM/YAML bounds)
-    text = _strip_ansi_and_controls(text, collapse_linebreaks=False)
-    # 2. Redact PEM / PGP / SSH private key blocks linearly
-    if "-----BEGIN " in text:
-        text = _redact_pem_blocks(text)
-    # 3. Redact YAML block scalar secrets (| / >) before collapsing newlines
-    if ":" in text and ("|" in text or ">" in text) and ("\n" in text or "\r" in text):
-        text = _redact_yaml_block_secrets(text)
-    # 4. Collapse all line breaks / tabs to single spaces (prevents log forging & guarantees header idempotency)
-    text = _strip_ansi_and_controls(text, collapse_linebreaks=True)
-    text_low = text.lower()
-    # 5. Redact Authorization / Proxy-Authorization / Cookie / Set-Cookie headers (handles folded & smuggled values)
-    if (":" in text or "=" in text) and ("authorization" in text_low or "cookie" in text_low):
-        text = _redact_auth_headers(text)
-        text_low = text.lower()
-    # 6. Redact SigV4 header values
-    if "hmac-sha256" in text_low:
-        text = _SIGV4_RE.sub(f"AWS4-HMAC-SHA256 {_REDACTED}", text)
-        text_low = text.lower()
-    # 7. Redact URLs with userinfo, percent-encoded smuggling, bare @/, and sensitive query/fragment params
-    text = _redact_urls_linear(text, text_low)
-    text_low = text.lower()
-    # 8. Redact standalone credential/token formats with C-speed substring guards
-    for pat, mode, guards in _STANDALONE_TOKEN_SPECS:
-        if mode == "webhook":
-            if not any(g in text_low for g in guards):
-                continue
-            new_text = pat.sub(_redact_slack_discord_webhook, text)
-            if new_text != text:
-                text = new_text
-                text_low = text.lower()
-        elif mode == "credential":
-            if not any(g in text_low for g in guards):
-                continue
-            new_text = pat.sub(f"Credential={_REDACTED}", text)
-            if new_text != text:
-                text = new_text
-                text_low = text.lower()
-        else:
-            if not any(g in text for g in guards):
-                continue
-            new_text = pat.sub(_REDACTED, text)
-            if new_text != text:
-                text = new_text
-                text_low = text.lower()
-    # 9. Redact CLI secret flags (--oauth-token, --password, -t <aas>, ...)
-    if "-" in text:
-        text = _redact_cli_flags(text)
-        text_low = text.lower()
-    # 10. Redact key=value / JSON key:value secrets (monotonic cursor, boundary-anchored, encoded keys)
-    if ":" in text or "=" in text or "%3d" in text_low or "%253d" in text_low:
-        text = _redact_kv_entries(text)
-        text_low = text.lower()
-    # 11. Redact standalone Bearer / Basic / SSWS / Digest and Hawk attributes
-    if " " in text or "\t" in text:
-        if "bearer" in text_low or "basic" in text_low or "ssws" in text_low or "digest" in text_low:
-            text = _redact_standalone_bearer_linear(text)
-            text_low = text.lower()
-        if "hawk" in text_low and "=" in text:
-            text = _redact_standalone_hawk(text)
-    # 12. Final control/format/surrogate/line-sep guarantee
-    if _has_unsafe_unicode(text):
-        text = _strip_ansi_and_controls(text, collapse_linebreaks=True)
+    cap = _MAX_DIAG_RAW_CHARS if max_len is not None else None
+    text = _shared_sanitize_diagnostic(value, max_len=cap, single_line=True)
+    text = _redact_play_secrets(text)
+    if max_len is not None and len(text) > max_len:
+        suffix = "..." if max_len > 3 else ""
+        text = _cut_atomic_redacted(text, max_len - len(suffix)) + suffix
     return text
 
 
 def _truncate_diagnostic(text: str, limit: int = MAX_DIAGNOSTIC_LEN) -> str:
-    sanitized = sanitize_diagnostic(text)
-    if len(sanitized) <= limit:
-        return sanitized
-    return sanitized[:limit]
+    return sanitize_diagnostic(text, max_len=limit)
 
 
 # ---------------------------------------------------------------------------
@@ -2231,6 +831,71 @@ def _is_path_within(path: Path, parent: Path) -> bool:
         return False
 
 
+def _handle_dir_symlink(
+    parent_fd: int,
+    part: str,
+    idx: int,
+    exc: OSError,
+    base_flags: int,
+    eloop_errnos: tuple[int, ...],
+) -> int:
+    try:
+        link_st = os.lstat(part, dir_fd=parent_fd)
+    except OSError:
+        link_st = None
+    if link_st is not None and stat.S_ISLNK(link_st.st_mode):
+        # On macOS, /var, /tmp, and /etc are root-owned OS symlinks to private/*.
+        if idx == 0 and part in _ROOT_OS_SYMLINKS and link_st.st_uid == 0:
+            return os.open(part, base_flags, dir_fd=parent_fd)
+        raise ValueError(f"Directory component must not be a symlink: {part}") from exc
+    if exc.errno in eloop_errnos:
+        raise ValueError(f"Directory component must not be a symlink: {part}") from exc
+    raise exc
+
+
+def _open_dir_walk_fd(target_dir: Path, *, create: bool = False, create_mode: int = 0o700) -> int:
+    """Open target_dir from '/' using O_DIRECTORY | O_NOFOLLOW per component.
+
+    Allows root-owned macOS OS symlinks (/var, /tmp, /etc) at idx == 0 with st_uid == 0,
+    while rejecting deeper or non-root symlinks anywhere in the path.
+    """
+    _validate_path_obj(target_dir, "target_dir")
+    base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_flags = _dir_open_flags()
+    eloop_errnos = (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP))
+    symlink_dir_errnos = (*eloop_errnos, errno.ENOTDIR)
+    cur_fd = os.open("/", dir_flags)
+    try:
+        for idx, part in enumerate(target_dir.parts[1:]):
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, create_mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in symlink_dir_errnos:
+                        next_fd = _handle_dir_symlink(cur_fd, part, idx, exc, base_flags, eloop_errnos)
+                    else:
+                        raise
+            except OSError as exc:
+                if exc.errno in symlink_dir_errnos:
+                    next_fd = _handle_dir_symlink(cur_fd, part, idx, exc, base_flags, eloop_errnos)
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
 def _open_or_create_dir_fd(target_dir: Path, *, home: Path | None = None, leaf_mode: int = 0o700) -> int:
     """Open target_dir safely with O_DIRECTORY | O_NOFOLLOW, rejecting group/world-writable dirs."""
     _validate_path_obj(target_dir, "target_dir")
@@ -2238,9 +903,8 @@ def _open_or_create_dir_fd(target_dir: Path, *, home: Path | None = None, leaf_m
 
     if home is not None and _is_path_within(target_dir, home) and target_dir != home:
         rel_parts = target_dir.relative_to(home).parts
-        base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            cur_fd = os.open(home, base_flags)
+            cur_fd = _open_dir_walk_fd(home)
         except OSError as exc:
             raise OSError(f"Cannot open HOME directory: {exc}") from exc
 
@@ -2276,16 +940,8 @@ def _open_or_create_dir_fd(target_dir: Path, *, home: Path | None = None, leaf_m
             os.close(cur_fd)
             raise
 
-    # Outside HOME (e.g., explicit override): refuse symlink leaf dir before mkdir
-    if target_dir.is_symlink():
-        raise ValueError("Target directory must not be a symlink")
-    target_dir.mkdir(parents=True, exist_ok=True, mode=leaf_mode)
-    try:
-        dir_fd = os.open(target_dir, _dir_open_flags())
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP), errno.ENOTDIR):
-            raise ValueError("Target directory must not be a symlink") from exc
-        raise
+    # Outside HOME (e.g., explicit override): walk from '/' enforcing O_NOFOLLOW per component
+    dir_fd = _open_dir_walk_fd(target_dir, create=True, create_mode=leaf_mode)
     try:
         st = os.fstat(dir_fd)
         if not stat.S_ISDIR(st.st_mode):
@@ -2375,12 +1031,7 @@ def read_bounded_file(path: Path, *, max_bytes: int = MAX_READ_BYTES) -> str:
     name = path.name
     if not name or name in (".", "..") or "/" in name:
         raise ValueError("path must have a valid filename")
-    try:
-        dir_fd = os.open(path.parent, _dir_open_flags())
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP), errno.ENOTDIR):
-            raise ValueError("Parent directory must not be a symlink") from exc
-        raise
+    dir_fd = _open_dir_walk_fd(path.parent)
     try:
         try:
             fd = os.open(name, _file_read_flags(), dir_fd=dir_fd)
@@ -2417,8 +1068,8 @@ def read_bounded_file(path: Path, *, max_bytes: int = MAX_READ_BYTES) -> str:
 def _unlink_scratch_files(config_dir: Path, names: tuple[str, ...]) -> None:
     """Safely remove regular files or symlinks inside config_dir via dir_fd without following links."""
     try:
-        dir_fd = os.open(config_dir, _dir_open_flags())
-    except OSError:
+        dir_fd = _open_dir_walk_fd(config_dir)
+    except (OSError, ValueError):
         return
     try:
         st_dir = os.fstat(dir_fd)
@@ -2441,10 +1092,9 @@ def _unlink_scratch_files(config_dir: Path, names: tuple[str, ...]) -> None:
 def _find_safe_venv_python(home: Path) -> Path | None:
     """Locate ~/.venv-stayturgid-play/bin/python safely using dir_fd and fstat checks."""
     euid = os.geteuid()
-    base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        cur_fd = os.open(home, base_flags)
-    except OSError:
+        cur_fd = _open_dir_walk_fd(home)
+    except (OSError, ValueError):
         return None
     try:
         for part in (".venv-stayturgid-play", "bin"):
@@ -2934,4 +1584,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
-        raise SystemExit(130)
+        raise SystemExit(130) from None
