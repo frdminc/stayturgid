@@ -11,7 +11,8 @@
 Reads ``stayturgid_bootstrap_apks`` pins from the bootstrap_apks role
 defaults (``gh_latest`` entries follow the newest release and are skipped),
 compares each pinned ``gh_tag`` against the repo's latest
-release/tag, and records the pending set in STATE_PATH on every run.
+release/tag, and persists the notified pending set in STATE_PATH once
+delivery succeeds (or when the set is unchanged).
 
 Telegram (hermes) fires only when that set CHANGES since the previous run
 (new package, new latest tag, or pending updates cleared) — Jobber runs
@@ -47,33 +48,42 @@ NO_UPDATES_MESSAGE = "No pinned APK updates available."
 CLEARED_MESSAGE = "Stayturgid pinned APK updates cleared: all pinned APKs match their latest GitHub tags."
 
 
-def latest_tag_for(gh_repo):
+HTTP_TIMEOUT_SECONDS = 30
+
+
+def lookup_latest_tag(gh_repo):
+    """Return (tag_name, ok); ok is False when the HTTP/network/JSON lookup fails."""
     url = f"https://api.github.com/repos/{gh_repo}/releases/latest"
     req = urllib.request.Request(url)
     req.add_header("User-Agent", "stayturgid-updater")
 
     try:
-        with urllib.request.urlopen(req) as response:  # nosec B310  # fixed-scheme https URL, ansible-pinned repos
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as response:  # nosec B310  # fixed-scheme https URL, ansible-pinned repos
             release_data = json.loads(response.read().decode())
-            return release_data.get("tag_name")
+            return release_data.get("tag_name"), True
     except urllib.error.HTTPError as e:
         if e.code != 404:
             print(f"Error checking {gh_repo}: {e}")
-            return None
+            return None, False
         # Some repos might not use releases, check tags instead.
         url = f"https://api.github.com/repos/{gh_repo}/tags"
         req = urllib.request.Request(url)
         req.add_header("User-Agent", "stayturgid-updater")
         try:
-            with urllib.request.urlopen(req) as response:  # nosec B310  # same fixed-scheme GitHub API URL
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as response:  # nosec B310  # same fixed-scheme GitHub API URL
                 tags_data = json.loads(response.read().decode())
-                return tags_data[0].get("name") if tags_data else None
+                return (tags_data[0].get("name") if tags_data else None), True
         except Exception as ex:
             print(f"Error checking tags for {gh_repo}: {ex}")
-            return None
+            return None, False
     except Exception as e:
         print(f"Error checking {gh_repo}: {e}")
-        return None
+        return None, False
+
+
+def latest_tag_for(gh_repo):
+    tag, _ok = lookup_latest_tag(gh_repo)
+    return tag
 
 
 def normalize_updates(updates):
@@ -123,9 +133,17 @@ def write_state(path, updates):
             pass
 
 
-def hermes_notify(message):
+def hermes_notify(message: str) -> bool:
     target = resolve_target(HERMES_ROUTE)
-    subprocess.run(["hermes", "send", "-t", target, message], check=False)
+    try:
+        result = subprocess.run(["hermes", "send", "-t", target, message], check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"WARN: hermes notify failed: {exc}", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        print(f"WARN: hermes notify exited with status {result.returncode}", file=sys.stderr)
+        return False
+    return True
 
 
 def main():
@@ -138,6 +156,7 @@ def main():
 
     apks = data.get("stayturgid_bootstrap_apks", [])
     updates = []
+    lookup_failed = False
 
     for apk in apks:
         if apk.get("id") in SKIP_IDS:
@@ -150,13 +169,22 @@ def main():
         if apk.get("gh_latest") or not gh_repo or not gh_tag:
             continue
 
-        latest_tag = latest_tag_for(gh_repo)
+        latest_tag, ok = lookup_latest_tag(gh_repo)
+        if not ok:
+            lookup_failed = True
+            continue
         if latest_tag and latest_tag != gh_tag:
             updates.append(f"{gh_repo}: {gh_tag} -> {latest_tag}")
 
+    if lookup_failed:
+        print(
+            "WARN: skipping state update/clear notification because at least one GitHub lookup failed.",
+            file=sys.stderr,
+        )
+        return 0
+
     updates = normalize_updates(updates)
     last_updates = load_last_updates(STATE_PATH)
-    write_state(STATE_PATH, updates)
 
     if updates != last_updates:
         if updates:
@@ -166,8 +194,12 @@ def main():
             # back): tell the operator the nag is resolved.
             message = CLEARED_MESSAGE
         print(message)
-        hermes_notify(message)
+        if hermes_notify(message):
+            write_state(STATE_PATH, updates)
+        else:
+            print("WARN: preserving previous notification state so the next run will retry.", file=sys.stderr)
     else:
+        write_state(STATE_PATH, updates)
         # Same pending set as the previous run: Jobber log only, no re-nag.
         print(format_updates_message(updates) if updates else NO_UPDATES_MESSAGE)
 

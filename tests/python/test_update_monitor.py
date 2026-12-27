@@ -146,3 +146,46 @@ def test_fetch_github_latest_release_403_circuit_breaker(tmp_path, monkeypatch):
     # Second call skips network while backoff is active, still returns cached tag
     assert um.fetch_github_latest_release("org/repo", cache_path=str(cache_file)) == "2.0.0"
     assert calls["n"] == 1
+
+
+def test_get_brew_outdated_propagates_timeout(monkeypatch):
+    import subprocess
+
+    import pytest
+
+    def fake_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 60))
+
+    monkeypatch.setattr(um.subprocess, "run", fake_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        um.get_brew_outdated()
+
+
+def test_main_aborts_before_push_when_brew_outdated_times_out(monkeypatch):
+    import subprocess
+
+    import pytest
+
+    monkeypatch.setattr(sys, "argv", ["update_monitor.py"])
+    monkeypatch.setattr(um, "get_installed_version", lambda *_a, **_k: None)
+
+    def fake_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 60))
+
+    monkeypatch.setattr(um.subprocess, "run", fake_timeout)
+    pushed = []
+    monkeypatch.setattr(um, "push_to_victoriametrics", lambda metrics, **kw: pushed.append(metrics))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        um.main()
+    assert pushed == []
+
+
+def test_get_brew_installed_versions_timeout_returns_empty_without_raising(monkeypatch):
+    import subprocess
+
+    def fake_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 30))
+
+    monkeypatch.setattr(um.subprocess, "run", fake_timeout)
+    assert um.get_brew_installed_versions(["caddy"]) == {}
