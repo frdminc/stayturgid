@@ -545,383 +545,89 @@ def test_confirm_host_rejects_symlink_devices_conf(tmp_path: Path, monkeypatch: 
 
 
 # ---------------------------------------------------------------------------
-# Day-1 O(N) diagnostic sanitizer tests
+# Shared diagnostic sanitizer delegation tests
 # ---------------------------------------------------------------------------
 
 
-def test_sanitize_ansi_c1_and_controls() -> None:
-    raw = _join(
-        "ok ",
-        "\x1b[31;1mred\x1b[0m ",
-        "\x1b]0;title\x07 ",
-        "\x1b]8;;https://example.com\x1b\\link\x1b\\ ",
-        "\x1bPdcs\x1b\\ ",
-        "\x9b32mc1csi\x9b0m ",
-        "\x9d0;c1osc\x9c ",
-        "\x90c1dcs\x9c ",
-        "\x00\x07\x7f\x85\u202e\u2028\u2029\ud800end",
-    )
-    out = _assert_idempotent(raw)
-    assert "ok " in out
-    assert "red" in out
-    assert "end" in out
-    assert "title" not in out
+def test_sanitize_diagnostic_delegates_to_shared_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    import diag_redact
+
+    assert mod._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+    assert str(mod.REPO / "control" / "lib") in sys.path
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def _spy(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        calls.append((value, max_len, single_line))
+        return "delegated"
+
+    monkeypatch.setattr(mod, "_shared_sanitize_diagnostic", _spy)
+    assert mod.sanitize_diagnostic("hello") == "delegated"
+    assert mod.sanitize_diagnostic("world", max_len=123) == "delegated"
+    assert mod.sanitize_diagnostic("skip", max_len=0) == ""
+    assert calls == [("hello", None, True), ("world", 123, True)]
 
 
-def test_sanitize_pem_blocks() -> None:
-    hdr = _join("-----", "BEG", "IN ", "PRI", "VATE ", "KEY", "-----")
-    ftr = _join("-----", "EN", "D ", "PRI", "VATE ", "KEY", "-----")
-    body = _join("MI", "IE", "SYNTHETIC", "BODY", "12345")
-    full = _join("prefix ", hdr, "\n", body, "\n", ftr, " suffix")
-    out = _assert_idempotent(full)
-    assert body not in out
-    assert "[REDACTED_PEM]" in out
-    assert "prefix " in out and " suffix" in out
+def test_sanitize_diagnostic_coercion_and_max_len_guards() -> None:
+    from typing import Any
 
-    trunc = _join(hdr, "\n", body)
-    out_trunc = _assert_idempotent(trunc)
-    assert body not in out_trunc
-    assert out_trunc == "[REDACTED_PEM]"
+    assert mod.sanitize_diagnostic(None) == ""
+    assert mod.sanitize_diagnostic(b"ok\xff\xfe", max_len=10) == "ok\ufffd\ufffd"
+    assert mod.sanitize_diagnostic(bytearray(b"line1\r\n  line2\tline3")) == "line1 line2 line3"
+    assert mod.sanitize_diagnostic(memoryview(b"mem\tview")) == "mem view"
+    assert mod.sanitize_diagnostic(12345, max_len=10) == "12345"
+    assert mod.sanitize_diagnostic("hello", max_len=0) == ""
 
+    class _Unprintable:
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
 
-def test_sanitize_auth_schemes_and_headers() -> None:
-    s1 = _join("s1_", "alpha_", "9911")
-    s2 = _join("s2_", "beta_", "8822")
-    s3 = _join("s3_", "gamma_", "7733")
-    s4 = _join("s4_", "delta_", "6644")
-    s5 = _join("s5_", "eps_", "5555")
-    s6 = _join("s6_", "zeta_", "4466")
+    assert mod.sanitize_diagnostic(_Unprintable()) == "<unprintable>"
 
-    cases = [
-        (_join("Authorization: ", "Bearer ", s1), s1),
-        (_join("Authorization: ", "Basic ", s2), s2),
-        (_join("Authorization: ", "Digest ", 'username="u", response="', s3, '"'), s3),
-        # st_hawk
-        (_join("Authorization: ", "Hawk ", 'id="dh37", ts="1353832234", nonce="n1", mac="', s4, '"'), s4),
-        (_join("Hawk ", 'id="dh37", ts="1353832234", nonce="n1", mac="', s4, '"'), s4),
-        (_join("Authorization: ", "CustomScheme ", s5), s5),
-        # auth_quoted
-        (_join('Authorization: "', "Bearer ", s1, '" trailing'), s1),
-        (_join('"Authorization: ', "Bearer ", s1, '", "ok": 1'), s1),
-        (_join('{"Authorization": "', "Bearer ", s1, '", "ok": 1}'), s1),
-        # auth_json_esc
-        (_join('{\\"Authorization\\": \\"', "Bearer ", s2, '\\", \\"ok\\": 1}'), s2),
-        (_join('{\\"Authorization\\": \\"Hawk id=\\\\\\"a\\\\\\", mac=\\\\\\"', s4, '\\\\\\"\\", \\"ok\\": 1}'), s4),
-        # headers
-        (_join("Cookie: ", "sid=", s1, "; other=", s2), s1),
-        (_join("Set-Cookie: ", "sid=", s3, "; HttpOnly"), s3),
-        (_join("X-API-Key: ", s5), s5),
-        (_join("X-Auth-Token: ", s6), s6),
-        # SigV4
-        (_join("AWS4-HMAC-SHA256 ", "Credential=demo/20261221/us/s3, Signature=", s6), s6),
-    ]
-    for raw, secret in cases:
-        out = _assert_idempotent(raw)
-        assert secret not in out, f"leaked {secret!r} in {out!r} (from {raw!r})"
-        assert "[REDACTED]" in out
+    bad_limits: tuple[Any, ...] = (True, False, -1, "10")
+    for bad_max_len in bad_limits:
+        with pytest.raises(ValueError, match="max_len"):
+            mod.sanitize_diagnostic("x", max_len=bad_max_len)
+
+    trunc = mod.sanitize_diagnostic("ab [REDACTED] cd", max_len=7)
+    assert trunc == "ab ..."
+    assert "[RE" not in trunc
 
 
-def test_sanitize_uri_query_matrix_and_pct_variants() -> None:
-    sec = _join("val_", "sec_", "4242")
-    pw = _join("pw_", "xyz_", "1337")
+def test_sanitize_diagnostic_redacts_secrets_and_preserves_benign() -> None:
+    import diag_redact
+
+    pat_tok = _join("gh", "p_", "a" * 24)
+    api_tok = _join("sk", "-proj-", "a" * 16)
+    pem_hdr = _join("-----BE", "GIN ", "PRI", "VATE ", "KEY-----")
+    pem_ftr = _join("-----E", "ND ", "PRI", "VATE ", "KEY-----")
+    pem_body = "a" * 20
+    scheme = _join("ht", "tps://")
+    curl_u = _join("cu", "rl ", "-", "u ")
+    pw_val = "aaaa_pass_0000"
+    tok_val = "aaaa_tok_0000"
 
     cases = [
-        # q_key
-        (_join("https://example.com/api?key=", sec, "&ok=1"), sec),
-        # at_slash_bare
-        (_join("https://", sec, "@/path"), sec),
-        (_join("https://", "u:", pw, "@/"), pw),
-        # slash_only_pw
-        (_join("https://", "u:", "/@example.com/p"), "u:"),
-        (_join("https://", "u:", pw, "/@example.com/p"), pw),
-        # empty_user_slash_pw
-        (_join("https://", ":", pw, "/@example.com/p"), pw),
-        (_join("https://", ":/", pw, "@example.com/p"), pw),
-        # q_pct5f / q_pct255f
-        (_join("https://example.com/?api%5fkey=", sec, "&ok=1"), sec),
-        (_join("https://example.com/?api%255fkey=", sec, "&ok=1"), sec),
-        (_join("https://example.com/?access%255ftoken=", sec, "&ok=1"), sec),
-        # matrix_jsess
-        (_join("https://example.com/app;jsessionid=", sec, "/next"), sec),
-        # bare_pct23 / bare_pct2523
-        (_join("https://example.com/cb%23access_token=", sec), sec),
-        (_join("https://example.com/cb%2523key=", sec), sec),
-        # bare_q_acc_pct
-        (_join("https://example.com/?acc%65ss%5ftoken=", sec), sec),
-        # eq_dbl_slash_*
-        (_join("next=//", "usr:", pw, "@example.com/p"), pw),
-        (_join("next=//", sec, "@/path"), sec),
-        (_join("next=//", ":", pw, "/@example.com/p"), pw),
-        (_join("token=//", sec, "&ok=1"), sec),
-        # dbl_brack_tok
-        (_join("https://example.com/?token=[[", sec, "]]&ok=1"), sec),
-        (_join("Bearer [[", sec, "]]"), sec),
-    ]
-    for raw, secret in cases:
-        out = _assert_idempotent(raw)
-        assert secret not in out, f"leaked {secret!r} in {out!r} (from {raw!r})"
-        assert "[REDACTED]" in out
-
-
-def test_sanitize_red_smug_variants() -> None:
-    sec = _join("smug_", "real_", "9090")
-    cases = [
-        # red_smug_bare_auth
-        (_join("Authorization: [REDACTED] ", "Bearer ", sec), sec),
-        (_join("Authorization: [REDACTED] ", sec), sec),
-        # red_smug_auth_quote
-        (_join('Authorization: "[REDACTED]" "', sec, '"'), sec),
-        (_join('msg="Authorization: [REDACTED]" "', sec, '"'), sec),
-        # red_smug_dbl_slash
-        (_join("https://[REDACTED]//", sec, "@example.com/p"), sec),
-        (_join("https://user:pass@//", sec, "@example.com/p"), sec),
-        (_join("next=//[REDACTED]//", sec, "@example.com/p"), sec),
-        # red_smug_next_at
-        (_join("https://[REDACTED]@", sec, "@example.com/p"), sec),
-        (_join("next=//[REDACTED]@", sec, "@example.com/p"), sec),
-        # red_smug_json_auth
-        (_join('{\\"Authorization\\": \\"[REDACTED] ', sec, '\\", \\"ok\\": 1}'), sec),
-        (_join('{\\"Authorization\\": \\"[REDACTED]\\" \\"', sec, '\\", \\"ok\\": 1}'), sec),
-        # red_smug_dbl_brack
-        (_join("token=[[REDACTED]]", sec, "&ok=1"), sec),
-        (_join("https://[[REDACTED]]", sec, "@example.com/p"), sec),
-        (_join("Bearer [[REDACTED]]", sec), sec),
-        # red_smug_at_slash
-        (_join("https://[REDACTED]@", "/", sec), ""),
-        (_join("https://[REDACTED]/@", "example.com/", sec), ""),
-    ]
-    for raw, secret in cases:
-        out = _assert_idempotent(raw)
-        if secret:
-            assert secret not in out, f"leaked {secret!r} in {out!r} (from {raw!r})"
-        assert "[REDACTED]" in out
-    assert _assert_idempotent(_join("https://[REDACTED]/", sec, "@example.com")).count(sec) == 0
-
-
-def test_sanitize_slk_hook_and_token_prefixes() -> None:
-    # slk_hook_st (multi-arg _join)
-    hook_secret = _join("T00SYNTH01", "/", "B00SYNTH02", "/", "FAKEHOOKTOKEN999999")
-    hook_url = _join("https://", "hooks.", "slack.", "com/", "services/", hook_secret)
-    out_hook = _assert_idempotent(hook_url)
-    assert "FAKEHOOKTOKEN999999" not in out_hook
-    assert "T00SYNTH01" not in out_hook
-    assert "[REDACTED]" in out_hook
-
-    # Synthetic tokens built via multi-arg _join
-    gh_tok = _join("g", "hp_", "1234567890", "abcdefghij")
-    gh_pat = _join("git", "hub_pat_", "1234567890", "abcdefghij")
-    aws_key = _join("AK", "IA", "IOSFODNN", "7EXAMPLE")
-    aws_sts = _join("AS", "IA", "IOSFODNN", "7EXAMPLE")
-    jwt_tok = _join("ey", "JhbGciOiJIUzI1NiJ9", ".", "ey", "JzdWIiOiIxMjM0NTYifQ", ".", "sig12345")
-    for tok in (gh_tok, gh_pat, aws_key, aws_sts, jwt_tok):
-        out = _assert_idempotent(f"err {tok} end")
-        assert tok not in out
-        assert "[REDACTED]" in out
-
-
-def test_sanitize_multiline_and_crlf_header_idempotency() -> None:
-    s1 = _join("hdr_", "one_", "1111")
-    s2 = _join("hdr_", "fold_", "2222")
-    s3 = _join("hdr_", "ck_", "3333")
-
-    multiline_hdr = _join("Authorization: ", "Bearer ", s1, "\n  ", s2, "\nX-Safe: ok\nCookie: c=", s3)
-    out_ml = _assert_idempotent(multiline_hdr)
-    assert s1 not in out_ml and s2 not in out_ml and s3 not in out_ml
-    assert "X-Safe: ok" in out_ml
-    assert "\n" not in out_ml
-
-    crlf_hdr = _join("Authorization: ", "Bearer ", s1, "\r\n\t", s2, "\r\nX-Safe: ok\r\nSet-Cookie: c=", s3, "\r\n")
-    out_crlf = _assert_idempotent(crlf_hdr)
-    assert s1 not in out_crlf and s2 not in out_crlf and s3 not in out_crlf
-    assert "X-Safe: ok" in out_crlf
-    assert "\r" not in out_crlf and "\n" not in out_crlf
-
-
-def test_sanitize_preserves_benign_text() -> None:
-    assert _assert_idempotent("https://example.com/@alice") == "https://example.com/@alice"
-    assert _assert_idempotent("https://example.com:8443/users/@alice") == "https://example.com:8443/users/@alice"
-    assert _assert_idempotent("basic auth failed") == "basic auth failed"
-    assert _assert_idempotent("https://example.com/?page=2&sort=asc") == "https://example.com/?page=2&sort=asc"
-    assert _assert_idempotent("adb connection reset") == "adb connection reset"
-    assert _assert_idempotent("mailto:alice@example.com") == "mailto:alice@example.com"
-    assert _assert_idempotent("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
-    digest_ref = _join("ghcr.io/org/app:v1@", "sha256:", "0123456789abcdef")
-    assert _assert_idempotent(digest_ref) == digest_ref
-    assert _assert_idempotent("exit code=0") == "exit code=0"
-    assert _assert_idempotent("sudo -u root id") == "sudo -u root id"
-    assert _assert_idempotent("systemctl --user status") == "systemctl --user status"
-    assert _assert_idempotent("https://example.com/?redirect=%2F%2Fexample.com") == (
-        "https://example.com/?redirect=%2F%2Fexample.com"
-    )
-    assert _assert_idempotent("https%3A%2F%2Fexample.com%2F%40alice") == "https%3A%2F%2Fexample.com%2F%40alice"
-    assert _assert_idempotent("https://[REDACTED] ok") == "https://[REDACTED] ok"
-    assert _assert_idempotent("hf_cache_dir npm_config_prefix xai-api") == "hf_cache_dir npm_config_prefix xai-api"
-
-
-def test_sanitize_wave2_core_and_extra_leaks() -> None:
-    u_val = _join("usr", "_wave2")
-    p_val = _join("pw_", "wave2_", "8844")
-    sec = _join("sec_", "wave2_", "7733")
-    api_val = _join("ak_", "wave2_", "6622")
-    code_val = _join("cd_", "wave2_", "5511")
-
-    xai_tok = _join("x", "ai-", "SYNTHETIC", "1234567890")
-    glpat_tok = _join("gl", "pat-", "SYNTHETIC", "1234567890")
-    ya29_tok = _join("ya", "29.", "a0SYNTHETIC", "_1234.5678")
-    hf_tok = _join("h", "f_", "SYNTHETIC", "1234567890ab")
-    npm_tok = _join("np", "m_", "SYNTHETIC", "1234567890ab")
-    stripe_tok = _join("s", "k_", "live_", "SYNTHETIC", "1234567890")
-    discord_tok = _join(
-        "M",
-        "TAwSYNTH",
-        "000111222",
-        "333444",
-        ".",
-        "AbC",
-        "dEf",
-        ".",
-        "Synthetic",
-        "HmacValue",
-        "0123456789",
-    )
-
-    cases = [
-        # bare_u_p_host
-        (_join(u_val, ":", p_val, "@db.example.com:5432/app"), p_val),
-        (_join(u_val, ":", p_val, "@[", "::1", "]:8080"), p_val),
-        (_join(u_val, ":", p_val, "@mid@api.example.com"), p_val),
-        # enc_uri_pct1 / enc_uri_pct2
-        (_join("https%3A%2F%2F", u_val, "%3A", p_val, "%40example.com%2Fp"), p_val),
-        (_join("https%253A%252F%252F", u_val, "%253A", p_val, "%2540example.com%252Fp"), p_val),
-        (_join("next=%2F%2F", u_val, "%3A", p_val, "%40example.com"), p_val),
-        (_join("next=%252F%252F", u_val, "%253A", p_val, "%2540example.com"), p_val),
-        (_join("https://", u_val, "%3A", p_val, "%40example.com/p"), p_val),
-        # q_code
-        (_join("https://example.com/cb?code=", code_val, "&state=ok"), code_val),
-        (_join("https://example.com/cb?a=1&code=", code_val), code_val),
-        (_join("https://example.com/cb%3Fcode%3D", code_val), code_val),
-        # uri_q_otp / uri_q_hmac
-        (_join("https://example.com/verify?otp=", code_val, "&ok=1"), code_val),
-        (_join("https://example.com/verify?OTP=", code_val), code_val),
-        (_join("https://example.com/verify%3Fotp%3D", code_val), code_val),
-        (_join("https://example.com/verify;otp=", code_val, "/next"), code_val),
-        (_join("https://example.com/hook?hmac=", sec, "&ok=1"), sec),
-        (_join("https://example.com/hook?HMAC=", sec), sec),
-        (_join("https://example.com/hook%3Fhmac%3D", sec), sec),
-        (_join("https://example.com/hook;hmac=", sec, "/next"), sec),
-        # yaml_secret / json_apikey / private_token_hdr
-        (_join("secret: ", sec), sec),
-        (_join("  secret: ", '"', sec, '"'), sec),
-        (_join("api_secret: ", sec), sec),
-        (_join("db-password: ", p_val), p_val),
-        (_join('{"api_secret": "', sec, '", "ok": 1}'), sec),
-        (_join('{"api_key": "', api_val, '", "ok": 1}'), api_val),
-        (_join('{\\"api_key\\": \\"', api_val, '\\", \\"ok\\": 1}'), api_val),
-        (_join("Private-Token: ", sec), sec),
-        (_join("X-Private-Token: ", sec), sec),
-        # Token prefixes
-        (_join("err ", xai_tok, " end"), xai_tok),
-        (_join("err ", glpat_tok, ". end"), glpat_tok),
-        (_join("err ", ya29_tok, ". end"), ya29_tok),
-        (_join("err ", hf_tok, " end"), hf_tok),
-        (_join("err ", npm_tok, " end"), npm_tok),
-        (_join("err ", stripe_tok, " end"), stripe_tok),
-        (_join("err ", discord_tok, " end"), discord_tok),
-        # dbl_slash_red_sp
-        (_join("https://[REDACTED] ", sec, "@example.com/p"), sec),
-        (_join("https://[REDACTED]// ", sec, "@example.com/p"), sec),
-        (_join("next=//[REDACTED] ", sec, "@example.com/p"), sec),
-        (_join("next=//[REDACTED]// ", sec, "@example.com/p"), sec),
-        (_join("https://[REDACTED]// ", sec), sec),
-        # cli_token_flag / cli_api_key_flag / cli_password_flag / cli_u_pw
-        (_join("cli ", "--tok", "en ", sec, " --ok"), sec),
-        (_join("cli ", "--access-", "token ", '"', sec, '"'), sec),
-        (_join("cli ", "--api-", "key ", api_val, " --ok"), api_val),
-        (_join("cli ", "--api_", "key ", api_val), api_val),
-        (_join("cli ", "--pass", "word ", p_val, " --ok"), p_val),
-        (_join("cli ", "--client-", "secret ", sec), sec),
-        (_join(_join("cu", "rl"), " ", _join("-", "u"), " ", u_val, ":", p_val, " https://example.com"), p_val),
-        (_join(_join("cu", "rl"), " ", _join("--", "us", "er"), " ", u_val, ":", p_val, " https://example.com"), p_val),
-        (_join(_join("cu", "rl"), " ", _join("--", "us", "er="), u_val, ":", p_val, " https://example.com"), p_val),
-        (_join(_join("cu", "rl"), " ", _join("-", "u="), u_val, ":", p_val, " https://example.com"), p_val),
-        (_join(_join("cu", "rl"), " ", _join("-", "u"), ' "', u_val, ":", p_val, '" https://example.com'), p_val),
-        (_join(_join("cu", "rl"), " ", _join("-", "U"), " ", u_val, ":", p_val, " https://example.com"), p_val),
+        (_join("\x1b]0;osc\x07\x1b[31m\u202e\u200b\ud800", pat_tok, "\x1b[0m"), pat_tok),
+        (_join("err ", pem_hdr, "\n", pem_body, "\n", pem_ftr, " tail"), pem_body),
+        (_join("leak ", api_tok, " end"), api_tok),
+        (_join("Authorization: ", "Bearer ", tok_val), tok_val),
+        (_join(scheme, "alice:", pw_val, "@example.com/p"), pw_val),
+        (_join(curl_u, "alice:", pw_val), pw_val),
+        (_join("pa", "ssword=", pw_val), pw_val),
     ]
     for raw, needle in cases:
         out = _assert_idempotent(raw)
-        assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
+        assert out == diag_redact.sanitize_diagnostic(raw, max_len=None, single_line=True)
+        assert needle not in out
         assert "[REDACTED]" in out
+        for bad in ("\x1b", "\u202e", "\u200b", "\ud800", "\n", "\r"):
+            assert bad not in out
 
-    # Preserve sentence period after ya29./glpat-
-    assert _assert_idempotent(_join("tok ", ya29_tok, ".")) == "tok [REDACTED]."
-    assert _assert_idempotent(_join("tok ", glpat_tok, ".")) == "tok [REDACTED]."
-    # Preserve quoted values cleanly on CLI flags
-    assert _assert_idempotent(_join('cli --token "', sec, '"')) == 'cli --token "[REDACTED]"'
-    # Preserve uppercase [REDACTED] on pre-redacted URIs
-    assert _assert_idempotent("https://[REDACTED]@example.com/p") == "https://[REDACTED]@example.com/p"
-
-
-@pytest.mark.parametrize(
-    ("name", "payload"),
-    [
-        ("https_bare_at_50k", _join("https://", "a" * 50000, "@")),
-        ("https_bare_at_100k", _join("https://", "a" * 100000, "@")),
-        ("enc_https_bare_at_50k", _join("https%3A%2F%2F", "a" * 50000, "%40")),
-        ("enc_https_bare_at_100k", _join("https%3A%2F%2F", "a" * 100000, "%40")),
-        ("enc2_https_bare_at_50k", _join("https%253A%252F%252F", "a" * 50000, "%2540")),
-        ("enc2_https_bare_at_100k", _join("https%253A%252F%252F", "a" * 100000, "%2540")),
-        ("https_ats_up_2k_tail", _join("https://", "u:p@" * 2000)),
-        ("https_ats_up_4k", _join("http", "s://", "u", ":", "p", "@") * 4000),
-        ("https_ats_up_8k", _join("http", "s://", "u", ":", "p", "@") * 8000),
-        ("http_ats_up_4k", _join("http", "://", "u", ":", "p", "@") * 4000),
-        ("http_ats_up_8k", _join("http", "://", "u", ":", "p", "@") * 8000),
-        ("https_ats_sp_4k", _join("http", "s://", "[REDACTED] ", "u", ":", "p", "@") * 2000),
-        ("paren_dbl_slash_4k", _join("(", "//", "a/b", "@") * 4000),
-        ("auth_red_2700", _join("Authorization: ", "[REDACTED] " * 2700, "tail")),
-        ("token_eq_x5000", "token=" * 5000),
-        ("50k_pem_hdr", _join("-----", "BEG", "IN ", "A" * 50000)),
-        ("50k_query", _join("https://example.com/?", "a=b&" * 12500)),
-        ("100k_query", _join("https://example.com/?", "a=b&" * 25000)),
-        ("50k_eq", "a=b&" * 12500),
-        ("100k_eq", "a=b&" * 25000),
-        ("50k_auth_nl", "Authorization: a\n" * 3000),
-        ("50k_cookie", _join("Cookie: ", "a=b; " * 10000)),
-        ("50k_bare_ats", "a@" * 25000),
-        ("50k_dash_u", "-u " * 16667),
-        ("50k_discord_miss", _join("M" * 50000, ".abc.def")),
-        ("50k_cli_dashes", "--" * 25000),
-        ("100k_brackets_and_schemes", _join("https://example.com/?", "[" * 50000, "]" * 50000)),
-    ],
-)
-def test_sanitize_linear_time_budget(name: str, payload: str) -> None:
-    start = time.monotonic()
-    out = mod.sanitize_diagnostic(payload)
-    elapsed = time.monotonic() - start
-    assert elapsed < 0.08, f"{name} took {elapsed:.4f}s (limit 0.08s)"
-    assert isinstance(out, str)
-    # Also confirm idempotency on second pass within budget
-    start2 = time.monotonic()
-    out2 = mod.sanitize_diagnostic(out)
-    elapsed2 = time.monotonic() - start2
-    assert elapsed2 < 0.08, f"{name} pass 2 took {elapsed2:.4f}s (limit 0.08s)"
-    assert out2 == out
-
-
-def test_sanitize_https_ats_up_scales_linearly() -> None:
-    unit = _join("http", "s://", "u", ":", "p", "@")
-    p4k = unit * 4000
-    p8k = unit * 8000
-    t4_samples: list[float] = []
-    t8_samples: list[float] = []
-    for _ in range(3):
-        s4 = time.monotonic()
-        mod.sanitize_diagnostic(p4k)
-        t4_samples.append(time.monotonic() - s4)
-        s8 = time.monotonic()
-        mod.sanitize_diagnostic(p8k)
-        t8_samples.append(time.monotonic() - s8)
-    t4 = min(t4_samples)
-    t8 = min(t8_samples)
-    assert t4 < 0.06, f"https_ats_up_4k took {t4:.4f}s"
-    assert t8 < 0.08, f"https_ats_up_8k took {t8:.4f}s"
-    assert t8 < t4 * 2.8, f"non-linear scaling: 4k={t4:.4f}s 8k={t8:.4f}s ratio={t8 / max(t4, 1e-6):.2f}x"
+    for benign in (
+        "adb connection reset",
+        "https://example.com/@alice",
+        "exit code=0",
+        _join("git push ", "-", "u origin main"),
+    ):
+        assert _assert_idempotent(benign) == benign
