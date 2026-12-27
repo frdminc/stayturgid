@@ -48,11 +48,21 @@ SUPPORTED_DRIVERS: dict[str, tuple[str, str]] = {
     ),
 }
 DRIVER_ARCHIVE_FRAGMENT = "/site-packages/lamda/aab.zip"
+_ESCAPED_DRIVER_FRAGMENT = DRIVER_ARCHIVE_FRAGMENT.replace(".", r"\.")
 # What a running helper's /proc/PID/maps shows for the archive it loaded.  Older Android
 # builds map the file by its path (the fragment above); Android 16 (SDK 36, seen on t2e
 # 2026-11-21) maps the dex from memory and names it "[anon:dalvik-classes.dex extracted
-# in memory from @aab.zip]", with no path at all.  Either marks a helper.
-DRIVER_MAPPING_MARKERS = (DRIVER_ARCHIVE_FRAGMENT, "extracted in memory from @aab.zip")
+# in memory from @aab.zip]", with no path at all.  Match either form strictly in the
+# maps pathname column so backups, unrelated paths, or comment lines never match.
+# Use literal space + ASCII tab (0x09) rather than [[:blank:]] for maximum portability
+# across Android toybox/busybox grep -E builds (non-raw so \t is 0x09, not literal 't').
+_BLANK = "[ \t]"
+_NON_BLANK = "[^ \t]"
+_MAPS_LINE_PREFIX = rf"^[0-9a-f]+-[0-9a-f]+ [rwxps-]{{4}} [0-9a-f]+ [0-9a-f]+:[0-9a-f]+ [0-9]+{_BLANK}+"
+DRIVER_MAPPING_PATTERNS = (
+    rf"{_MAPS_LINE_PREFIX}(/{_NON_BLANK}*)?{_ESCAPED_DRIVER_FRAGMENT}( \(deleted\))?$",
+    rf"{_MAPS_LINE_PREFIX}\[anon:dalvik-[^]]* extracted in memory from @aab\.zip\]( \(deleted\))?$",
+)
 
 
 class LifecycleError(RuntimeError):
@@ -160,7 +170,7 @@ class FirerpaLifecycle:
     def driver_pids(self) -> set[int]:
         command = (
             "for pid in $(pidof lamda 2>/dev/null); do "
-            f"grep -q -F {' '.join('-e ' + shlex.quote(marker) for marker in DRIVER_MAPPING_MARKERS)} "
+            f"grep -q -E {' '.join('-e ' + shlex.quote(pattern) for pattern in DRIVER_MAPPING_PATTERNS)} "
             '"/proc/$pid/maps" 2>/dev/null && echo "$pid"; '
             "done; exit 0"
         )
