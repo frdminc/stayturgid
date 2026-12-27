@@ -1,13 +1,16 @@
 # Tailscale repair redundancy audit (issue #201)
 
 Source-derived audit, 2026-10-09 (ClaudeHelm night run; evening run added
-sections 7 to 9 and the exact field-verification commands). Answers the first
-half of [#201](https://github.com/djbclark/stayturgid/issues/201): what the
-native agent and the Termux repair loop each do for Tailscale, where they
-disagree, which should own what, and what consolidation would cost. The issue's
-second half (watch a real boot and compare timings) still needs a device and is
-listed under "Field verification" below with the commands to run. The only code
-change is the no-risk constant consolidation in section 8.
+sections 7 to 9 and the exact field-verification commands; 2026-12-20 addendum
+corrected the `callPingAwake()` / `screenOn` recommendation in sections 5 and 7,
+recorded Mac alert deduplication and literal-duplication line references, and
+added section 10). Answers the first half of
+[#201](https://github.com/djbclark/stayturgid/issues/201): what the native agent
+and the Termux repair loop each do for Tailscale, where they disagree, which
+should own what, and what consolidation would cost. The issue's second half
+(watch a real boot and compare timings) still needs a device and is listed under
+"Field verification" below with the commands to run. The only code change is the
+no-risk constant consolidation in section 8.
 
 Context: [agent-apk-migration-candidates.md](agent-apk-migration-candidates.md)
 ("Tailscale repair (Termux copy) — Audit redundancy only").
@@ -19,19 +22,19 @@ Healing-registry IDs `TAILSCALE-VPN` and `TAILSCALE-ALWAYSON`
 `ansible_deploy` as **must_cover**. So the redundancy is currently enforced by
 the pre-flight test, not accidental.
 
-| Aspect                                         | Native agent                                                                                                                                                   | Termux repair                                                                                                                                                                                                                                                      | Ansible deploy                                                                                                               |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| Code                                           | `CatastrophicRepair.repairTailscale()` in `device/native-agent/app/src/main/kotlin/org/stayturgid/agent/CatastrophicRepair.kt`, probes in `ComonitorProbes.kt` | `ensure_tailscale()` and `_tailscale_status()` in `device/termux/py/stayturgid_repair.py`                                                                                                                                                                          | role `stayturgid.android_common.tailscale_vpn`                                                                               |
-| Trigger                                        | `HostService.callComonitor()` sees `tailscale=down` or `tailscale_policy=down` in the agent STATUS line                                                        | Every repair pass (step 10 of `main()`), unconditionally                                                                                                                                                                                                           | Fleet deploy                                                                                                                 |
-| Cadence                                        | Once after the Shizuku bind succeeds (bind retried for up to 5 min after boot), then every 20 min plus a per-device stagger (`COMONTOR_INTERVAL_MS`)           | 30 s boot settle (`STAYTURGID_BOOT_SETTLE_SEC`), then every 900 s as deployed (`STAYTURGID_INTERVAL_SEC`, rendered from `stayturgid_interval_sec: 900`; `start_adb.py`'s 300 s default applies only when it is unset), plus one pass after an ADB re-authorisation | On demand                                                                                                                    |
-| Privilege                                      | uid 2000 via the Shizuku UserService, so it works on Fire OS and split-storage hosts                                                                           | Needs localhost:5555 adbd (`have_sh`); returns `unknown` and does nothing without it (PR #179)                                                                                                                                                                     | ADB from the Mac                                                                                                             |
-| Policy written                                 | `always_on_vpn_app=com.tailscale.ipn`, `always_on_vpn_lockdown=0`, written on every call before probing                                                        | Same two settings, same hard-coded `0`                                                                                                                                                                                                                             | `always_on_vpn_app`, and lockdown from `stayturgid_always_on_vpn_lockdown`; skipped when `stayturgid_always_on_vpn` is false |
-| Runtime probe                                  | Tunnel interface (`tailscale0` or `tunN`) in `/proc/net/dev` and one ping to `controlplane.tailscale.com`                                                      | Same interface regex read through `sh_adb`, two pings                                                                                                                                                                                                              | None                                                                                                                         |
-| Reconnect                                      | `CONNECT_VPN` broadcast to `IPNReceiver`, then 4 polls at 2 s                                                                                                  | Same broadcast, then 3 polls at 2 s                                                                                                                                                                                                                                | None                                                                                                                         |
-| Never launches MainActivity                    | Yes (agent 0.9.8, #64)                                                                                                                                         | Yes (#199)                                                                                                                                                                                                                                                         | n/a                                                                                                                          |
-| Honors `device.json` `tailscaleEnabled: false` | **No.** `ComonitorProbes` skips only when the package is not installed                                                                                         | Yes, returns `skip`                                                                                                                                                                                                                                                | n/a (`stayturgid_tailscale_enabled` only feeds `device.json`)                                                                |
-| Failure signal                                 | `agent.log` line "tailscale still down after CONNECT_VPN" (picked up by `control/lib/fleet_health.py`)                                                         | `watchdog.log` ERR line, `rc=1`, counted by the on-device error-rate notifier                                                                                                                                                                                      | Task failure                                                                                                                 |
-| Tests                                          | `ComonitorProbesTest.kt` covers the interface parser only; `repairTailscale()` itself has no unit test                                                         | `tests/python/test_stayturgid_repair.py` covers up, repaired, FAILED and the no-shell `unknown` case                                                                                                                                                               | Module unit tests for `android_settings`                                                                                     |
+| Aspect                                         | Native agent                                                                                                                                                                                                                                                              | Termux repair                                                                                                                                                                                                                                                      | Ansible deploy                                                                                                               |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Code                                           | `CatastrophicRepair.repairTailscale()` in `device/native-agent/app/src/main/kotlin/org/stayturgid/agent/CatastrophicRepair.kt`, probes in `ComonitorProbes.kt`                                                                                                            | `ensure_tailscale()` and `_tailscale_status()` in `device/termux/py/stayturgid_repair.py`                                                                                                                                                                          | role `stayturgid.android_common.tailscale_vpn`                                                                               |
+| Trigger                                        | `HostService.callComonitor()` sees `tailscale=down` or `tailscale_policy=down` in the agent STATUS line                                                                                                                                                                   | Every repair pass (step 10 of `main()`), unconditionally                                                                                                                                                                                                           | Fleet deploy                                                                                                                 |
+| Cadence                                        | Once after the Shizuku bind succeeds (bind retried for up to 5 min after boot), then every 20 min plus a per-device stagger (`COMONTOR_INTERVAL_MS`, spelled without the second `I` at `device/native-agent/app/src/main/kotlin/org/stayturgid/agent/HostService.kt:681`) | 30 s boot settle (`STAYTURGID_BOOT_SETTLE_SEC`), then every 900 s as deployed (`STAYTURGID_INTERVAL_SEC`, rendered from `stayturgid_interval_sec: 900`; `start_adb.py`'s 300 s default applies only when it is unset), plus one pass after an ADB re-authorisation | On demand                                                                                                                    |
+| Privilege                                      | uid 2000 via the Shizuku UserService, so it works on Fire OS and split-storage hosts                                                                                                                                                                                      | Needs localhost:5555 adbd (`have_sh`); returns `unknown` and does nothing without it (PR #179)                                                                                                                                                                     | ADB from the Mac                                                                                                             |
+| Policy written                                 | `always_on_vpn_app=com.tailscale.ipn`, `always_on_vpn_lockdown=0`, written on every call before probing                                                                                                                                                                   | Same two settings, same hard-coded `0`                                                                                                                                                                                                                             | `always_on_vpn_app`, and lockdown from `stayturgid_always_on_vpn_lockdown`; skipped when `stayturgid_always_on_vpn` is false |
+| Runtime probe                                  | Tunnel interface (`tailscale0` or `tunN`) in `/proc/net/dev` and one ping to `controlplane.tailscale.com`                                                                                                                                                                 | Same interface regex read through `sh_adb`, two pings                                                                                                                                                                                                              | None                                                                                                                         |
+| Reconnect                                      | `CONNECT_VPN` broadcast to `IPNReceiver`, then 4 polls at 2 s                                                                                                                                                                                                             | Same broadcast, then 3 polls at 2 s                                                                                                                                                                                                                                | None                                                                                                                         |
+| Never launches MainActivity                    | Yes (agent 0.9.8, #64)                                                                                                                                                                                                                                                    | Yes (#199)                                                                                                                                                                                                                                                         | n/a                                                                                                                          |
+| Honors `device.json` `tailscaleEnabled: false` | **No.** `ComonitorProbes` skips only when the package is not installed                                                                                                                                                                                                    | Yes, returns `skip`                                                                                                                                                                                                                                                | n/a (`stayturgid_tailscale_enabled` only feeds `device.json`)                                                                |
+| Failure signal                                 | `agent.log` line "tailscale still down after CONNECT_VPN" (picked up by `control/lib/fleet_health.py`)                                                                                                                                                                    | `watchdog.log` ERR line, `rc=1`, counted by the on-device error-rate notifier                                                                                                                                                                                      | Task failure                                                                                                                 |
+| Tests                                          | `ComonitorProbesTest.kt` covers the interface parser only; `repairTailscale()` itself has no unit test                                                                                                                                                                    | `tests/python/test_stayturgid_repair.py` covers up, repaired, FAILED and the no-shell `unknown` case                                                                                                                                                               | Module unit tests for `android_settings`                                                                                     |
 
 ## 2. What is duplicated
 
@@ -44,7 +47,12 @@ the pre-flight test, not accidental.
    versus 3. The drift is harmless today but is the kind that grows.
 3. **Failure reporting is duplicated.** A real outage on a shell-capable host
    produces both an agent-log failure line and a watchdog ERR line every cycle,
-   so the Mac's device-log tail sees the same outage twice.
+   so the Mac's device-log tail sees the same outage twice. Specifically,
+   `_report_device_log_failures()` in `control/bin/fleet_health_monitor.py:593-659`
+   keeps one last-epoch state file per `(device, source)`
+   (`<name>__watchdog.log` and `<name>__agent.log`), so one outage emits two
+   `device_log_failure` events until Termux stops logging repair errors (such as
+   `"Tailscale repair FAILED"`).
 
 ## 3. Which copy is authoritative
 
@@ -105,9 +113,17 @@ reviewable change:
      is already true in practice.
    - Shell-capable hosts: keep Termux as the fast detector and repairer, or
      shorten the agent's Tailscale check to match. The agent's 20-minute
-     co-monitor cadence is the obstacle to making it sole owner. Running the
-     cheap Tailscale probe on the agent's 5-minute ping loop (`PING_INTERVAL_MS`),
-     which is already faster than the 15-minute Termux loop, would remove it.
+     co-monitor cadence (`COMONTOR_INTERVAL_MS`, `HostService.kt:681`) is the
+     obstacle to making it sole owner. **Do not move the Tailscale probe onto
+     `PING_INTERVAL_MS` / `pingJob`:** although `PING_INTERVAL_MS` is 5 minutes
+     (`device/native-agent/app/src/main/kotlin/org/stayturgid/agent/HostService.kt:678`),
+     `startPingLoop()` (`HostService.kt:310-322`) is canceled by `onScreenOff()`
+     (`HostService.kt:251-257`) and `callPingAwake()` (`HostService.kt:516-517`)
+     immediately returns `if (!screenOn)`, so putting the probe there would
+     **stop monitoring Tailscale while the screen is off**. Use a
+     screen-independent 5-minute coroutine (or attach it to
+     `startHeartbeatLoop()`, `HostService.kt:342-369`, decoupled from the
+     20-minute `COMONTOR_INTERVAL_MS` cadence) instead.
 3. **Only after the field verification below shows the agent repairing within
    one Termux interval**, reduce the Termux copy to a probe that reports status
    and leaves repair to the agent, then drop `termux_repair` from the two
@@ -127,7 +143,11 @@ reviewable change:
    `@heals` tag, so step 3 must edit `tests/healing_registry.json` in the same
    commit.
 4. **Duplicate alerting** is the main cost of keeping both. It is noise, not a
-   correctness problem.
+   correctness problem: `_report_device_log_failures()`
+   (`control/bin/fleet_health_monitor.py:593-659`) tracks last-epoch state per
+   `(device, source)` (`<name>__watchdog.log` and `<name>__agent.log`), so one
+   outage emits two `device_log_failure` events until Termux stops logging
+   repair errors.
 
 ## 6. Field verification still required (the issue's ask)
 
@@ -178,13 +198,13 @@ stages) and a second comment (keep both until the agent checks Tailscale at
 about the Termux cadence). They agree on every fact and differ only on
 sequencing, so the recommendation is:
 
-| Concern                                                          | Owner                                                                                           | Why                                                                                                                    |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Always-on policy (`always_on_vpn_app`, `always_on_vpn_lockdown`) | **Ansible** sets it; the device copies only re-assert what `device.json` says                   | One source of truth. Today both device copies hard-code lockdown `0` (divergence 2) and so override the deploy         |
-| Runtime repair on Fire OS / split-storage                        | **Agent only**                                                                                  | Already true in practice: Termux has no uid-2000 shell and reports `unknown`                                           |
-| Runtime repair on shell-capable hosts                            | **Agent**, once its Tailscale check runs on the 5-minute ping loop; **Termux stays** until then | The agent is the only copy that works everywhere, but today Termux is the faster responder (15 min vs 20 plus stagger) |
-| Detection / fleet-health signal                                  | **Both**, always                                                                                | The Termux STATUS line is read by the Mac's fleet health; it costs nothing to keep after the repair action is removed  |
-| Reconnect action after thinning                                  | Agent                                                                                           | Termux becomes probe-only (keep `_tailscale_status`, drop the `settings put` and the broadcast)                        |
+| Concern                                                          | Owner                                                                                                                                                                                   | Why                                                                                                                    |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Always-on policy (`always_on_vpn_app`, `always_on_vpn_lockdown`) | **Ansible** sets it; the device copies only re-assert what `device.json` says                                                                                                           | One source of truth. Today both device copies hard-code lockdown `0` (divergence 2) and so override the deploy         |
+| Runtime repair on Fire OS / split-storage                        | **Agent only**                                                                                                                                                                          | Already true in practice: Termux has no uid-2000 shell and reports `unknown`                                           |
+| Runtime repair on shell-capable hosts                            | **Agent**, once its Tailscale check runs on a screen-independent 5-minute coroutine (not `pingJob` / `callPingAwake()`, which return early on `!screenOn`); **Termux stays** until then | The agent is the only copy that works everywhere, but today Termux is the faster responder (15 min vs 20 plus stagger) |
+| Detection / fleet-health signal                                  | **Both**, always                                                                                                                                                                        | The Termux STATUS line is read by the Mac's fleet health; it costs nothing to keep after the repair action is removed  |
+| Reconnect action after thinning                                  | Agent                                                                                                                                                                                   | Termux becomes probe-only (keep `_tailscale_status`, drop the `settings put` and the broadcast)                        |
 
 Order of work, each its own reviewable change:
 
@@ -195,7 +215,13 @@ Order of work, each its own reviewable change:
    section 6) and with Tailscale key expiry disabled for fleet nodes, because
    it is what makes `lockdown=1` durable.
 2. Make the agent honour `tailscaleEnabled: false` (divergence 1).
-3. Run the agent's Tailscale probe on its 5-minute ping loop.
+3. Run the agent's Tailscale probe on a screen-independent 5-minute coroutine
+   (or attach it to `startHeartbeatLoop()`,
+   `device/native-agent/app/src/main/kotlin/org/stayturgid/agent/HostService.kt:342-369`,
+   decoupled from the 20-minute `COMONTOR_INTERVAL_MS` cadence) — **not** on
+   `PING_INTERVAL_MS` / `pingJob`, because `callPingAwake()`
+   (`HostService.kt:516-517`) immediately returns `if (!screenOn)` and
+   `onScreenOff()` cancels `pingJob` (`HostService.kt:251-257`).
 4. Run the field verification in section 6.
 5. If step 4 shows the agent repairing within one Termux interval, make the
    Termux copy probe-only and move `termux_repair` from `must_cover` to
@@ -224,10 +250,12 @@ Looked at and left alone:
    so the file explains itself on the phone. Removing it is a decision, not
    dead-code cleanup.
 2. The Kotlin side has `"com.tailscale.ipn"` as a literal in
-   `CatastrophicRepair.repairTailscale()` and as a private
-   `ComonitorProbes.TAILSCALE_PACKAGE`. Deduplicating needs a Gradle build to
-   verify, and a build was already running on the machine (one at a time), so
-   the two-line patch is queued, not applied.
+   `CatastrophicRepair.repairTailscale()`
+   (`device/native-agent/app/src/main/kotlin/org/stayturgid/agent/CatastrophicRepair.kt:203`)
+   and as a private `ComonitorProbes.TAILSCALE_PACKAGE`
+   (`device/native-agent/app/src/main/kotlin/org/stayturgid/agent/ComonitorProbes.kt:22`).
+   Deduplicating needs a Gradle build to verify, and a build was already running
+   on the machine (one at a time), so the two-line patch is queued, not applied.
 
 ## 9. Interaction with the #289 lockdown interlock
 
@@ -239,3 +267,55 @@ has three writers of the same setting and only the device copies win. That
 is safe (lockdown stays off) but it means the interlock cannot be verified
 end-to-end for more than one cycle; the verification steps in the interlock
 note account for it.
+
+## 10. Handoff gates & synthetic test matrix (2026-12-20 addendum)
+
+Do **not** drop Termux's `settings put` / `CONNECT_VPN` writes in
+`device/termux/py/stayturgid_repair.py:866-892` until all six gates below have
+concrete evidence (numbered section 10 because section 9 already covers the #289
+lockdown interlock):
+
+1. **Divergence 1 fixed:** The agent returns `skip` when `device.json` has
+   `"tailscaleEnabled": false`, even with `com.tailscale.ipn` installed.
+2. **Divergence 2 fixed (post-#289 device proof):** `device.json` carries
+   `always_on_vpn` / `always_on_vpn_lockdown` values (defaulting to
+   `com.tailscale.ipn` / `"0"`), and both the agent and the Termux probe
+   expectation read them instead of hard-coding `"0"`.
+3. **Screen-independent 5-minute agent probe:** The agent checks Tailscale every
+   5 min **even while the screen is off** — on a screen-independent coroutine or
+   attached to `startHeartbeatLoop()`
+   (`device/native-agent/app/src/main/kotlin/org/stayturgid/agent/HostService.kt:342-369`),
+   not gated by `if (!screenOn)` in `callPingAwake()`
+   (`HostService.kt:516-517`) or `onScreenOff()` canceling `pingJob`
+   (`HostService.kt:251-257`).
+4. **Unit-test coverage for `repairTailscale()`:** Extract a pure decision
+   helper from
+   `device/native-agent/app/src/main/kotlin/org/stayturgid/agent/CatastrophicRepair.kt:202-256`
+   and test up, policy-down, tunnel-down+restored, tunnel-down+still-down,
+   tunnel-up+ping-flaky, and `tailscaleEnabled=false`.
+5. **Single-writer & registry handoff:** Update `tests/healing_registry.json` in
+   the **same commit** to move `termux_repair` from `must_cover` to
+   `should_cover` on `TAILSCALE-VPN` and `TAILSCALE-ALWAYSON`; keep
+   `_tailscale_status()` in `device/termux/py/stayturgid_repair.py:804-819` for
+   reporting only.
+6. **Live device evidence (section 6):** Record boot-race and mid-day disconnect
+   timings on one shell-capable phone (`s24` / `p7a`) and one Fire OS tablet
+   (`hd8`), confirming the agent reconnects within `<= 900 s` (one Termux
+   interval), Termux logs `unknown` on Fire OS, and duplicate
+   `device_log_failure` events from `_report_device_log_failures()`
+   (`control/bin/fleet_health_monitor.py:593-659`, per `(device, source)` state
+   files `<name>__watchdog.log` and `<name>__agent.log`) stop once Termux stops
+   logging `"Tailscale repair FAILED"`.
+
+### Synthetic test matrix (target single-owner behavior)
+
+| Case                   | Host class                | `tailscaleEnabled`      | `device.json` lockdown | Agent state       | Tunnel / control plane          | Expected Termux action (target)                                                    | Expected agent action (target)                                                                                               | Expected Mac `device_log_failure`                                              |
+| ---------------------- | ------------------------- | ----------------------- | ---------------------- | ----------------- | ------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `T1_SHELL_DROP`        | Shell-capable             | `true`                  | `"0"`                  | Bound, screen off | Down                            | Probe reports `tailscale=down`; **no** `settings put` / broadcast                  | Probes within 5 min; writes policy + sends `CONNECT_VPN` once                                                                | **0** duplicate Termux ERR lines; agent logs 1 line only if still down         |
+| `T2_FIREOS_DROP`       | Fire OS (`have_sh=False`) | `true`                  | `"0"`                  | Bound             | Down                            | Reports `unknown, unknown`; no writes                                              | Probes within 5 min; writes policy + sends `CONNECT_VPN`                                                                     | Agent line only on failure                                                     |
+| `T3_OPT_OUT`           | Either                    | `false` (pkg installed) | `"0"`                  | Bound             | Down                            | Reports `skip, skip`; no writes                                                    | Reports `skip, skip`; **no** `settings put` / broadcast                                                                      | None                                                                           |
+| `T4_LOCKDOWN_ON`       | Shell-capable (#289 pass) | `true`                  | `"1"`                  | Bound             | Up                              | Probe checks `lockdown == "1"` -> `policy=up`; never writes `"0"`                  | Checks `lockdown == "1"` -> `policy=up`; never overwrites to `"0"`                                                           | None (`lockdown=1` persists across cycles)                                     |
+| `T5_LOCKDOWN_DRIFT`    | Shell-capable             | `true`                  | `"1"`                  | Bound             | Up, `lockdown` drifted to `"0"` | Reports `tailscale_policy=down`                                                    | Restores `lockdown` to `"1"` (matching `device.json`)                                                                        | Single source if restore fails                                                 |
+| `T6_AGENT_DEAD_RISK`   | Shell-capable             | `true`                  | `"0"`                  | Crashed / unbound | Down                            | Probe reports `tailscale=down` (status only; **does not heal**)                    | Cannot run (risk accepted vs fallback timer)                                                                                 | `agent_stale`/`agent_heartbeat` + `tailscale_down` escalate via Mac Tier 3a/3b |
+| `T7_REGISTRY_CONTRACT` | CI (`just test`)          | N/A                     | N/A                    | N/A               | N/A                             | `TAILSCALE-VPN` & `TAILSCALE-ALWAYSON` pass with `termux_repair` in `should_cover` | `native_agent` + `ansible_deploy` remain `must_cover`                                                                        | N/A                                                                            |
+| `T8_PING_FLAKY`        | Either                    | `true`                  | `"0"`                  | Bound             | `tun1` up, ping fails           | Reports `down` (no UI launch)                                                      | Sends `CONNECT_VPN`, sees `isTailscaleTunnelUp() == true`, logs `"control-plane probe flaky"`, never launches `MainActivity` | Deduplicated by `(device, agent.log)` epoch                                    |
