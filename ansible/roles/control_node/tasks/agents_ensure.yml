@@ -62,7 +62,7 @@
           'name': stayturgid_hermes_gateway_label,
           'plist': agents_dir ~ '/' ~ stayturgid_hermes_gateway_label ~ '.plist'
         }] if (
-          (stayturgid_hermes_enabled | default(true) | bool)
+          (_stayturgid_hermes_enabled | bool)
           and (stayturgid_hermes_gateway_enabled | default(true) | bool)
           and (_hermes_gateway_plist_stat.stat.exists | default(false))
         ) else []
