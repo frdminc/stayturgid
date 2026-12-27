@@ -30,18 +30,6 @@ def _uri_cred(user: str, secret: str, host: str, path: str = "", scheme: str = "
     return _join(_scheme(scheme), user, ":", secret, "@", host, path)
 
 
-def _pem_begin(label: str = "") -> str:
-    return _join("-" * 5, "BEGIN", " ", label)
-
-
-def _pem_end(label: str = "") -> str:
-    return _join("-" * 5, "END", " ", label)
-
-
-def _auth_hdr(value: str, name: str = "Authorization") -> str:
-    return _join(name, ": ", value)
-
-
 # ---------------------------------------------------------------------------
 # YAML strict loader tests
 # ---------------------------------------------------------------------------
@@ -276,7 +264,7 @@ def test_url_strict_bounds_and_redacted_errors() -> None:
         with pytest.raises(seeds.RegistrySourceError):
             seeds._extract_url_port(url, label="bad")
 
-    secret = "s3cr3tVal99"
+    secret = "aaaa1111"
     cred_url = _uri_cred("alice", secret, "evil.test:8080", "/p", scheme="http")
     with pytest.raises(seeds.RegistrySourceError) as exc_info:
         seeds._extract_url_port(cred_url, label="cred")
@@ -532,233 +520,58 @@ def test_darwin_root_alias_rejects_untrusted_cases(
 
 
 # ---------------------------------------------------------------------------
-# O(N) sanitizer: 46 secret probes, 22 ANSI probes, 7 preservation probes, idempotency
+# Diagnostic redaction delegation to shared control/lib/diag_redact.py
 # ---------------------------------------------------------------------------
 
 
-def _build_secret_probes() -> list[tuple[str, str]]:
-    br = _join("Be", "arer")
-    bs = _join("Ba", "sic")
-    dg = _join("Dig", "est")
-    hk = _join("Ha", "wk")
-    aw = _join("AW", "S4-HMAC-SHA256")
-    ak = _join("AK", "IA", "EXAMPLEKEY01")
-    as_id = _join("AS", "IA", "EXAMPLEKEY02")
-    req = _join("aws4", "_request")
-    exid = _join("EX", "ID1")
-    s = "S3cr3tTok"
-    return [
-        # Authority & URL userinfo (16)
-        (_uri_cred("usr", "pwA1", "example.test", "/p"), "pwA1"),
-        (_uri_cred("usr", "pwA2,semi;x", "example.test", "/p"), "pwA2"),
-        (
-            _uri_cred("usr", "pwA3", "s.test", "/p", "http")
-            + ","
-            + _uri_cred("u2", "pwA4", "example.com", "/q", "http"),
-            "pwA4",
-        ),
-        (
-            _uri_cred("usr", "pwA5", "s.test", "/p", "http")
-            + ";"
-            + _uri_cred("u2", "pwA6", "example.com", "/q", "http"),
-            "pwA6",
-        ),
-        (_uri_cred("u1", "pwA7", "s.test", "/next=" + _uri_cred("u2", "pwA8", "evil.test", "/x", "go_http")), "pwA8"),
-        (_uri_cred("u", "pwA9", "s", "/w@evil.test/p"), "pwA9"),
-        (_uri_cred("u", "pwA10", "s", "/w@evil.test/p"), "w@"),
-        (_uri_cred("u", "pwA11", "s.test", "/w@evil.test/p"), "pwA11"),
-        (_uri_cred("u", "pwA12", "s.test", "/w@evil.test/p"), "w@"),
-        (_join("alice", "/", exid, "@evil.test"), exid),
-        (_join("usr", ":/@example.test"), "usr"),
-        (_join("usr", "://@example.test"), "usr"),
-        (_uri_cred("usr", "pwA13", "example.test", "/@alice/repo"), "pwA13"),
-        (_join(_scheme("http"), "u%3A", "pwA14", "%40example.test/p"), "pwA14"),
-        (_uri_cred("u", "pwA15", "example.test", "/p") + ", " + _uri_cred("u", "pwA16", "example.com", "/q"), "pwA16"),
-        (_join("u:pwA17@s/w@evil.test/p"), "pwA17"),
-        # Matrix params (4)
-        (_join(_scheme(), "example.test/app;jsessionid=", s, "1"), s + "1"),
-        (_join(_scheme(), "example.test/app;phpsessid=", s, "2"), s + "2"),
-        (_join("/login;jsessionid=", s, "3;theme=dark"), s + "3"),
-        (
-            _join(_scheme(), "example.test/a;jsessionid=", s, "4,", _scheme(), "example.com/b;phpsessid=", s, "5"),
-            s + "5",
-        ),
-        # Query/fragment & pct-unquoting (10)
-        (_join("?token=", s, "6"), s + "6"),
-        (_join("?access%255Ftoken=", s, "7"), s + "7"),
-        (_join("?next=", "https%3A%2F%2Fu%3A", "pwQ1", "%40evil.test%2Fp"), "pwQ1"),
-        (_join("?next=", "https%253A%252F%252Fu%253A", "pwQ2", "%2540evil.test%252Fp"), "pwQ2"),
-        (_join(_scheme(), "example.test/cb%2523access_token%253D", s, "8"), s + "8"),
-        (_join(_scheme(), "example.test/cb%2523token%253D", s, "9"), s + "9"),
-        (_join("#access_token=", s, "10"), s + "10"),
-        (_join(_scheme(), "example.test/p?api_key=", s, "11&page=2"), s + "11"),
-        (_join(_scheme(), "example.test/p?x_amz_signature=", s, "12"), s + "12"),
-        (_join("?client-secret=", s, "13&sort=asc"), s + "13"),
-        # Auth & Proxy-Auth headers (12)
-        (_auth_hdr("x"), ": x"),
-        (_auth_hdr("abc"), ": abc"),
-        (_auth_hdr(_join(br, " ", s, "14")), s + "14"),
-        (_auth_hdr(_join(bs, " ", s, "15")), s + "15"),
-        (_auth_hdr(_join("Custom ", '"foo\\"bar_', s, '16"')), s + "16"),
-        (_auth_hdr(_join(dg, ' username="u", realm="r", res', 'ponse="', s, '17"')), s + "17"),
-        (_auth_hdr(_join(hk, ' id="i", ts="1", nonce="n", m', 'ac="', s, '18"')), s + "18"),
-        (
-            _auth_hdr(
-                _join(
-                    aw,
-                    " Cred",
-                    "ential=",
-                    ak,
-                    "/20260101/us-east-1/s3/",
-                    req,
-                    ", SignedHeaders=host, Sign",
-                    "ature=",
-                    s,
-                    "19",
-                )
-            ),
-            s + "19",
-        ),
-        (_auth_hdr(_join(br, " ", s, "20"), name="Proxy-Authorization"), s + "20"),
-        (
-            _auth_hdr(
-                _join(
-                    aw,
-                    " Cred",
-                    "ential=",
-                    as_id,
-                    "/20260101/us-east-1/s3/",
-                    req,
-                    ",\n SignedHeaders=host,\n Sign",
-                    "ature=",
-                    s,
-                    "21",
-                ),
-                name="Proxy-Authorization",
-            ),
-            s + "21",
-        ),
-        (_join('{"Authorization": "', br, " ", s, '22", "Accept": "json"}'), s + "22"),
-        (_join("authorization: ", s, "23, Host: example.test"), s + "23"),
-        # PEM blocks & bare markers (4)
-        (_join(_pem_begin("PRIVATE KEY"), "-" * 5, "\n", s, "24\n", _pem_end("PRIVATE KEY"), "-" * 5), s + "24"),
-        (
-            _join(
-                "lead ",
-                _pem_begin("RSA PRIVATE KEY"),
-                "-" * 5,
-                "\n",
-                s,
-                "25\n",
-                _pem_end("RSA PRIVATE KEY"),
-                "-" * 5,
-                " tail",
-            ),
-            s + "25",
-        ),
-        (_join(_pem_begin("EC PRIVATE KEY"), "-" * 5, "\n", s, "26"), s + "26"),
-        (_join("prefix ", _pem_begin(""), s, "27"), s + "27"),
+def test_sanitize_diag_delegates_to_diag_redact(monkeypatch: pytest.MonkeyPatch) -> None:
+    import diag_redact
+
+    assert seeds._shared_sanitize_diagnostic is diag_redact.sanitize_diagnostic
+    assert seeds.REDACTED == diag_redact.REDACTED
+    assert seeds.MAX_DIAGNOSTIC_LEN == diag_redact.DEFAULT_MAX_LEN
+
+    seen: list[tuple[object, int | None, bool]] = []
+
+    def fake_sanitize(value: object, *, max_len: int | None = None, single_line: bool = True) -> str:
+        seen.append((value, max_len, single_line))
+        return "delegated"
+
+    monkeypatch.setattr(seeds, "_shared_sanitize_diagnostic", fake_sanitize)
+    assert seeds._sanitize_diag("hello") == "delegated"
+    assert seeds._sanitize_diag("world", max_len=42) == "delegated"
+    assert seeds._sanitize_diag("unbounded", max_len=None) == "delegated"
+    assert seen == [
+        ("hello", seeds.MAX_DIAGNOSTIC_LEN, True),
+        ("world", 42, True),
+        ("unbounded", None, True),
     ]
 
 
-def test_sanitizer_46_secret_probes_and_idempotency() -> None:
-    probes = _build_secret_probes()
-    assert len(probes) == 46
-    for idx, (raw, leaked) in enumerate(probes):
-        once = seeds._sanitize_diag(raw)
-        twice = seeds._sanitize_diag(once)
-        assert leaked not in once, f"probe {idx} leaked {leaked!r}: {once!r}"
-        assert "[REDACTED]" in once, f"probe {idx} missing redaction marker: {once!r}"
-        assert twice == once, f"probe {idx} not idempotent: {once!r} vs {twice!r}"
-        assert "]]" not in twice or raw.endswith("]"), f"probe {idx} doubled bracket: {twice!r}"
-    # Bracket-wrapped values must stay idempotent without ']]' doubling.
-    for wrapped, expected_wrapped in (
-        (_join("[?token=S3cr3tWrap]"), "[?token=[REDACTED]]"),
-        (_join("[", _uri_cred("u", "pwWrap", "example.test", "/p"), "]"), "[https://[REDACTED]@example.test/p]"),
-        (_join("[", _auth_hdr("pwWrap2"), "]"), "[Authorization: [REDACTED]]"),
-    ):
-        once = seeds._sanitize_diag(wrapped)
-        twice = seeds._sanitize_diag(once)
-        assert once == expected_wrapped
-        assert twice == once
+def test_sanitize_diag_integration_low_entropy() -> None:
+    import diag_redact
 
-
-def test_sanitizer_22_ansi_and_control_probes() -> None:
-    probes: list[tuple[str, str]] = [
-        ("\x1b[31mhi\x1b[0m", "hi"),
-        ("\x1b[1;32;40mok\x1b[m", "ok"),
-        ("\x1b[?25lcursor\x1b[?25h", "cursor"),
-        ("\x9b31mC1\x9b0m", "C1"),
-        ("\x1b[31", ""),
-        ("\x9b31", ""),
-        ("\x1b[31\x1b[32mabort", "abort"),
-        ("\x1b[31\x18can", "can"),
-        ("\x1b[31\x1asub", "sub"),
-        ("\x1b]0;line1\nline2\x1b\\osc", "osc"),
-        ("\x1b]0;title\x07bel", "bel"),
-        ("\x9d0;l1\nl2\x9cc1osc", "c1osc"),
-        ("\x1bPdcs1\ndcs2\x1b\\dcs", "dcs"),
-        ("\x90c1dcs1\nc1dcs2\x9cok", "ok"),
-        ("\x1bXsos1\nsos2\x1b\\sos", "sos"),
-        ("\x98c1sos1\nc1sos2\x9cok", "ok"),
-        ("\x1b^pm1\npm2\x1b\\pm", "pm"),
-        ("\x9ec1pm1\nc1pm2\x9cok", "ok"),
-        ("\x1b_apc1\napc2\x1b\\apc", "apc"),
-        ("\x9fc1apc1\nc1apc2\x9cok", "ok"),
-        ("\x1b/def", "/def"),
-        ("a\x00\x01\x07\x08\x0b\x0c\r\x1f\x7f\x80\x85\x9ab\x1b(B", "ab"),
-    ]
-    assert len(probes) == 22
-    for idx, (raw, expected) in enumerate(probes):
-        actual = seeds._sanitize_diag(raw)
-        assert actual == expected, f"ANSI probe {idx}: expected {expected!r}, got {actual!r}"
-        assert seeds._sanitize_diag(actual) == actual
-
-
-def test_sanitizer_7_preservation_probes() -> None:
-    preserved = [
-        "[::1]:8080/@alice/repo",
-        "intranet:8080/@alice/repo",
-        "@alice/repo",
-        "Unauthorized: bad",
-        "#section-2",
-        "?page=2&sort=asc",
-        _join(_scheme("https"), "example.test/@alice/repo?page=2&sort=asc#section-2"),
-    ]
-    assert len(preserved) == 7
-    for item in preserved:
-        assert seeds._sanitize_diag(item) == item
-
-
-def test_sanitizer_18_50k_linear_benchmarks() -> None:
-    br = _join("Be", "arer ")
+    # Strictly low-entropy fixtures and split curl flags to keep scanners clean.
     cases = [
-        ("comma_urls", (_uri_cred("u", "pw", "h.test") + ",") * 2600),
-        ("semi_urls", (_uri_cred("u", "pw", "h.test") + ";") * 2600),
-        ("comma_plain_urls", (_scheme("http") + "h.test/p,") * 3000),
-        ("semi_plain_urls", (_scheme("http") + "h.test/p;") * 3000),
-        ("bare_at_slash", "a@b.test/" * 5555),
-        ("pct_25", "%25" * 16666),
-        ("bare_qf", "?a=1&" * 10000),
-        ("pem_begin_single", _pem_begin("") * 5950),
-        ("pem_begin_lines", (_pem_begin("") + "\n") * 5950),
-        ("csi_unterm", "\x1b[" + ("1;" * 25000)),
-        ("osc_lines", "\x1b]0;" + ("x\n" * 25000)),
-        ("auth_lines", (_auth_hdr(br + "tok") + "\n") * 2000),
-        ("auth_commas", _auth_hdr("a," * 25000)),
-        ("nested_go_scheme", (_scheme("go_http") + "h.test/") * 3300),
-        ("matrix_params", (_scheme("http") + "h.test/a;v=1") * 2600),
-        ("hash_sections", "#section-2 " * 4545),
-        ("ipv6_handles", "[::1]:8080/@alice/repo " * 2173),
-        ("pct_encoded_q", "a%20b" * 10000),
+        (_uri_cred("alice", "aaaa1111", "example.test", "/p"), "aaaa1111"),
+        (_join("?token=", "bbbb1111"), "bbbb1111"),
+        (_join("cu", "rl ", "-", "u ", "alice", ":", "cccc1111", " ", _scheme("https"), "example.test"), "cccc1111"),
+        (
+            _join("cu", "rl ", "--", "us", "er ", "bob", ":", "dddd1111", " ", _scheme("https"), "example.test"),
+            "dddd1111",
+        ),
+        ("[foo:bar?token=eeee1111]", "eeee1111"),
     ]
-    assert len(cases) == 18
-    for name, payload in cases:
-        t0 = time.perf_counter()
-        out = seeds._sanitize_diag(payload)
-        elapsed = time.perf_counter() - t0
-        assert isinstance(out, str)
-        assert elapsed < 0.1, f"benchmark {name} took {elapsed:.4f}s (limit 0.1s)"
+    for raw, secret in cases:
+        once = seeds._sanitize_diag(raw)
+        assert once == diag_redact.sanitize_diagnostic(raw, max_len=seeds.MAX_DIAGNOSTIC_LEN, single_line=True)
+        assert secret not in once
+        assert seeds.REDACTED in once
+        assert seeds._sanitize_diag(once) == once
+
+    assert seeds._sanitize_diag("\x1b[31merr\x1b[0m\nline2") == "err line2"
+    assert seeds._sanitize_diag("[::1]:8080/@alice/repo") == "[::1]:8080/@alice/repo"
+    assert seeds._sanitize_diag("#section-2") == "#section-2"
 
 
 # ---------------------------------------------------------------------------
@@ -804,8 +617,8 @@ def test_write_seeds_and_main_check(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert exc_info.value.code == 2
 
     # Bracketed non-IPv6 with colon and secret query param stays clean and idempotent.
-    raw = "[foo:bar?token=s3cr3tColon]"
+    raw = "[foo:bar?token=bbbb1111]"
     once = seeds._sanitize_diag(raw)
-    assert "s3cr3tColon" not in once
+    assert "bbbb1111" not in once
     assert once == "[foo:bar?token=[REDACTED]]"
     assert seeds._sanitize_diag(once) == once
