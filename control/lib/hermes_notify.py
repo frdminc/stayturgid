@@ -52,6 +52,25 @@ FALLBACK_TARGET = "telegram:838808636:44132"
 DEFAULT_ROUTE = "stayturgid.control"
 
 _INBOX_ENV_RELATIVE = Path("registry") / "telegram-inbox.env"
+_MAX_ENV_BYTES = 256 * 1024
+
+
+def _has_control_chars(s: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in s)
+
+
+def _is_valid_target(target: str) -> bool:
+    return (
+        bool(target)
+        and not target.startswith("-")
+        and not _has_control_chars(target)
+        and not any(ch.isspace() for ch in target)
+        and "\ufffd" not in target
+    )
+
+
+def _sanitize_notice(text: str) -> str:
+    return text.replace("\x00", "")
 
 
 def _resolve_site_dir(environ: Mapping[str, str]) -> Path:
@@ -67,23 +86,35 @@ def _resolve_site_dir(environ: Mapping[str, str]) -> Path:
     raw_site_dir: Path
     if explicit_config:
         raw_config = expand_user_path(explicit_config, environ, label="ANSIBLE_CONFIG")
-        if not raw_config.is_absolute():
-            raw_config = Path.cwd() / raw_config
-        raw_site_dir = raw_config.parent
-        config = raw_config.resolve()
-        if not config.is_file():
+        try:
+            if not raw_config.is_absolute():
+                raw_config = Path.cwd() / raw_config
+            raw_site_dir = raw_config.parent
+            config = raw_config.resolve()
+            is_config_file = config.is_file()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SiteDiscoveryError(f"Site directory resolution failed: {exc}") from exc
+        if not is_config_file:
             raise SiteDiscoveryError(f"ANSIBLE_CONFIG points to a missing file: {config}")
         selection = SiteSelection(path=config.parent, source="ANSIBLE_CONFIG")
     elif explicit_site:
         raw_site_dir = expand_user_path(explicit_site, environ, label="STAYTURGID_SITE_DIR")
-        selection = SiteSelection(path=raw_site_dir.resolve(), source="STAYTURGID_SITE_DIR")
+        try:
+            resolved_site = raw_site_dir.resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SiteDiscoveryError(f"Site directory resolution failed: {exc}") from exc
+        selection = SiteSelection(path=resolved_site, source="STAYTURGID_SITE_DIR")
     else:
         selection = resolve_site_selection(environ)
         raw_site_dir = selection.path
     reject_private_companion_overlay(raw_site_dir, environ)
     if selection.path != raw_site_dir:
         reject_private_companion_overlay(selection.path, environ)
-    if not selection.path.is_dir():
+    try:
+        is_site_dir = selection.path.is_dir()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise SiteDiscoveryError(f"Site directory resolution failed: {exc}") from exc
+    if not is_site_dir:
         raise SiteDiscoveryError(
             f"Selected site directory does not exist or is not a directory ({selection.source}): {selection.path}"
         )
@@ -91,18 +122,26 @@ def _resolve_site_dir(environ: Mapping[str, str]) -> Path:
 
 
 def _read_inbox_env(path: Path) -> dict[str, str]:
-    """Parse the register's generated ``KEY=value`` env file; {} if unreadable."""
+    """Parse the register's generated ``KEY=value`` env file; {} if unreadable or oversized."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+        with path.open("rb") as fh:
+            raw = fh.read(_MAX_ENV_BYTES + 1)
+    except (OSError, ValueError):
         return {}
+    if len(raw) > _MAX_ENV_BYTES:
+        return {}
+    text = raw.decode("utf-8", errors="replace")
     values: dict[str, str] = {}
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
         key, _, value = stripped.partition("=")
-        values[key.strip()] = value.strip()
+        clean_key = key.strip()
+        clean_value = value.strip()
+        if not clean_key or _has_control_chars(clean_key) or _has_control_chars(clean_value):
+            continue
+        values[clean_key] = clean_value
     return values
 
 
@@ -123,6 +162,10 @@ def resolve_target(
     discovery fails, the env file is missing/empty, or the route isn't in it --
     a ping must not be lost over a stale or absent register.
     """
+    if not isinstance(route, str) or not route.strip() or _has_control_chars(route):
+        logger.warning("inbox register: invalid route %r; using fallback target", route)
+        return FALLBACK_TARGET
+
     env = os.environ if environ is None else environ
     if site_dir is None:
         try:
@@ -142,6 +185,14 @@ def resolve_target(
     if not target:
         logger.warning("inbox register: route %r not found in %s; using fallback target", route, env_path)
         return FALLBACK_TARGET
+    if not _is_valid_target(target):
+        logger.warning(
+            "inbox register: invalid target %r for route %r in %s; using fallback target",
+            target,
+            route,
+            env_path,
+        )
+        return FALLBACK_TARGET
     return target
 
 
@@ -160,13 +211,16 @@ def notify(title: str, message: str, *, route: str = DEFAULT_ROUTE) -> bool:
     one keep going to this product's own alert channel.
     """
     target = resolve_target(route)
+    clean_title = _sanitize_notice(str(title))
+    clean_message = _sanitize_notice(str(message))
     try:
         result = subprocess.run(
-            [_hermes_bin(), "send", "-t", target, "%s: %s" % (title, message)],
+            [_hermes_bin(), "send", "-t", target, "%s: %s" % (clean_title, clean_message)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=30,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return False
     return result.returncode == 0
