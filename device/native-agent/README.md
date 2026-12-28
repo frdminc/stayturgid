@@ -33,7 +33,7 @@ To test a branch without publishing, `just agent-ci-run BRANCH` and
 `just agent-ci-fetch` (the fallback below). `just kt-test`, `kt-build-*` and
 `agent-assemble` refuse to run locally; spotless and detekt (the pre-commit
 hooks) stay local. GitHub runners need no loopback shim; that is a Hyades
-(libkrun) workaround. `.forgejo/` in this repo is the retired Forgejo flow.
+(libkrun) workaround.
 
 ## Rolling releases
 
