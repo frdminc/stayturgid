@@ -18,7 +18,7 @@
         "stylelint-config-standard": "^40.0.0",
         "ts-migrate": "^0.1.35",
         "typescript": "^7.0.2",
-        "vnu-jar": "^26.10.2",
+        "vnu-jar": "^26.12.22",
       },
     },
   },
@@ -1094,7 +1094,7 @@
 
     "v8-compile-cache": ["v8-compile-cache@2.4.0", "", {}, "sha512-ocyWc3bAHBB/guyqJQVI5o4BZkPhznPYUG2ea80Gond/BgNWpap8TOmLSeeQG7bnh2KMISxskdADG59j7zruhw=="],
 
-    "vnu-jar": ["vnu-jar@26.10.2", "", { "bin": { "vnu": "vnu-jar.js" } }, "sha512-iGJQzdqVQeO0bkYFrINx6kLqFVru+D0+Vo9/nbgug+USGbsqzpNWDPnoNn1LVJGhRYkrW0m7ZFYobztTHUGYSA=="],
+    "vnu-jar": ["vnu-jar@26.12.22", "", { "hasInstallScript": true, "bin": { "vnu": "vnu-jar.js" } }, "sha512-2wQDd2KJux5itvgwh+f1uND8lwLHFhfOgLL8TrXzgKxr4erSnTvJoijp+TyWm2pjcd1zofj4vHaFmjQEcW256Q=="],
 
     "webdriver-bidi-protocol": ["webdriver-bidi-protocol@0.4.3", "", {}, "sha512-uuN0goWfxP22B7J/uAgBpOYNPttC+XVseYE+rSY5+rQ+YBeVz/VORw8WbmLVcqW78zNg5A4qnjNXYUWR3il2ig=="],
 
