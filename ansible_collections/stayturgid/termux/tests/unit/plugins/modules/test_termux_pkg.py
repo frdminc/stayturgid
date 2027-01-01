@@ -174,3 +174,9 @@ def test_failed_upgrade_still_reports_index_state(mocker):
         rc_map=[("pkg update", (100, "", "")), ("full-upgrade", (100, "E: dpkg was interrupted", ""))],
     )
     assert res["failed"] is True and res["index_update_failed"] is True
+
+
+@pytest.fixture(autouse=True)
+def _isolate_proxy_environment(monkeypatch):
+    for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(key, raising=False)
